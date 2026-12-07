@@ -1,0 +1,385 @@
+//! Download manager: saves the original media files for offline playback.
+
+use crate::api::{Client, Item};
+use crate::config;
+use anyhow::{Result, anyhow, bail};
+use gpui::{AppContext, Context};
+use serde::{Deserialize, Serialize};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::time::Duration;
+
+const MAX_PARALLEL: usize = 2;
+
+#[derive(Default)]
+pub struct Progress {
+    pub done: AtomicU64,
+    pub total: AtomicU64,
+    cancel: AtomicBool,
+}
+
+#[derive(Clone, PartialEq)]
+pub enum State {
+    Queued,
+    Active,
+    Done,
+    Failed(String),
+}
+
+pub struct Download {
+    pub item: Item,
+    pub path: Option<PathBuf>,
+    pub state: State,
+    pub progress: Arc<Progress>,
+}
+
+impl Download {
+    pub fn fraction(&self) -> f32 {
+        let total = self.progress.total.load(Relaxed);
+        if total == 0 {
+            0.0
+        } else {
+            self.progress.done.load(Relaxed) as f32 / total as f32
+        }
+    }
+}
+
+/// What is written to disk so finished downloads survive a restart.
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    item: Item,
+    path: PathBuf,
+}
+
+pub struct Downloads {
+    pub dir: PathBuf,
+    pub list: Vec<Download>,
+    client: Option<Client>,
+    polling: bool,
+}
+
+fn index_path() -> PathBuf {
+    config::data_dir().join("downloads.json")
+}
+
+fn sanitize(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let cleaned = cleaned.trim().trim_end_matches('.').to_string();
+    if cleaned.is_empty() {
+        "Unknown".into()
+    } else {
+        cleaned
+    }
+}
+
+fn relative_path(item: &Item, extension: &str) -> PathBuf {
+    let name = sanitize(&item.name);
+    match item.kind.as_str() {
+        "Movie" => {
+            let file = match item.production_year {
+                Some(year) => format!("{name} ({year}).{extension}"),
+                None => format!("{name}.{extension}"),
+            };
+            Path::new("Movies").join(file)
+        }
+        "Episode" => {
+            let series = sanitize(item.series_name.as_deref().unwrap_or("Unknown"));
+            let season = item.parent_index_number.unwrap_or(0);
+            let episode = item.index_number.unwrap_or(0);
+            Path::new("Shows")
+                .join(&series)
+                .join(format!("Season {season:02}"))
+                .join(format!(
+                    "{series} S{season:02}E{episode:02} {name}.{extension}"
+                ))
+        }
+        "Audio" => {
+            let artist = sanitize(
+                item.album_artist
+                    .as_deref()
+                    .or(item.artists.first().map(|s| s.as_str()))
+                    .unwrap_or("Unknown"),
+            );
+            let album = sanitize(item.album.as_deref().unwrap_or("Unknown"));
+            let track = item.index_number.unwrap_or(0);
+            Path::new("Music")
+                .join(artist)
+                .join(album)
+                .join(format!("{track:02} {name}.{extension}"))
+        }
+        _ => Path::new("Other").join(format!("{name}.{extension}")),
+    }
+}
+
+/// File extension from the server's Content-Disposition header, falling back
+/// to the item's container.
+fn extension(disposition: Option<&str>, item: &Item) -> String {
+    let from_header = disposition.and_then(|header| {
+        let name = header.rsplit("filename").next()?;
+        let name = name.split(';').next()?.trim_matches(|c| "*=\"' ".contains(c));
+        let ext = name.rsplit_once('.')?.1;
+        (ext.len() <= 5 && ext.chars().all(|c| c.is_ascii_alphanumeric()))
+            .then(|| ext.to_ascii_lowercase())
+    });
+    from_header
+        .or_else(|| {
+            let container = item.container.as_deref()?.split(',').next()?.trim();
+            (!container.is_empty()).then(|| container.to_string())
+        })
+        .unwrap_or_else(|| "bin".into())
+}
+
+fn fetch(client: &Client, item: &Item, dir: &Path, progress: &Progress) -> Result<PathBuf> {
+    let response = client
+        .request("GET", &format!("/Items/{}/Download", item.id))
+        .call()
+        .map_err(|e| anyhow!("{e}"))?;
+    if let Some(length) = response
+        .header("Content-Length")
+        .and_then(|l| l.parse().ok())
+    {
+        progress.total.store(length, Relaxed);
+    }
+    let extension = extension(response.header("Content-Disposition"), item);
+    let path = dir.join(relative_path(item, &extension));
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let partial = path.with_extension(format!("{extension}.part"));
+
+    let result = (|| -> Result<()> {
+        let mut reader = response.into_reader();
+        let mut file = std::io::BufWriter::new(std::fs::File::create(&partial)?);
+        let mut buffer = vec![0u8; 256 * 1024];
+        loop {
+            if progress.cancel.load(Relaxed) {
+                bail!("Cancelled");
+            }
+            let read = reader.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            file.write_all(&buffer[..read])?;
+            progress.done.fetch_add(read as u64, Relaxed);
+        }
+        file.flush()?;
+        let total = progress.total.load(Relaxed);
+        if total > 0 && progress.done.load(Relaxed) < total {
+            bail!("Connection closed early");
+        }
+        Ok(())
+    })();
+
+    match result {
+        Ok(()) => {
+            std::fs::rename(&partial, &path)?;
+            Ok(path)
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(&partial);
+            Err(error)
+        }
+    }
+}
+
+impl Downloads {
+    pub fn new(dir: PathBuf) -> Self {
+        let saved: Vec<Saved> = std::fs::read(index_path())
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        let list = saved
+            .into_iter()
+            .filter(|saved| saved.path.exists())
+            .map(|saved| Download {
+                item: saved.item,
+                path: Some(saved.path),
+                state: State::Done,
+                progress: Arc::default(),
+            })
+            .collect();
+        Self {
+            dir,
+            list,
+            client: None,
+            polling: false,
+        }
+    }
+
+    pub fn set_client(&mut self, client: Option<Client>) {
+        self.client = client;
+    }
+
+    fn save(&self) {
+        let saved: Vec<Saved> = self
+            .list
+            .iter()
+            .filter(|d| d.state == State::Done)
+            .filter_map(|d| {
+                Some(Saved {
+                    item: d.item.clone(),
+                    path: d.path.clone()?,
+                })
+            })
+            .collect();
+        if let Ok(json) = serde_json::to_vec_pretty(&saved) {
+            let _ = std::fs::write(index_path(), json);
+        }
+    }
+
+    pub fn get(&self, item_id: &str) -> Option<&Download> {
+        self.list.iter().find(|d| d.item.id == item_id)
+    }
+
+    /// Path of the finished download for this item, if there is one.
+    pub fn local_path(&self, item_id: &str) -> Option<PathBuf> {
+        let download = self.get(item_id)?;
+        (download.state == State::Done)
+            .then(|| download.path.clone())
+            .flatten()
+            .filter(|path| path.exists())
+    }
+
+    /// Queue a playable item, or every episode or track inside a series,
+    /// season or album.
+    pub fn enqueue(&mut self, item: &Item, cx: &mut Context<Self>) {
+        if item.is_playable() {
+            self.enqueue_items(vec![item.clone()], cx);
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let item = item.clone();
+        let children = cx.background_spawn(async move {
+            match item.kind.as_str() {
+                "Series" => client.episodes(&item.id, None),
+                "Season" => {
+                    client.episodes(item.series_id.as_deref().unwrap_or(&item.id), Some(&item.id))
+                }
+                _ => client.album_tracks(&item.id),
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(children) = children.await {
+                let _ = this.update(cx, |this, cx| this.enqueue_items(children, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn enqueue_items(&mut self, items: Vec<Item>, cx: &mut Context<Self>) {
+        for item in items {
+            match self.list.iter().position(|d| d.item.id == item.id) {
+                Some(index) if matches!(self.list[index].state, State::Failed(_)) => {
+                    self.list.remove(index);
+                }
+                Some(_) => continue,
+                None => {}
+            }
+            self.list.push(Download {
+                item,
+                path: None,
+                state: State::Queued,
+                progress: Arc::default(),
+            });
+        }
+        self.pump(cx);
+        cx.notify();
+    }
+
+    /// Cancel a running download or delete a finished one, file included.
+    pub fn remove(&mut self, item_id: &str, cx: &mut Context<Self>) {
+        if let Some(index) = self.list.iter().position(|d| d.item.id == item_id) {
+            let download = self.list.remove(index);
+            download.progress.cancel.store(true, Relaxed);
+            if download.state == State::Done
+                && let Some(path) = download.path
+            {
+                let _ = std::fs::remove_file(path);
+            }
+            self.save();
+            self.pump(cx);
+            cx.notify();
+        }
+    }
+
+    fn pump(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let mut active = self
+            .list
+            .iter()
+            .filter(|d| d.state == State::Active)
+            .count();
+        for download in &mut self.list {
+            if active >= MAX_PARALLEL {
+                break;
+            }
+            if download.state != State::Queued {
+                continue;
+            }
+            download.state = State::Active;
+            active += 1;
+
+            let id = download.item.id.clone();
+            let work = cx.background_spawn({
+                let client = client.clone();
+                let item = download.item.clone();
+                let dir = self.dir.clone();
+                let progress = download.progress.clone();
+                async move { fetch(&client, &item, &dir, &progress) }
+            });
+            cx.spawn(async move |this, cx| {
+                let result = work.await;
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(download) = this.list.iter_mut().find(|d| d.item.id == id) {
+                        match result {
+                            Ok(path) => {
+                                download.path = Some(path);
+                                download.state = State::Done;
+                            }
+                            Err(error) => download.state = State::Failed(error.to_string()),
+                        }
+                    }
+                    this.save();
+                    this.pump(cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+
+        // Repaint progress bars while anything is running.
+        if active > 0 && !self.polling {
+            self.polling = true;
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(400))
+                        .await;
+                    let running = this.update(cx, |this, cx| {
+                        cx.notify();
+                        let running = this.list.iter().any(|d| d.state == State::Active);
+                        this.polling = running;
+                        running
+                    });
+                    if !matches!(running, Ok(true)) {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+    }
+}

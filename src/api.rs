@@ -1,0 +1,392 @@
+//! Blocking Jellyfin REST client. Call it from a background thread.
+
+use anyhow::{Result, anyhow};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::time::Duration;
+
+pub const TICKS_PER_SECOND: f64 = 10_000_000.0;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct UserData {
+    pub playback_position_ticks: i64,
+    pub played: bool,
+    pub played_percentage: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct Item {
+    pub id: String,
+    pub name: String,
+    #[serde(rename = "Type")]
+    pub kind: String,
+    pub collection_type: Option<String>,
+    pub overview: Option<String>,
+    pub production_year: Option<i32>,
+    pub run_time_ticks: Option<i64>,
+    pub index_number: Option<i32>,
+    pub parent_index_number: Option<i32>,
+    pub series_name: Option<String>,
+    pub series_id: Option<String>,
+    pub season_id: Option<String>,
+    pub album: Option<String>,
+    pub album_id: Option<String>,
+    pub album_artist: Option<String>,
+    pub artists: Vec<String>,
+    pub image_tags: HashMap<String, String>,
+    pub album_primary_image_tag: Option<String>,
+    pub series_primary_image_tag: Option<String>,
+    pub backdrop_image_tags: Vec<String>,
+    pub parent_backdrop_item_id: Option<String>,
+    pub user_data: Option<UserData>,
+    pub container: Option<String>,
+    pub community_rating: Option<f64>,
+    pub official_rating: Option<String>,
+    pub child_count: Option<i32>,
+}
+
+impl Item {
+    pub fn is_video(&self) -> bool {
+        matches!(self.kind.as_str(), "Movie" | "Episode" | "Video" | "MusicVideo")
+    }
+
+    pub fn is_audio(&self) -> bool {
+        self.kind == "Audio"
+    }
+
+    pub fn is_playable(&self) -> bool {
+        self.is_video() || self.is_audio()
+    }
+
+    pub fn runtime_secs(&self) -> Option<f64> {
+        self.run_time_ticks.map(|t| t as f64 / TICKS_PER_SECOND)
+    }
+
+    pub fn resume_secs(&self) -> f64 {
+        self.user_data
+            .as_ref()
+            .map(|d| d.playback_position_ticks as f64 / TICKS_PER_SECOND)
+            .unwrap_or(0.0)
+    }
+
+    pub fn played(&self) -> bool {
+        self.user_data.as_ref().is_some_and(|d| d.played)
+    }
+
+    /// Fraction watched, 0..1, if the item was started but not finished.
+    pub fn progress(&self) -> Option<f32> {
+        let pct = self.user_data.as_ref()?.played_percentage?;
+        (pct > 0.5 && pct < 99.5).then_some((pct / 100.0) as f32)
+    }
+
+    /// Secondary line shown under the title in grids and lists.
+    pub fn subtitle(&self) -> String {
+        match self.kind.as_str() {
+            "Episode" => {
+                let series = self.series_name.clone().unwrap_or_default();
+                match (self.parent_index_number, self.index_number) {
+                    (Some(s), Some(e)) => format!("{series} · S{s}E{e}"),
+                    _ => series,
+                }
+            }
+            "MusicAlbum" | "Audio" => self
+                .album_artist
+                .clone()
+                .or_else(|| self.artists.first().cloned())
+                .unwrap_or_default(),
+            _ => self
+                .production_year
+                .map(|y| y.to_string())
+                .unwrap_or_default(),
+        }
+    }
+
+    pub fn is_square(&self) -> bool {
+        matches!(
+            self.kind.as_str(),
+            "MusicAlbum" | "Audio" | "MusicArtist" | "Playlist"
+        )
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "PascalCase")]
+struct ItemsResponse {
+    items: Vec<Item>,
+    total_record_count: usize,
+}
+
+#[derive(Clone)]
+pub struct Client {
+    pub base: String,
+    pub token: String,
+    pub user_id: String,
+    device_id: String,
+    agent: ureq::Agent,
+}
+
+const FIELDS: &str = "Overview,PrimaryImageAspectRatio,ChildCount";
+
+fn agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(30))
+        .build()
+}
+
+pub fn normalize_server(input: &str) -> String {
+    let trimmed = input.trim().trim_end_matches('/');
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    }
+}
+
+fn describe(err: ureq::Error) -> anyhow::Error {
+    match err {
+        ureq::Error::Status(401, _) => anyhow!("Not authorized (wrong user name or password?)"),
+        ureq::Error::Status(code, resp) => anyhow!("Server answered {code} {}", resp.status_text()),
+        ureq::Error::Transport(t) => anyhow!("Cannot reach server: {t}"),
+    }
+}
+
+impl Client {
+    pub fn new(base: &str, token: &str, user_id: &str, device_id: &str) -> Self {
+        Self {
+            base: base.to_string(),
+            token: token.to_string(),
+            user_id: user_id.to_string(),
+            device_id: device_id.to_string(),
+            agent: agent(),
+        }
+    }
+
+    pub fn login(server: &str, username: &str, password: &str, device_id: &str) -> Result<Self> {
+        let mut client = Self::new(&normalize_server(server), "", "", device_id);
+        let response: Value = client
+            .agent
+            .post(&format!("{}/Users/AuthenticateByName", client.base))
+            .set("Authorization", &client.auth_header())
+            .send_json(json!({ "Username": username, "Pw": password }))
+            .map_err(describe)?
+            .into_json()?;
+        client.token = response["AccessToken"]
+            .as_str()
+            .ok_or_else(|| anyhow!("Server sent no access token"))?
+            .to_string();
+        client.user_id = response["User"]["Id"]
+            .as_str()
+            .ok_or_else(|| anyhow!("Server sent no user id"))?
+            .to_string();
+        Ok(client)
+    }
+
+    pub fn auth_header(&self) -> String {
+        let device = std::env::consts::OS;
+        let mut header = format!(
+            "MediaBrowser Client=\"slap-lipper\", Device=\"{device}\", DeviceId=\"{}\", Version=\"{}\"",
+            self.device_id,
+            env!("CARGO_PKG_VERSION")
+        );
+        if !self.token.is_empty() {
+            header.push_str(&format!(", Token=\"{}\"", self.token));
+        }
+        header
+    }
+
+    pub fn request(&self, method: &str, path: &str) -> ureq::Request {
+        self.agent
+            .request(method, &format!("{}{}", self.base, path))
+            .set("Authorization", &self.auth_header())
+    }
+
+    fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, &str)]) -> Result<T> {
+        let mut request = self.request("GET", path);
+        for (key, value) in query {
+            request = request.query(key, value);
+        }
+        Ok(request.call().map_err(describe)?.into_json()?)
+    }
+
+    fn items(&self, path: &str, query: &[(&str, &str)]) -> Result<(Vec<Item>, usize)> {
+        let mut query = query.to_vec();
+        query.push(("userId", &self.user_id));
+        query.push(("Fields", FIELDS));
+        query.push(("EnableImageTypes", "Primary,Backdrop"));
+        let response: ItemsResponse = self.get(path, &query)?;
+        Ok((response.items, response.total_record_count))
+    }
+
+    pub fn post(&self, path: &str, body: Value) -> Result<()> {
+        self.request("POST", path)
+            .send_json(body)
+            .map_err(describe)?;
+        Ok(())
+    }
+
+    /// The user's libraries (Movies, Shows, Music, ...).
+    pub fn views(&self) -> Result<Vec<Item>> {
+        Ok(self.items("/UserViews", &[])?.0)
+    }
+
+    /// One page of a library, filtered to the type that library is about.
+    pub fn library_page(&self, view: &Item, start: usize, limit: usize) -> Result<(Vec<Item>, usize)> {
+        let start = start.to_string();
+        let limit = limit.to_string();
+        let mut query = vec![
+            ("ParentId", view.id.as_str()),
+            ("SortBy", "SortName"),
+            ("SortOrder", "Ascending"),
+            ("StartIndex", start.as_str()),
+            ("Limit", limit.as_str()),
+        ];
+        let types = match view.collection_type.as_deref() {
+            Some("movies") => Some("Movie"),
+            Some("tvshows") => Some("Series"),
+            Some("music") => Some("MusicAlbum"),
+            _ => None,
+        };
+        if let Some(types) = types {
+            query.push(("IncludeItemTypes", types));
+            query.push(("Recursive", "true"));
+        }
+        self.items("/Items", &query)
+    }
+
+    pub fn artist_albums(&self, artist_id: &str) -> Result<Vec<Item>> {
+        Ok(self
+            .items(
+                "/Items",
+                &[
+                    ("AlbumArtistIds", artist_id),
+                    ("IncludeItemTypes", "MusicAlbum"),
+                    ("Recursive", "true"),
+                    ("SortBy", "ProductionYear,SortName"),
+                ],
+            )?
+            .0)
+    }
+
+    pub fn seasons(&self, series_id: &str) -> Result<Vec<Item>> {
+        Ok(self.items(&format!("/Shows/{series_id}/Seasons"), &[])?.0)
+    }
+
+    pub fn episodes(&self, series_id: &str, season_id: Option<&str>) -> Result<Vec<Item>> {
+        let mut query = vec![];
+        if let Some(season_id) = season_id {
+            query.push(("seasonId", season_id));
+        }
+        Ok(self
+            .items(&format!("/Shows/{series_id}/Episodes"), &query)?
+            .0)
+    }
+
+    pub fn album_tracks(&self, album_id: &str) -> Result<Vec<Item>> {
+        Ok(self
+            .items(
+                "/Items",
+                &[
+                    ("ParentId", album_id),
+                    ("IncludeItemTypes", "Audio"),
+                    ("Recursive", "true"),
+                    ("SortBy", "ParentIndexNumber,IndexNumber,SortName"),
+                ],
+            )?
+            .0)
+    }
+
+    pub fn resume(&self) -> Result<Vec<Item>> {
+        Ok(self
+            .items(
+                &format!("/Users/{}/Items/Resume", self.user_id),
+                &[("Limit", "24"), ("MediaTypes", "Video")],
+            )?
+            .0)
+    }
+
+    pub fn next_up(&self) -> Result<Vec<Item>> {
+        Ok(self.items("/Shows/NextUp", &[("Limit", "24")])?.0)
+    }
+
+    pub fn latest(&self, view_id: &str) -> Result<Vec<Item>> {
+        self.get(
+            &format!("/Users/{}/Items/Latest", self.user_id),
+            &[
+                ("ParentId", view_id),
+                ("Limit", "24"),
+                ("Fields", FIELDS),
+                ("EnableImageTypes", "Primary,Backdrop"),
+            ],
+        )
+    }
+
+    pub fn search(&self, term: &str) -> Result<Vec<Item>> {
+        Ok(self
+            .items(
+                "/Items",
+                &[
+                    ("searchTerm", term),
+                    ("Recursive", "true"),
+                    ("Limit", "100"),
+                    (
+                        "IncludeItemTypes",
+                        "Movie,Series,Episode,MusicAlbum,Audio,MusicArtist",
+                    ),
+                ],
+            )?
+            .0)
+    }
+
+    /// URL of the poster or cover that best represents `item`, about `width` pixels wide.
+    pub fn image_url(&self, item: &Item, width: u32) -> Option<String> {
+        let (id, tag) = if let Some(tag) = item.image_tags.get("Primary") {
+            (item.id.as_str(), tag.as_str())
+        } else if let (Some(id), Some(tag)) = (&item.album_id, &item.album_primary_image_tag) {
+            (id.as_str(), tag.as_str())
+        } else if let (Some(id), Some(tag)) = (&item.series_id, &item.series_primary_image_tag) {
+            (id.as_str(), tag.as_str())
+        } else {
+            return None;
+        };
+        Some(format!(
+            "{}/Items/{id}/Images/Primary?fillWidth={width}&quality=90&tag={tag}",
+            self.base
+        ))
+    }
+
+    /// Direct stream of the original file; mpv decodes every format itself,
+    /// so the server never has to transcode.
+    pub fn stream_url(&self, item: &Item) -> String {
+        let kind = if item.is_audio() { "Audio" } else { "Videos" };
+        format!("{}/{kind}/{}/stream?static=true", self.base, item.id)
+    }
+
+    fn report(&self, path: &str, item_id: &str, secs: f64, paused: bool) {
+        let _ = self.post(
+            path,
+            json!({
+                "ItemId": item_id,
+                "PositionTicks": (secs.max(0.0) * TICKS_PER_SECOND) as i64,
+                "IsPaused": paused,
+                "CanSeek": true,
+                "PlayMethod": "DirectPlay",
+            }),
+        );
+    }
+
+    pub fn report_start(&self, item_id: &str, secs: f64) {
+        self.report("/Sessions/Playing", item_id, secs, false);
+    }
+
+    pub fn report_progress(&self, item_id: &str, secs: f64, paused: bool) {
+        self.report("/Sessions/Playing/Progress", item_id, secs, paused);
+    }
+
+    pub fn report_stop(&self, item_id: &str, secs: f64) {
+        self.report("/Sessions/Playing/Stopped", item_id, secs, false);
+    }
+}

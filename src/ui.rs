@@ -1,0 +1,1581 @@
+//! The single root view: login, library browsing, detail pages, downloads,
+//! the now-playing bar and the embedded video player.
+
+use crate::api::{Client, Item};
+use crate::config::Config;
+use crate::downloads::{Downloads, State};
+use crate::images;
+use crate::input::{FieldEvent, TextField};
+use crate::player::{Player, Track};
+use anyhow::Result;
+use gpui::{
+    AnyElement, App, ClickEvent, Context, Div, Entity, FocusHandle, KeyDownEvent, MouseButton,
+    MouseDownEvent, ObjectFit, SharedString, Stateful, Subscription, UniformListScrollHandle,
+    Window, div, img, prelude::*, px, relative, rgb, rgba, uniform_list,
+};
+use std::ops::Range;
+use std::time::{Duration, Instant};
+
+const BG: u32 = 0x0f1115;
+const PANEL: u32 = 0x171a21;
+const HOVER: u32 = 0x252a36;
+const TEXT: u32 = 0xe6e8ee;
+const MUTED: u32 = 0x8b91a1;
+const ACCENT: u32 = 0x00a4dc;
+
+const SIDEBAR_W: f32 = 220.;
+const CARD_W: f32 = 150.;
+const CARD_GAP: f32 = 18.;
+const PAGE_PAD: f32 = 24.;
+const SEEK_PAD: f32 = 16.;
+/// Upper bound for the software-rendered video frame; larger frames cost
+/// CPU time for scaling and upload without looking much better.
+const MAX_VIDEO: (f32, f32) = (1920., 1200.);
+
+#[derive(PartialEq)]
+enum Kind {
+    Home,
+    Grid,
+    Series,
+    Album,
+    Detail,
+    Downloads,
+}
+
+struct Page {
+    id: u64,
+    kind: Kind,
+    title: String,
+    item: Option<Item>,
+    items: Vec<Item>,
+    sections: Vec<(String, Vec<Item>)>,
+    seasons: Vec<Item>,
+    season: usize,
+    loading: bool,
+    error: Option<String>,
+    scroll: UniformListScrollHandle,
+}
+
+pub struct AppView {
+    config: Config,
+    client: Option<Client>,
+    player: Entity<Player>,
+    downloads: Entity<Downloads>,
+    server: Entity<TextField>,
+    username: Entity<TextField>,
+    password: Entity<TextField>,
+    search: Entity<TextField>,
+    login_error: Option<String>,
+    busy: bool,
+    views: Vec<Item>,
+    pages: Vec<Page>,
+    next_page: u64,
+    cols: usize,
+    focus: FocusHandle,
+    show_video: bool,
+    controls_until: Instant,
+    osd: Option<(String, Instant)>,
+    _subscriptions: Vec<Subscription>,
+}
+
+fn clock(seconds: f64) -> String {
+    let total = seconds.max(0.0) as u64;
+    let (h, m, s) = (total / 3600, total / 60 % 60, total % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+fn base_button(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    background: u32,
+    hovered: u32,
+) -> Stateful<Div> {
+    // gpui allows `hover` to be set only once per element, so both button
+    // flavours pass their colours in here instead of restyling each other.
+    div()
+        .id(id.into())
+        .px_3()
+        .py_1p5()
+        .rounded_md()
+        .bg(rgb(background))
+        .hover(move |s| s.bg(rgb(hovered)))
+        .cursor_pointer()
+        .flex_none()
+        .child(label.into())
+}
+
+fn button(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Stateful<Div> {
+    base_button(id, label, HOVER, 0x323848)
+}
+
+fn primary(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Stateful<Div> {
+    base_button(id, label, ACCENT, 0x19b5ea)
+        .text_color(rgb(0x04121a))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+}
+
+fn poster(item: &Item, client: &Client, width: f32, height: f32, cx: &mut App) -> Div {
+    let image = client
+        .image_url(item, 320)
+        .and_then(|url| images::get(&url, cx));
+    let fit = if item.is_square() && height > width {
+        ObjectFit::Contain
+    } else {
+        ObjectFit::Cover
+    };
+    let frame = div()
+        .w(px(width))
+        .h(px(height))
+        .flex_none()
+        .relative()
+        .rounded_md()
+        .overflow_hidden()
+        .bg(rgb(PANEL))
+        .flex()
+        .items_center()
+        .justify_center();
+    let frame = match image {
+        Some(image) => frame.child(img(image).size_full().rounded_md().object_fit(fit)),
+        None => frame.child(
+            div()
+                .text_2xl()
+                .text_color(rgb(0x3a4050))
+                .child(item.name.chars().next().unwrap_or('?').to_string()),
+        ),
+    };
+    frame
+        .when_some(item.progress(), |frame, fraction| {
+            frame.child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .h(px(4.))
+                    .w(relative(fraction))
+                    .bg(rgb(ACCENT)),
+            )
+        })
+        .when(item.played(), |frame| {
+            frame.child(
+                div()
+                    .absolute()
+                    .top_1()
+                    .right_1()
+                    .px_1p5()
+                    .rounded_full()
+                    .bg(rgb(ACCENT))
+                    .text_xs()
+                    .text_color(rgb(0x04121a))
+                    .child("✓"),
+            )
+        })
+}
+
+fn card(item: &Item, client: &Client, square: bool, cx: &mut Context<AppView>) -> AnyElement {
+    let height = if square { CARD_W } else { CARD_W * 1.5 };
+    let target = item.clone();
+    div()
+        .id(SharedString::from(format!("card-{}", item.id)))
+        .w(px(CARD_W))
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .cursor_pointer()
+        .hover(|s| s.opacity(0.8))
+        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            this.open_item(&target, window, cx)
+        }))
+        .child(poster(item, client, CARD_W, height, cx))
+        .child(div().truncate().child(item.name.clone()))
+        .child(
+            div()
+                .h(px(16.))
+                .text_xs()
+                .text_color(rgb(MUTED))
+                .truncate()
+                .child(item.subtitle()),
+        )
+        .into_any_element()
+}
+
+impl AppView {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let config = Config::load();
+        let player = cx.new(|cx| Player::new(config.volume.unwrap_or(100.0), cx));
+        let downloads = cx.new(|_| Downloads::new(config.download_dir()));
+        let server = cx.new(|cx| TextField::new("Server, e.g. http://192.168.1.10:8096", false, cx));
+        let username = cx.new(|cx| TextField::new("User name", false, cx));
+        let password = cx.new(|cx| TextField::new("Password", true, cx));
+        let search = cx.new(|cx| TextField::new("Search", false, cx));
+        server.update(cx, |field, _| field.text = config.server.clone());
+        username.update(cx, |field, _| field.text = config.username.clone());
+
+        let mut subscriptions = vec![
+            cx.observe(&player, |this, player, cx| {
+                if !player.read(cx).active {
+                    this.show_video = false;
+                }
+                cx.notify();
+            }),
+            cx.observe(&downloads, |_, _, cx| cx.notify()),
+            cx.subscribe_in(&search, window, |this, _, event, _, cx| {
+                if matches!(event, FieldEvent::Submit) {
+                    this.open_search(cx);
+                }
+            }),
+        ];
+        let fields = [server.clone(), username.clone(), password.clone()];
+        for (index, field) in fields.iter().enumerate() {
+            let next = fields[(index + 1) % fields.len()].clone();
+            subscriptions.push(cx.subscribe_in(
+                field,
+                window,
+                move |this, _, event, window, cx| match event {
+                    FieldEvent::Submit => this.login(cx),
+                    FieldEvent::Tab => {
+                        let focus = next.read(cx).focus.clone();
+                        window.focus(&focus, cx)
+                    }
+                },
+            ));
+        }
+
+        let mut this = Self {
+            client: None,
+            player,
+            downloads,
+            server,
+            username,
+            password,
+            search,
+            login_error: None,
+            busy: false,
+            views: Vec::new(),
+            pages: Vec::new(),
+            next_page: 0,
+            cols: 4,
+            focus: cx.focus_handle(),
+            show_video: false,
+            controls_until: Instant::now(),
+            osd: None,
+            _subscriptions: subscriptions,
+            config,
+        };
+        if this.config.logged_in() {
+            let client = Client::new(
+                &this.config.server,
+                &this.config.token,
+                &this.config.user_id,
+                &this.config.device_id,
+            );
+            this.enter(client, cx);
+        }
+        this
+    }
+
+    // ---- session -------------------------------------------------------
+
+    fn login(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let server = self.server.read(cx).text.clone();
+        let username = self.username.read(cx).text.clone();
+        let password = self.password.read(cx).text.clone();
+        if server.trim().is_empty() || username.trim().is_empty() {
+            self.login_error = Some("Enter a server address and a user name.".into());
+            cx.notify();
+            return;
+        }
+        self.busy = true;
+        self.login_error = None;
+        cx.notify();
+
+        let device_id = self.config.device_id.clone();
+        let name = username.clone();
+        let attempt = cx.background_spawn(async move {
+            Client::login(&server, name.trim(), &password, &device_id)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = attempt.await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                match result {
+                    Ok(client) => {
+                        this.config.server = client.base.clone();
+                        this.config.username = username.trim().to_string();
+                        this.config.user_id = client.user_id.clone();
+                        this.config.token = client.token.clone();
+                        this.config.save();
+                        this.password.update(cx, |field, _| field.text.clear());
+                        this.enter(client, cx);
+                    }
+                    Err(error) => this.login_error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn enter(&mut self, client: Client, cx: &mut Context<Self>) {
+        self.player
+            .update(cx, |player, _| player.set_client(Some(client.clone())));
+        self.downloads
+            .update(cx, |downloads, _| downloads.set_client(Some(client.clone())));
+        self.client = Some(client.clone());
+
+        let views = cx.background_spawn(async move { client.views() });
+        cx.spawn(async move |this, cx| {
+            if let Ok(views) = views.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.views = views;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        self.open_home(cx);
+    }
+
+    fn logout(&mut self, cx: &mut Context<Self>) {
+        self.player.update(cx, |player, cx| {
+            player.stop(cx);
+            player.set_client(None);
+        });
+        self.downloads
+            .update(cx, |downloads, _| downloads.set_client(None));
+        self.config.token.clear();
+        self.config.save();
+        self.client = None;
+        self.views.clear();
+        self.pages.clear();
+        cx.notify();
+    }
+
+    // ---- navigation ----------------------------------------------------
+
+    fn page(&mut self, kind: Kind, title: &str, item: Option<Item>) -> u64 {
+        self.next_page += 1;
+        self.pages.push(Page {
+            id: self.next_page,
+            loading: !matches!(kind, Kind::Detail | Kind::Downloads),
+            kind,
+            title: title.to_string(),
+            item,
+            items: Vec::new(),
+            sections: Vec::new(),
+            seasons: Vec::new(),
+            season: 0,
+            error: None,
+            scroll: UniformListScrollHandle::new(),
+        });
+        self.next_page
+    }
+
+    /// Runs `work` on a background thread and hands its result to `apply`,
+    /// unless the page was closed in the meantime.
+    fn load<T: Send + 'static>(
+        &mut self,
+        page_id: u64,
+        cx: &mut Context<Self>,
+        work: impl FnOnce(Client) -> Result<T> + Send + 'static,
+        apply: impl FnOnce(&mut Page, T) + 'static,
+    ) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let work = cx.background_spawn(async move { work(client) });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(page) = this.pages.iter_mut().find(|p| p.id == page_id) {
+                    page.loading = false;
+                    match result {
+                        Ok(value) => apply(page, value),
+                        Err(error) => page.error = Some(error.to_string()),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn back(&mut self, cx: &mut Context<Self>) {
+        if self.pages.len() > 1 {
+            self.pages.pop();
+            cx.notify();
+        }
+    }
+
+    fn open_home(&mut self, cx: &mut Context<Self>) {
+        self.pages.clear();
+        let id = self.page(Kind::Home, "Home", None);
+        self.load(
+            id,
+            cx,
+            |client| {
+                let mut sections = vec![
+                    ("Continue watching".to_string(), client.resume()?),
+                    (
+                        "Next up".to_string(),
+                        client.next_up().unwrap_or_default(),
+                    ),
+                ];
+                for view in client.views()? {
+                    if let Ok(latest) = client.latest(&view.id) {
+                        sections.push((format!("Latest in {}", view.name), latest));
+                    }
+                }
+                sections.retain(|(_, items)| !items.is_empty());
+                Ok(sections)
+            },
+            |page, sections| page.sections = sections,
+        );
+        cx.notify();
+    }
+
+    fn open_library(&mut self, view: &Item, root: bool, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        if root {
+            self.pages.clear();
+        }
+        let id = self.page(Kind::Grid, &view.name, Some(view.clone()));
+        let view = view.clone();
+        // Load page by page so the first posters show up immediately.
+        cx.spawn(async move |this, cx| {
+            let mut start = 0;
+            loop {
+                let fetch = cx.background_spawn({
+                    let (client, view) = (client.clone(), view.clone());
+                    async move { client.library_page(&view, start, 300) }
+                });
+                let result = fetch.await;
+                let more = this.update(cx, |this, cx| {
+                    cx.notify();
+                    let Some(page) = this.pages.iter_mut().find(|p| p.id == id) else {
+                        return false;
+                    };
+                    match result {
+                        Ok((items, total)) => {
+                            let got = items.len();
+                            page.items.extend(items);
+                            let more = got > 0 && page.items.len() < total;
+                            page.loading = more;
+                            more
+                        }
+                        Err(error) => {
+                            page.loading = false;
+                            page.error = Some(error.to_string());
+                            false
+                        }
+                    }
+                });
+                if !matches!(more, Ok(true)) {
+                    break;
+                }
+                start += 300;
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn open_search(&mut self, cx: &mut Context<Self>) {
+        let term = self.search.read(cx).text.trim().to_string();
+        if term.is_empty() {
+            return;
+        }
+        self.pages.clear();
+        let id = self.page(Kind::Grid, &format!("Results for \"{term}\""), None);
+        self.load(
+            id,
+            cx,
+            move |client| client.search(&term),
+            |page, items| page.items = items,
+        );
+        cx.notify();
+    }
+
+    fn open_downloads(&mut self, cx: &mut Context<Self>) {
+        self.pages.clear();
+        self.page(Kind::Downloads, "Downloads", None);
+        cx.notify();
+    }
+
+    fn open_item(&mut self, item: &Item, window: &mut Window, cx: &mut Context<Self>) {
+        let target = item.clone();
+        match item.kind.as_str() {
+            "Series" => {
+                let id = self.page(Kind::Series, &item.name, Some(target.clone()));
+                self.load(
+                    id,
+                    cx,
+                    move |client| {
+                        let seasons = client.seasons(&target.id)?;
+                        let first = seasons.first().map(|s| s.id.clone());
+                        let episodes = client.episodes(&target.id, first.as_deref())?;
+                        Ok((seasons, episodes))
+                    },
+                    |page, (seasons, episodes)| {
+                        page.seasons = seasons;
+                        page.items = episodes;
+                    },
+                );
+            }
+            "Season" => {
+                let id = self.page(Kind::Grid, &item.name, Some(target.clone()));
+                self.load(
+                    id,
+                    cx,
+                    move |client| {
+                        let series = target.series_id.clone().unwrap_or_default();
+                        client.episodes(&series, Some(&target.id))
+                    },
+                    |page, items| page.items = items,
+                );
+            }
+            "MusicAlbum" => {
+                let id = self.page(Kind::Album, &item.name, Some(target.clone()));
+                self.load(
+                    id,
+                    cx,
+                    move |client| client.album_tracks(&target.id),
+                    |page, items| page.items = items,
+                );
+            }
+            "MusicArtist" => {
+                let id = self.page(Kind::Grid, &item.name, Some(target.clone()));
+                self.load(
+                    id,
+                    cx,
+                    move |client| client.artist_albums(&target.id),
+                    |page, items| page.items = items,
+                );
+            }
+            "Audio" => self.play(vec![target], 0, false, window, cx),
+            _ if item.is_video() => {
+                self.page(Kind::Detail, &item.name, Some(target));
+            }
+            _ => self.open_library(item, false, cx),
+        }
+        cx.notify();
+    }
+
+    fn select_season(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(page) = self.pages.last_mut() else {
+            return;
+        };
+        let (Some(series), Some(season)) = (page.item.clone(), page.seasons.get(index).cloned())
+        else {
+            return;
+        };
+        page.season = index;
+        page.items.clear();
+        page.loading = true;
+        let id = page.id;
+        self.load(
+            id,
+            cx,
+            move |client| client.episodes(&series.id, Some(&season.id)),
+            move |page, items| {
+                if page.season == index {
+                    page.items = items;
+                }
+            },
+        );
+        cx.notify();
+    }
+
+    // ---- playback ------------------------------------------------------
+
+    fn play(
+        &mut self,
+        items: Vec<Item>,
+        index: usize,
+        resume: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(client), Some(first)) = (self.client.clone(), items.get(index).cloned()) else {
+            return;
+        };
+        let downloads = self.downloads.read(cx);
+        let queue: Vec<Track> = items
+            .into_iter()
+            .map(|item| {
+                let source = downloads
+                    .local_path(&item.id)
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| client.stream_url(&item));
+                Track { item, source }
+            })
+            .collect();
+        let start = if resume { first.resume_secs() } else { 0.0 };
+        self.player
+            .update(cx, |player, cx| player.play(queue, index, start, cx));
+        if first.is_video() {
+            self.show_video(window, cx);
+        }
+    }
+
+    fn show_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_video = true;
+        self.controls_until = Instant::now() + Duration::from_secs(3);
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn close_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.is_fullscreen() {
+            window.toggle_fullscreen();
+        }
+        self.show_video = false;
+        self.player.update(cx, |player, cx| player.stop(cx));
+        cx.notify();
+    }
+
+    fn change_volume(&mut self, delta: f64, cx: &mut Context<Self>) {
+        let volume = self.player.update(cx, |player, cx| {
+            player.set_volume(player.volume + delta, cx);
+            player.volume
+        });
+        self.config.volume = Some(volume);
+        self.config.save();
+        self.osd = Some((
+            format!("Volume {volume:.0}%"),
+            Instant::now() + Duration::from_secs(2),
+        ));
+    }
+
+    fn cycle(&mut self, kind: &'static str, cx: &mut Context<Self>) {
+        let label = self.player.update(cx, |player, _| player.cycle_track(kind));
+        let name = if kind == "sub" { "Subtitles" } else { "Audio" };
+        self.osd = Some((
+            format!("{name}: {label}"),
+            Instant::now() + Duration::from_secs(2),
+        ));
+        cx.notify();
+    }
+
+    fn video_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.controls_until = Instant::now() + Duration::from_secs(3);
+        let player = self.player.clone();
+        match event.keystroke.key.as_str() {
+            "space" => player.update(cx, |p, cx| p.toggle_pause(cx)),
+            "left" => player.update(cx, |p, cx| p.seek_by(-10.0, cx)),
+            "right" => player.update(cx, |p, cx| p.seek_by(30.0, cx)),
+            "up" => self.change_volume(5.0, cx),
+            "down" => self.change_volume(-5.0, cx),
+            "f" => window.toggle_fullscreen(),
+            "s" => self.cycle("sub", cx),
+            "a" => self.cycle("audio", cx),
+            "escape" if window.is_fullscreen() => window.toggle_fullscreen(),
+            "escape" => self.close_video(window, cx),
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    fn seek_click(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let width = f32::from(window.viewport_size().width);
+        let x = f32::from(event.position.x);
+        let fraction = ((x - SEEK_PAD) / (width - 2. * SEEK_PAD)).clamp(0., 1.) as f64;
+        self.player.update(cx, |player, cx| {
+            player.seek_to(fraction * player.duration, cx)
+        });
+    }
+
+    // ---- rendering -----------------------------------------------------
+
+    fn seek_bar(&self, position: f64, duration: f64, cx: &mut Context<Self>) -> impl IntoElement {
+        let fraction = if duration > 0.0 {
+            (position / duration).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        div()
+            .id("seek")
+            .w_full()
+            .h(px(14.))
+            .px(px(SEEK_PAD))
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::seek_click))
+            .child(
+                div()
+                    .w_full()
+                    .h(px(4.))
+                    .rounded_full()
+                    .bg(rgba(0xffffff30))
+                    .child(
+                        div()
+                            .h_full()
+                            .rounded_full()
+                            .w(relative(fraction))
+                            .bg(rgb(ACCENT)),
+                    ),
+            )
+    }
+
+    fn download_button(&self, item: &Item, compact: bool, cx: &mut Context<Self>) -> AnyElement {
+        let status = self
+            .downloads
+            .read(cx)
+            .get(&item.id)
+            .map(|d| (d.state.clone(), d.fraction()));
+        let (label, remove): (String, bool) = match &status {
+            None if compact => ("⬇".into(), false),
+            None => ("⬇  Download".into(), false),
+            Some((State::Queued, _)) => ("Queued ✕".into(), true),
+            Some((State::Active, fraction)) => (format!("{:.0}% ✕", fraction * 100.), true),
+            Some((State::Done, _)) if compact => ("✓ Saved".into(), true),
+            Some((State::Done, _)) => ("✓ Downloaded (remove)".into(), true),
+            Some((State::Failed(_), _)) => ("Failed, retry".into(), false),
+        };
+        let downloads = self.downloads.clone();
+        let item = item.clone();
+        button(SharedString::from(format!("dl-{}", item.id)), label)
+            .when(compact, |b| b.text_xs().px_2().py_1())
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                downloads.update(cx, |downloads, cx| {
+                    if remove {
+                        downloads.remove(&item.id, cx)
+                    } else {
+                        downloads.enqueue(&item, cx)
+                    }
+                });
+            })
+            .into_any_element()
+    }
+
+    fn render_login(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(380.))
+                    .p_6()
+                    .rounded_lg()
+                    .bg(rgb(PANEL))
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(div().text_xl().child("Connect to Jellyfin"))
+                    .child(self.server.clone())
+                    .child(self.username.clone())
+                    .child(self.password.clone())
+                    .when_some(self.login_error.clone(), |form, error| {
+                        form.child(div().text_color(rgb(0xff6b6b)).child(error))
+                    })
+                    .child(
+                        primary("login", if self.busy { "Signing in…" } else { "Sign in" })
+                            .flex()
+                            .justify_center()
+                            .on_click(cx.listener(|this, _, _, cx| this.login(cx))),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let entry = |id: SharedString, label: String| {
+            div()
+                .id(id)
+                .px_3()
+                .py_1p5()
+                .rounded_md()
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(HOVER)))
+                .truncate()
+                .child(label)
+        };
+        let mut sidebar = div()
+            .w(px(SIDEBAR_W))
+            .h_full()
+            .flex_none()
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .bg(rgb(PANEL))
+            .child(div().pb_2().child(self.search.clone()))
+            .child(
+                entry("nav-home".into(), "Home".into())
+                    .on_click(cx.listener(|this, _, _, cx| this.open_home(cx))),
+            );
+        for view in self.views.clone() {
+            let label = view.name.clone();
+            sidebar = sidebar.child(
+                entry(format!("nav-{}", view.id).into(), label)
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_library(&view, true, cx))),
+            );
+        }
+        let active = self
+            .downloads
+            .read(cx)
+            .list
+            .iter()
+            .filter(|d| matches!(d.state, State::Active | State::Queued))
+            .count();
+        let downloads_label = if active > 0 {
+            format!("Downloads ({active})")
+        } else {
+            "Downloads".to_string()
+        };
+        sidebar
+            .child(
+                entry("nav-downloads".into(), downloads_label)
+                    .on_click(cx.listener(|this, _, _, cx| this.open_downloads(cx))),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .px_3()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .truncate()
+                    .child(self.config.username.clone()),
+            )
+            .child(
+                entry("nav-logout".into(), "Sign out".into())
+                    .text_color(rgb(MUTED))
+                    .on_click(cx.listener(|this, _, _, cx| this.logout(cx))),
+            )
+    }
+
+    fn render_grid(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(page) = self.pages.last() else {
+            return div().into_any_element();
+        };
+        let cols = self.cols.max(1);
+        let rows = page.items.len().div_ceil(cols);
+        uniform_list(
+            SharedString::from(format!("grid-{}", page.id)),
+            rows,
+            cx.processor(move |this, range: Range<usize>, _window, cx| {
+                let (Some(page), Some(client)) = (this.pages.last(), this.client.clone()) else {
+                    return Vec::new();
+                };
+                let square = !page.items.is_empty() && page.items.iter().all(|i| i.is_square());
+                let rows: Vec<Vec<Item>> = range
+                    .map(|row| {
+                        let end = ((row + 1) * cols).min(page.items.len());
+                        page.items[(row * cols).min(end)..end].to_vec()
+                    })
+                    .collect();
+                rows.into_iter()
+                    .map(|row| {
+                        div()
+                            .flex()
+                            .gap(px(CARD_GAP))
+                            .pb(px(CARD_GAP))
+                            .children(row.iter().map(|item| card(item, &client, square, cx)))
+                    })
+                    .collect()
+            }),
+        )
+        .track_scroll(&page.scroll)
+        .size_full()
+        .into_any_element()
+    }
+
+    fn render_home(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let (Some(page), Some(client)) = (self.pages.last(), self.client.clone()) else {
+            return div().into_any_element();
+        };
+        let sections = page.sections.clone();
+        let mut column = div()
+            .id("home")
+            .size_full()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_5();
+        for (index, (title, items)) in sections.iter().enumerate() {
+            let square = items.iter().all(|i| i.is_square());
+            column = column.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(div().text_lg().child(title.clone()))
+                    .child(
+                        div()
+                            .id(("home-row", index))
+                            .flex()
+                            .gap(px(CARD_GAP))
+                            .overflow_x_scroll()
+                            .children(items.iter().map(|item| card(item, &client, square, cx))),
+                    ),
+            );
+        }
+        column.into_any_element()
+    }
+
+    fn render_header(&self, item: &Item, client: &Client, cx: &mut Context<Self>) -> Div {
+        let square = item.is_square();
+        let mut facts = Vec::new();
+        if let Some(year) = item.production_year {
+            facts.push(year.to_string());
+        }
+        if let Some(runtime) = item.runtime_secs() {
+            facts.push(format!("{} min", (runtime / 60.0).round()));
+        }
+        if let Some(rating) = &item.official_rating {
+            facts.push(rating.clone());
+        }
+        if let Some(rating) = item.community_rating {
+            facts.push(format!("★ {rating:.1}"));
+        }
+        let subtitle = match item.kind.as_str() {
+            "Episode" | "MusicAlbum" => item.subtitle(),
+            _ => String::new(),
+        };
+        div()
+            .flex()
+            .gap_5()
+            .child(poster(
+                item,
+                client,
+                180.,
+                if square { 180. } else { 270. },
+                cx,
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(div().text_2xl().child(item.name.clone()))
+                    .when(!subtitle.is_empty(), |d| {
+                        d.child(div().text_color(rgb(MUTED)).child(subtitle))
+                    })
+                    .child(div().text_color(rgb(MUTED)).child(facts.join("  ·  ")))
+                    .when_some(item.overview.clone(), |d, overview| {
+                        d.child(div().max_w(px(720.)).line_clamp(8).child(overview))
+                    }),
+            )
+    }
+
+    fn render_detail(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let (Some(item), Some(client)) = (
+            self.pages.last().and_then(|p| p.item.clone()),
+            self.client.clone(),
+        ) else {
+            return div().into_any_element();
+        };
+        let resume = item.resume_secs();
+        let mut actions = div().flex().gap_2().pt_2();
+        if resume > 10.0 {
+            let target = item.clone();
+            actions = actions.child(
+                primary("resume", format!("▶  Resume from {}", clock(resume))).on_click(
+                    cx.listener(move |this, _, window, cx| {
+                        this.play(vec![target.clone()], 0, true, window, cx)
+                    }),
+                ),
+            );
+        }
+        let target = item.clone();
+        let play_label = if resume > 10.0 {
+            "Play from start"
+        } else {
+            "▶  Play"
+        };
+        let play = if resume > 10.0 {
+            button("play", play_label)
+        } else {
+            primary("play", play_label)
+        };
+        actions = actions
+            .child(play.on_click(cx.listener(move |this, _, window, cx| {
+                this.play(vec![target.clone()], 0, false, window, cx)
+            })))
+            .child(self.download_button(&item, false, cx));
+        div()
+            .id("detail")
+            .size_full()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(self.render_header(&item, &client, cx))
+            .child(actions)
+            .into_any_element()
+    }
+
+    /// Series and album pages: a header plus a list of episodes or tracks.
+    fn render_children(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(client) = self.client.clone() else {
+            return div().into_any_element();
+        };
+        let Some(page) = self.pages.last() else {
+            return div().into_any_element();
+        };
+        let Some(item) = page.item.clone() else {
+            return div().into_any_element();
+        };
+        let (items, seasons, selected) = (page.items.clone(), page.seasons.clone(), page.season);
+        let is_series = page.kind == Kind::Series;
+
+        let downloads = self.downloads.clone();
+        let whole = if is_series {
+            seasons.get(selected).cloned().unwrap_or(item.clone())
+        } else {
+            item.clone()
+        };
+        let all = items.clone();
+        let actions = div()
+            .flex()
+            .gap_2()
+            .pt_2()
+            .child(primary("play-all", "▶  Play").on_click(cx.listener(
+                move |this, _, window, cx| this.play(all.clone(), 0, false, window, cx),
+            )))
+            .child(
+                button(
+                    "download-all",
+                    if is_series {
+                        "⬇  Download season"
+                    } else {
+                        "⬇  Download album"
+                    },
+                )
+                .on_click(move |_, _, cx| {
+                    downloads.update(cx, |downloads, cx| downloads.enqueue(&whole, cx))
+                }),
+            );
+
+        let mut column = div()
+            .id("children")
+            .size_full()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(self.render_header(&item, &client, cx))
+            .child(actions);
+
+        if seasons.len() > 1 {
+            let mut tabs = div().flex().flex_wrap().gap_2();
+            for (index, season) in seasons.iter().enumerate() {
+                tabs = tabs.child(
+                    button(("season", index).1.to_string(), season.name.clone())
+                        .when(index == selected, |b| {
+                            b.bg(rgb(ACCENT)).text_color(rgb(0x04121a))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| this.select_season(index, cx))),
+                );
+            }
+            column = column.child(tabs);
+        }
+
+        let mut list = div().flex().flex_col();
+        for (index, child) in items.iter().enumerate() {
+            let queue = items.clone();
+            let resume = child.resume_secs() > 10.0;
+            let state = if child.played() {
+                "✓".to_string()
+            } else if let Some(fraction) = child.progress() {
+                format!("{:.0}%", fraction * 100.)
+            } else {
+                String::new()
+            };
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("row-{}", child.id)))
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(HOVER)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.play(queue.clone(), index, resume, window, cx)
+                    }))
+                    .child(
+                        div()
+                            .w(px(28.))
+                            .text_color(rgb(MUTED))
+                            .child(child.index_number.map(|n| n.to_string()).unwrap_or_default()),
+                    )
+                    .child(div().flex_1().min_w(px(0.)).truncate().child(child.name.clone()))
+                    .child(div().text_color(rgb(ACCENT)).child(state))
+                    .child(
+                        div()
+                            .w(px(56.))
+                            .text_color(rgb(MUTED))
+                            .child(child.runtime_secs().map(clock).unwrap_or_default()),
+                    )
+                    .child(self.download_button(child, true, cx)),
+            );
+        }
+        column.child(list).into_any_element()
+    }
+
+    fn render_downloads(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let _ = window;
+        let downloads = self.downloads.read(cx);
+        let folder = downloads.dir.to_string_lossy().into_owned();
+        let rows: Vec<(Item, State, f32)> = downloads
+            .list
+            .iter()
+            .map(|d| (d.item.clone(), d.state.clone(), d.fraction()))
+            .collect();
+        let mut column = div()
+            .id("downloads")
+            .size_full()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .pb_2()
+                    .text_color(rgb(MUTED))
+                    .child(format!("Saved to {folder}")),
+            );
+        if rows.is_empty() {
+            column = column.child(div().text_color(rgb(MUTED)).child(
+                "Nothing downloaded yet. Use the download button on a movie, season or album.",
+            ));
+        }
+        for (item, state, fraction) in rows {
+            let done = state == State::Done;
+            let target = item.clone();
+            let status = match &state {
+                State::Queued => "Queued".to_string(),
+                State::Active => format!("{:.0}%", fraction * 100.),
+                State::Done => "Play".to_string(),
+                State::Failed(error) => format!("Failed: {error}"),
+            };
+            column = column.child(
+                div()
+                    .id(SharedString::from(format!("dlrow-{}", item.id)))
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .hover(|s| s.bg(rgb(HOVER)))
+                    .when(done, |row| {
+                        row.cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.play(vec![target.clone()], 0, true, window, cx)
+                            }))
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .child(div().truncate().child(item.name.clone()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .truncate()
+                                    .child(item.subtitle()),
+                            ),
+                    )
+                    .when(state == State::Active, |row| {
+                        row.child(
+                            div()
+                                .w(px(160.))
+                                .h(px(4.))
+                                .rounded_full()
+                                .bg(rgb(HOVER))
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .rounded_full()
+                                        .w(relative(fraction))
+                                        .bg(rgb(ACCENT)),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .max_w(px(260.))
+                            .truncate()
+                            .text_color(rgb(if done { ACCENT } else { MUTED }))
+                            .child(status),
+                    )
+                    .child(self.download_button(&item, true, cx)),
+            );
+        }
+        column.into_any_element()
+    }
+
+    fn render_now_playing(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let player = self.player.read(cx);
+        let client = self.client.clone()?;
+        let track = player.current()?.clone();
+        let (position, duration, paused, video) = (
+            player.position,
+            player.duration,
+            player.paused,
+            player.is_video(),
+        );
+        let handle = self.player.clone();
+        let control = move |id: &'static str,
+                            label: &'static str,
+                            action: fn(&mut Player, &mut Context<Player>)| {
+            let handle = handle.clone();
+            button(id, label)
+                .bg(rgb(PANEL))
+                .on_click(move |_, _, cx| handle.update(cx, action))
+        };
+        Some(
+            div()
+                .w_full()
+                .flex_none()
+                .bg(rgb(PANEL))
+                .border_t_1()
+                .border_color(rgb(HOVER))
+                .flex()
+                .flex_col()
+                .child(self.seek_bar(position, duration, cx))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .px_4()
+                        .pb_2()
+                        .child(poster(&track.item, &client, 44., 44., cx))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .child(div().truncate().child(track.item.name.clone()))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(MUTED))
+                                        .truncate()
+                                        .child(track.item.subtitle()),
+                                ),
+                        )
+                        .child(control("np-prev", "⏮", |p, cx| p.skip(-1, cx)))
+                        .child(control(
+                            "np-toggle",
+                            if paused { "▶" } else { "⏸" },
+                            |p, cx| p.toggle_pause(cx),
+                        ))
+                        .child(control("np-next", "⏭", |p, cx| p.skip(1, cx)))
+                        .child(
+                            div()
+                                .w(px(110.))
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child(format!("{} / {}", clock(position), clock(duration))),
+                        )
+                        .child(
+                            button("np-quieter", "−")
+                                .bg(rgb(PANEL))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.change_volume(-5.0, cx)
+                                })),
+                        )
+                        .child(
+                            button("np-louder", "+")
+                                .bg(rgb(PANEL))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.change_volume(5.0, cx)
+                                })),
+                        )
+                        .when(video, |bar| {
+                            bar.child(button("np-video", "Show video").on_click(cx.listener(
+                                |this, _, window, cx| this.show_video(window, cx),
+                            )))
+                        })
+                        .child(control("np-stop", "✕", |p, cx| p.stop(cx))),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_video(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let viewport = window.viewport_size();
+        let scale = window.scale_factor();
+        let target = (
+            (f32::from(viewport.width) * scale).min(MAX_VIDEO.0) as u32,
+            (f32::from(viewport.height) * scale).min(MAX_VIDEO.1) as u32,
+        );
+        self.player
+            .update(cx, |player, _| player.viewport = target);
+
+        let player = self.player.read(cx);
+        let (frame, position, duration, paused) = (
+            player.frame.clone(),
+            player.position,
+            player.duration,
+            player.paused,
+        );
+        let title = player
+            .current()
+            .map(|t| {
+                let subtitle = t.item.subtitle();
+                if t.item.kind == "Episode" && !subtitle.is_empty() {
+                    format!("{subtitle} · {}", t.item.name)
+                } else {
+                    t.item.name.clone()
+                }
+            })
+            .unwrap_or_default();
+        let now = Instant::now();
+        let controls = paused || now < self.controls_until;
+        let osd = self
+            .osd
+            .as_ref()
+            .filter(|(_, until)| now < *until)
+            .map(|(text, _)| text.clone());
+
+        let handle = self.player.clone();
+        let control = move |id: &'static str,
+                            label: &'static str,
+                            action: fn(&mut Player, &mut Context<Player>)| {
+            let handle = handle.clone();
+            button(id, label)
+                .bg(rgba(0xffffff18))
+                .on_click(move |_, _, cx| handle.update(cx, action))
+        };
+
+        let mut root = div()
+            .id("video")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::video_key))
+            .on_mouse_move(cx.listener(|this, _, _, cx| {
+                this.controls_until = Instant::now() + Duration::from_secs(3);
+                cx.notify();
+            }))
+            .size_full()
+            .relative()
+            .bg(gpui::black())
+            .text_color(rgb(TEXT));
+        root = match frame {
+            Some(frame) => root.child(img(frame).size_full().object_fit(ObjectFit::Contain)),
+            None => root.child(
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(rgb(MUTED))
+                    .child("Loading…"),
+            ),
+        };
+        if let Some(osd) = osd {
+            root = root.child(
+                div()
+                    .absolute()
+                    .top_16()
+                    .right_6()
+                    .px_3()
+                    .py_1p5()
+                    .rounded_md()
+                    .bg(rgba(0x000000b0))
+                    .child(osd),
+            );
+        }
+        if controls {
+            root = root
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w_full()
+                        .p_4()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .bg(rgba(0x00000090))
+                        .child(
+                            button("video-close", "←  Stop")
+                                .bg(rgba(0xffffff18))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.close_video(window, cx)
+                                })),
+                        )
+                        .child(div().flex_1().min_w(px(0.)).truncate().text_lg().child(title)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .w_full()
+                        .pt_2()
+                        .pb_3()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .bg(rgba(0x00000090))
+                        .child(self.seek_bar(position, duration, cx))
+                        .child(
+                            div()
+                                .px_4()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(control("v-back", "−10s", |p, cx| p.seek_by(-10.0, cx)))
+                                .child(control(
+                                    "v-toggle",
+                                    if paused { "▶" } else { "⏸" },
+                                    |p, cx| p.toggle_pause(cx),
+                                ))
+                                .child(control("v-fwd", "+30s", |p, cx| p.seek_by(30.0, cx)))
+                                .child(control("v-next", "⏭", |p, cx| p.skip(1, cx)))
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .child(format!("{} / {}", clock(position), clock(duration))),
+                                )
+                                .child(div().flex_1())
+                                .child(
+                                    button("v-subs", "Subtitles")
+                                        .bg(rgba(0xffffff18))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.cycle("sub", cx)
+                                        })),
+                                )
+                                .child(
+                                    button("v-audio", "Audio")
+                                        .bg(rgba(0xffffff18))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.cycle("audio", cx)
+                                        })),
+                                )
+                                .child(
+                                    button("v-full", "Fullscreen")
+                                        .bg(rgba(0xffffff18))
+                                        .on_click(|_, window, _| window.toggle_fullscreen()),
+                                ),
+                        ),
+                );
+        }
+        root.into_any_element()
+    }
+
+    fn render_main(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let width = f32::from(window.viewport_size().width) - SIDEBAR_W - 2. * PAGE_PAD;
+        self.cols = (((width + CARD_GAP) / (CARD_W + CARD_GAP)).floor() as usize).max(1);
+
+        let (title, loading, error, count, kind_is) = match self.pages.last() {
+            Some(page) => (
+                page.title.clone(),
+                page.loading,
+                page.error.clone(),
+                page.items.len() + page.sections.len(),
+                Some(&page.kind),
+            ),
+            None => (String::new(), false, None, 0, None),
+        };
+        let body = match kind_is {
+            Some(Kind::Home) => self.render_home(cx),
+            Some(Kind::Grid) => self.render_grid(cx),
+            Some(Kind::Series) | Some(Kind::Album) => self.render_children(cx),
+            Some(Kind::Detail) => self.render_detail(cx),
+            Some(Kind::Downloads) => self.render_downloads(window, cx),
+            None => div().into_any_element(),
+        };
+        let is_list = matches!(
+            self.pages.last().map(|p| &p.kind),
+            Some(Kind::Home | Kind::Grid)
+        );
+        let player_error = self.player.read(cx).error.clone();
+
+        let content = div()
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .flex()
+            .flex_col()
+            .px(px(PAGE_PAD))
+            .pt_4()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .when(self.pages.len() > 1, |header| {
+                        header.child(
+                            button("back", "←").on_click(cx.listener(|this, _, _, cx| this.back(cx))),
+                        )
+                    })
+                    .child(div().text_xl().truncate().child(title))
+                    .when(loading, |header| {
+                        header.child(div().text_color(rgb(MUTED)).child("Loading…"))
+                    }),
+            )
+            .when_some(error, |content, error| {
+                content.child(div().text_color(rgb(0xff6b6b)).child(error))
+            })
+            .when_some(player_error, |content, error| {
+                content.child(div().text_color(rgb(0xff6b6b)).child(error))
+            })
+            .when(is_list && !loading && count == 0, |content| {
+                content.child(div().text_color(rgb(MUTED)).child("Nothing here."))
+            })
+            .child(div().flex_1().min_h(px(0.)).child(body));
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .flex()
+                    .child(self.render_sidebar(cx))
+                    .child(content),
+            )
+            .children(self.render_now_playing(cx))
+            .into_any_element()
+    }
+}
+
+impl Render for AppView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let video = self.show_video && self.player.read(cx).is_video();
+        let body = if self.client.is_none() {
+            self.render_login(cx)
+        } else if video {
+            self.render_video(window, cx)
+        } else {
+            self.render_main(window, cx)
+        };
+        div()
+            .size_full()
+            .bg(rgb(BG))
+            .text_color(rgb(TEXT))
+            .text_sm()
+            .child(body)
+    }
+}

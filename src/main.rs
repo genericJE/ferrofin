@@ -1,0 +1,42 @@
+mod api;
+mod config;
+mod downloads;
+mod images;
+mod input;
+#[cfg(feature = "mpv")]
+mod mpv;
+#[cfg(not(feature = "mpv"))]
+#[path = "mpv_stub.rs"]
+mod mpv;
+mod player;
+mod ui;
+
+use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
+
+fn main() {
+    gpui_platform::application().run(|cx: &mut App| {
+        let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(720.), px(480.))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("slap-lipper".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            |window, cx| cx.new(|cx| ui::AppView::new(window, cx)),
+        )
+        .unwrap();
+        // Closing the window ends the app, also on macOS.
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+        // Bring the app to the front; otherwise the window opens behind the terminal.
+        cx.activate(true);
+    });
+}
