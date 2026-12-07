@@ -3,6 +3,7 @@ mod config;
 mod downloads;
 mod images;
 mod input;
+mod library;
 #[cfg(feature = "mpv")]
 mod mpv;
 #[cfg(not(feature = "mpv"))]

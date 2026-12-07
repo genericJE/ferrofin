@@ -1,13 +1,21 @@
-//! Poster and cover cache: fetches over HTTP on a background thread, decodes
-//! to the BGRA layout gpui paints, and keeps a bounded number in memory.
+//! Poster and cover cache: fetches over HTTP on a background thread, keeps
+//! the downloaded file on disk for offline use, decodes to the BGRA layout
+//! gpui paints, and keeps a bounded number of decoded images in memory.
 
 use gpui::{App, AppContext, Global, RenderImage};
 use image::Frame;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::io::Read;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 const MAX_IMAGES: usize = 500;
+
+/// Width requested for every poster and cover. One size everywhere means
+/// one cached file per image.
+pub const POSTER_WIDTH: u32 = 320;
 
 enum Slot {
     Loading,
@@ -23,7 +31,28 @@ pub struct Images {
 
 impl Global for Images {}
 
-fn fetch(url: &str) -> Option<RenderImage> {
+/// Where a downloaded image is kept on disk, so posters still show offline.
+/// The URL contains the image's tag, so a changed poster gets a new file.
+fn cache_path(url: &str) -> Option<PathBuf> {
+    let mut hasher = DefaultHasher::new();
+    url.hash(&mut hasher);
+    let dir = crate::config::cache_dir().join("images");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir.join(format!("{:016x}", hasher.finish())))
+}
+
+/// Downloads an image to the disk cache if it is not there yet, without
+/// decoding it. Used by the library sync so posters are ready offline.
+pub fn prefetch(url: &str) {
+    if let Some(path) = cache_path(url)
+        && !path.exists()
+        && let Some(bytes) = download(url)
+    {
+        let _ = std::fs::write(path, bytes);
+    }
+}
+
+fn download(url: &str) -> Option<Vec<u8>> {
     let response = ureq::get(url).call().ok()?;
     let mut bytes = Vec::new();
     response
@@ -31,6 +60,21 @@ fn fetch(url: &str) -> Option<RenderImage> {
         .take(32 * 1024 * 1024)
         .read_to_end(&mut bytes)
         .ok()?;
+    Some(bytes)
+}
+
+fn fetch(url: &str) -> Option<RenderImage> {
+    let path = cache_path(url);
+    let bytes = match path.as_ref().and_then(|path| std::fs::read(path).ok()) {
+        Some(bytes) => bytes,
+        None => {
+            let bytes = download(url)?;
+            if let Some(path) = &path {
+                let _ = std::fs::write(path, &bytes);
+            }
+            bytes
+        }
+    };
     let mut rgba = image::load_from_memory(&bytes).ok()?.into_rgba8();
     for pixel in rgba.chunks_exact_mut(4) {
         pixel.swap(0, 2);

@@ -36,6 +36,16 @@ pub fn data_dir() -> PathBuf {
     dir
 }
 
+/// Where re-downloadable files such as posters are kept.
+pub fn cache_dir() -> PathBuf {
+    if std::env::var_os("SLAP_LIPPER_CONFIG_DIR").is_some() {
+        return data_dir().join("cache");
+    }
+    dirs::cache_dir()
+        .unwrap_or_else(data_dir)
+        .join("slap-lipper")
+}
+
 impl Config {
     pub fn load() -> Self {
         migrate_json_files();

@@ -162,14 +162,26 @@ impl std::fmt::Display for Unauthorized {
 
 impl std::error::Error for Unauthorized {}
 
+/// The request never got an answer: no network, wrong address, or the
+/// server is down. The library layer falls back to saved data on this.
+#[derive(Debug)]
+pub struct Unreachable(String);
+
+impl std::fmt::Display for Unreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Cannot reach the server ({}).", self.0)
+    }
+}
+
+impl std::error::Error for Unreachable {}
+
 fn describe(err: ureq::Error) -> anyhow::Error {
     match err {
         ureq::Error::Status(401, _) => anyhow::Error::new(Unauthorized),
         ureq::Error::Status(code, resp) => anyhow!("Server answered {code} {}", resp.status_text()),
-        ureq::Error::Transport(t) => anyhow!(
-            "Cannot reach the server ({}).",
-            t.message().unwrap_or("connection failed")
-        ),
+        ureq::Error::Transport(t) => anyhow::Error::new(Unreachable(
+            t.message().unwrap_or("connection failed").to_string(),
+        )),
     }
 }
 
@@ -290,6 +302,30 @@ impl Client {
             query.push(("Recursive", "true"));
         }
         self.items("/Items", &query)
+    }
+
+    /// Everything of the given types anywhere below `parent_id`, paged.
+    /// Used by the offline sync to fetch all episodes or tracks at once.
+    pub fn descendants(
+        &self,
+        parent_id: &str,
+        types: &str,
+        start: usize,
+        limit: usize,
+    ) -> Result<(Vec<Item>, usize)> {
+        let start = start.to_string();
+        let limit = limit.to_string();
+        self.items(
+            "/Items",
+            &[
+                ("ParentId", parent_id),
+                ("IncludeItemTypes", types),
+                ("Recursive", "true"),
+                ("SortBy", "SortName"),
+                ("StartIndex", start.as_str()),
+                ("Limit", limit.as_str()),
+            ],
+        )
     }
 
     pub fn artist_albums(&self, artist_id: &str) -> Result<Vec<Item>> {

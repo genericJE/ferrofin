@@ -6,7 +6,9 @@ use crate::config::Config;
 use crate::downloads::{Downloads, State};
 use crate::images;
 use crate::input::{FieldEvent, TextField};
+use crate::library::{self, Loaded};
 use crate::player::{Player, Track};
+use crate::store;
 use anyhow::Result;
 use gpui::{
     AnyElement, App, ClickEvent, Context, Div, Entity, FocusHandle, KeyDownEvent, MouseButton,
@@ -52,6 +54,8 @@ struct Page {
     seasons: Vec<Item>,
     season: usize,
     loading: bool,
+    /// The content came from the local copy because the server is unreachable.
+    offline: bool,
     error: Option<String>,
     scroll: UniformListScrollHandle,
     /// Scroll position of the non-grid page bodies.
@@ -73,6 +77,8 @@ pub struct AppView {
     pages: Vec<Page>,
     next_page: u64,
     cols: usize,
+    /// A background copy of the library into the database is running.
+    syncing: bool,
     /// The current page's body scroll handle, refreshed on every render.
     body_scroll: ScrollHandle,
     focus: FocusHandle,
@@ -124,7 +130,7 @@ fn primary(id: impl Into<SharedString>, label: impl Into<SharedString>) -> State
 
 fn poster(item: &Item, client: &Client, width: f32, height: f32, cx: &mut App) -> Div {
     let image = client
-        .image_url(item, 320)
+        .image_url(item, images::POSTER_WIDTH)
         .and_then(|url| images::get(&url, cx));
     let fit = if item.is_square() && height > width {
         ObjectFit::Contain
@@ -266,6 +272,7 @@ impl AppView {
             pages: Vec::new(),
             next_page: 0,
             cols: 4,
+            syncing: false,
             body_scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             show_video: false,
@@ -315,6 +322,13 @@ impl AppView {
                 this.busy = false;
                 match result {
                     Ok(client) => {
+                        if this.config.server != client.base
+                            || this.config.user_id != client.user_id
+                        {
+                            // Another server or account: its library differs.
+                            store::clear_library();
+                            store::set_setting("last_sync", None);
+                        }
                         this.config.server = client.base.clone();
                         this.config.username = username.trim().to_string();
                         this.config.user_id = client.user_id.clone();
@@ -339,12 +353,13 @@ impl AppView {
         });
         self.client = Some(client.clone());
 
-        let views = cx.background_spawn(async move { client.views() });
+        self.start_sync(cx);
+        let views = cx.background_spawn(async move { library::views(&client) });
         cx.spawn(async move |this, cx| {
             let views = views.await;
             let _ = this.update(cx, |this, cx| {
                 match views {
-                    Ok(views) => this.views = views,
+                    Ok(views) => this.views = views.data,
                     Err(error) if error.is::<Unauthorized>() => this.session_expired(cx),
                     Err(_) => {}
                 }
@@ -355,10 +370,40 @@ impl AppView {
         self.open_home(cx);
     }
 
+    /// Copies the library's metadata into the database in the background
+    /// when the saved copy is missing or stale.
+    fn start_sync(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        if self.syncing {
+            return;
+        }
+        self.syncing = true;
+        let work = cx.background_spawn(async move {
+            if library::sync_due() {
+                if let Err(error) = library::sync(&client) {
+                    eprintln!("slap-lipper: library sync stopped: {error}");
+                }
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.syncing = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn logout(&mut self, cx: &mut Context<Self>) {
         if let Some(client) = self.client.clone() {
             cx.background_spawn(async move { client.logout() }).detach();
         }
+        // Signing out on purpose also removes the saved library.
+        store::clear_library();
+        store::set_setting("last_sync", None);
         self.leave(cx);
     }
 
@@ -412,6 +457,7 @@ impl AppView {
             sections: Vec::new(),
             seasons: Vec::new(),
             season: 0,
+            offline: false,
             error: None,
             scroll: UniformListScrollHandle::new(),
             body: ScrollHandle::new(),
@@ -425,7 +471,7 @@ impl AppView {
         &mut self,
         page_id: u64,
         cx: &mut Context<Self>,
-        work: impl FnOnce(Client) -> Result<T> + Send + 'static,
+        work: impl FnOnce(Client) -> Result<Loaded<T>> + Send + 'static,
         apply: impl FnOnce(&mut Page, T) + 'static,
     ) {
         let Some(client) = self.client.clone() else {
@@ -436,10 +482,11 @@ impl AppView {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok(value) => {
+                    Ok(loaded) => {
                         if let Some(page) = this.pages.iter_mut().find(|p| p.id == page_id) {
                             page.loading = false;
-                            apply(page, value);
+                            page.offline = loaded.offline;
+                            apply(page, loaded.data);
                         }
                     }
                     Err(error) => this.fail(page_id, error, cx),
@@ -463,19 +510,7 @@ impl AppView {
         self.load(
             id,
             cx,
-            |client| {
-                let mut sections = vec![
-                    ("Continue watching".to_string(), client.resume()?),
-                    ("Next up".to_string(), client.next_up().unwrap_or_default()),
-                ];
-                for view in client.views()? {
-                    if let Ok(latest) = client.latest(&view.id) {
-                        sections.push((format!("Latest in {}", view.name), latest));
-                    }
-                }
-                sections.retain(|(_, items)| !items.is_empty());
-                Ok(sections)
-            },
+            |client| library::home(&client),
             |page, sections| page.sections = sections,
         );
         cx.notify();
@@ -496,16 +531,18 @@ impl AppView {
             loop {
                 let fetch = cx.background_spawn({
                     let (client, view) = (client.clone(), view.clone());
-                    async move { client.library_page(&view, start, 300) }
+                    async move { library::library_page(&client, &view, start, 300) }
                 });
                 let result = fetch.await;
                 let more = this.update(cx, |this, cx| {
                     cx.notify();
                     match result {
-                        Ok((items, total)) => {
+                        Ok(loaded) => {
+                            let (items, total) = loaded.data;
                             let Some(page) = this.pages.iter_mut().find(|p| p.id == id) else {
                                 return false;
                             };
+                            page.offline = loaded.offline;
                             let got = items.len();
                             page.items.extend(items);
                             let more = got > 0 && page.items.len() < total;
@@ -538,7 +575,7 @@ impl AppView {
         self.load(
             id,
             cx,
-            move |client| client.search(&term),
+            move |client| library::search(&client, &term),
             |page, items| page.items = items,
         );
         cx.notify();
@@ -559,10 +596,13 @@ impl AppView {
                     id,
                     cx,
                     move |client| {
-                        let seasons = client.seasons(&target.id)?;
-                        let first = seasons.first().map(|s| s.id.clone());
-                        let episodes = client.episodes(&target.id, first.as_deref())?;
-                        Ok((seasons, episodes))
+                        let seasons = library::seasons(&client, &target.id)?;
+                        let first = seasons.data.first().map(|s| s.id.clone());
+                        let episodes = library::episodes(&client, &target.id, first.as_deref())?;
+                        Ok(Loaded {
+                            offline: seasons.offline || episodes.offline,
+                            data: (seasons.data, episodes.data),
+                        })
                     },
                     |page, (seasons, episodes)| {
                         page.seasons = seasons;
@@ -577,7 +617,7 @@ impl AppView {
                     cx,
                     move |client| {
                         let series = target.series_id.clone().unwrap_or_default();
-                        client.episodes(&series, Some(&target.id))
+                        library::episodes(&client, &series, Some(&target.id))
                     },
                     |page, items| page.items = items,
                 );
@@ -587,7 +627,7 @@ impl AppView {
                 self.load(
                     id,
                     cx,
-                    move |client| client.album_tracks(&target.id),
+                    move |client| library::album_tracks(&client, &target.id),
                     |page, items| page.items = items,
                 );
             }
@@ -596,7 +636,12 @@ impl AppView {
                 self.load(
                     id,
                     cx,
-                    move |client| client.artist_albums(&target.id),
+                    move |client| {
+                        Ok(Loaded {
+                            data: client.artist_albums(&target.id)?,
+                            offline: false,
+                        })
+                    },
                     |page, items| page.items = items,
                 );
             }
@@ -624,7 +669,7 @@ impl AppView {
         self.load(
             id,
             cx,
-            move |client| client.episodes(&series.id, Some(&season.id)),
+            move |client| library::episodes(&client, &series.id, Some(&season.id)),
             move |page, items| {
                 if page.season == index {
                     page.items = items;
@@ -916,6 +961,16 @@ impl AppView {
                     .on_click(cx.listener(|this, _, _, cx| this.open_downloads(cx))),
             )
             .child(div().flex_1())
+            .when(self.syncing, |sidebar| {
+                sidebar.child(
+                    div()
+                        .px_3()
+                        .pb_1()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child("Saving library for offline…"),
+                )
+            })
             .child(
                 div()
                     .px_3()
@@ -1580,6 +1635,7 @@ impl AppView {
         if let Some(page) = self.pages.last() {
             self.body_scroll = page.body.clone();
         }
+        let offline = self.pages.last().is_some_and(|p| p.offline);
         let (title, loading, error, count, kind_is) = match self.pages.last() {
             Some(page) => (
                 page.title.clone(),
@@ -1628,6 +1684,18 @@ impl AppView {
                     .child(div().text_xl().truncate().child(title))
                     .when(loading, |header| {
                         header.child(div().text_color(rgb(MUTED)).child("Loading…"))
+                    })
+                    .when(offline, |header| {
+                        header.child(
+                            div()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_md()
+                                .bg(rgb(0x4a3a12))
+                                .text_xs()
+                                .text_color(rgb(0xf5c451))
+                                .child("Offline: saved copy"),
+                        )
                     }),
             )
             .when_some(error, |content, error| {
