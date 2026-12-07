@@ -976,6 +976,9 @@ impl AppView {
             .id("home")
             .size_full()
             .overflow_y_scroll()
+            // Vertical only: gpui would otherwise turn a sideways swipe
+            // (say, over a card row) into vertical scrolling of the page.
+            .restrict_scroll_to_axis()
             .track_scroll(&self.body_scroll)
             .flex()
             .flex_col()
@@ -1090,6 +1093,7 @@ impl AppView {
             .id("detail")
             .size_full()
             .overflow_y_scroll()
+            .restrict_scroll_to_axis()
             .track_scroll(&self.body_scroll)
             .flex()
             .flex_col()
@@ -1146,6 +1150,7 @@ impl AppView {
             .id("children")
             .size_full()
             .overflow_y_scroll()
+            .restrict_scroll_to_axis()
             .track_scroll(&self.body_scroll)
             .flex()
             .flex_col()
@@ -1233,6 +1238,7 @@ impl AppView {
             .id("downloads")
             .size_full()
             .overflow_y_scroll()
+            .restrict_scroll_to_axis()
             .track_scroll(&self.body_scroll)
             .flex()
             .flex_col()
