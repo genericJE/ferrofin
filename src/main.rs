@@ -9,6 +9,7 @@ mod mpv;
 #[path = "mpv_stub.rs"]
 mod mpv;
 mod player;
+mod store;
 mod ui;
 
 use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};

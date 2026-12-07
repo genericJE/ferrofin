@@ -146,11 +146,27 @@ pub fn normalize_server(input: &str) -> String {
     }
 }
 
+/// The server rejected the access token: it expired, was revoked, or the
+/// user was removed. The UI reacts by returning to the sign-in screen.
+#[derive(Debug)]
+pub struct Unauthorized;
+
+impl std::fmt::Display for Unauthorized {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The server no longer accepts this session.")
+    }
+}
+
+impl std::error::Error for Unauthorized {}
+
 fn describe(err: ureq::Error) -> anyhow::Error {
     match err {
-        ureq::Error::Status(401, _) => anyhow!("Not authorized (wrong user name or password?)"),
+        ureq::Error::Status(401, _) => anyhow::Error::new(Unauthorized),
         ureq::Error::Status(code, resp) => anyhow!("Server answered {code} {}", resp.status_text()),
-        ureq::Error::Transport(t) => anyhow!("Cannot reach server: {t}"),
+        ureq::Error::Transport(t) => anyhow!(
+            "Cannot reach the server ({}).",
+            t.message().unwrap_or("connection failed")
+        ),
     }
 }
 
@@ -172,7 +188,13 @@ impl Client {
             .post(&format!("{}/Users/AuthenticateByName", client.base))
             .set("Authorization", &client.auth_header())
             .send_json(json!({ "Username": username, "Pw": password }))
-            .map_err(describe)?
+            .map_err(|error| match error {
+                ureq::Error::Status(401, _) => anyhow!("Wrong user name or password."),
+                ureq::Error::Status(404, _) => {
+                    anyhow!("No Jellyfin server answered at that address.")
+                }
+                other => describe(other),
+            })?
             .into_json()?;
         client.token = response["AccessToken"]
             .as_str()
@@ -226,6 +248,11 @@ impl Client {
             .send_json(body)
             .map_err(describe)?;
         Ok(())
+    }
+
+    /// Asks the server to invalidate this session's token.
+    pub fn logout(&self) {
+        let _ = self.request("POST", "/Sessions/Logout").call();
     }
 
     /// The user's libraries (Movies, Shows, Music, ...).

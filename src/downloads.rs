@@ -1,10 +1,9 @@
 //! Download manager: saves the original media files for offline playback.
 
 use crate::api::{Client, Item};
-use crate::config;
+use crate::store;
 use anyhow::{Result, anyhow, bail};
 use gpui::{AppContext, Context};
-use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -46,22 +45,11 @@ impl Download {
     }
 }
 
-/// What is written to disk so finished downloads survive a restart.
-#[derive(Serialize, Deserialize)]
-struct Saved {
-    item: Item,
-    path: PathBuf,
-}
-
 pub struct Downloads {
     pub dir: PathBuf,
     pub list: Vec<Download>,
     client: Option<Client>,
     polling: bool,
-}
-
-fn index_path() -> PathBuf {
-    config::data_dir().join("downloads.json")
 }
 
 fn sanitize(name: &str) -> String {
@@ -193,18 +181,22 @@ fn fetch(client: &Client, item: &Item, dir: &Path, progress: &Progress) -> Resul
 
 impl Downloads {
     pub fn new(dir: PathBuf) -> Self {
-        let saved: Vec<Saved> = std::fs::read(index_path())
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
-        let list = saved
+        let list = store::downloads()
             .into_iter()
-            .filter(|saved| saved.path.exists())
-            .map(|saved| Download {
-                item: saved.item,
-                path: Some(saved.path),
-                state: State::Done,
-                progress: Arc::default(),
+            .filter_map(|(item, path)| {
+                let item: Item = serde_json::from_str(&item).ok()?;
+                let path = PathBuf::from(path);
+                // Files deleted outside the app drop out of the list.
+                if !path.exists() {
+                    store::delete_download(&item.id);
+                    return None;
+                }
+                Some(Download {
+                    item,
+                    path: Some(path),
+                    state: State::Done,
+                    progress: Arc::default(),
+                })
             })
             .collect();
         Self {
@@ -217,23 +209,6 @@ impl Downloads {
 
     pub fn set_client(&mut self, client: Option<Client>) {
         self.client = client;
-    }
-
-    fn save(&self) {
-        let saved: Vec<Saved> = self
-            .list
-            .iter()
-            .filter(|d| d.state == State::Done)
-            .filter_map(|d| {
-                Some(Saved {
-                    item: d.item.clone(),
-                    path: d.path.clone()?,
-                })
-            })
-            .collect();
-        if let Ok(json) = serde_json::to_vec_pretty(&saved) {
-            let _ = std::fs::write(index_path(), json);
-        }
     }
 
     pub fn get(&self, item_id: &str) -> Option<&Download> {
@@ -307,7 +282,7 @@ impl Downloads {
             {
                 let _ = std::fs::remove_file(path);
             }
-            self.save();
+            store::delete_download(item_id);
             self.pump(cx);
             cx.notify();
         }
@@ -346,13 +321,15 @@ impl Downloads {
                     if let Some(download) = this.list.iter_mut().find(|d| d.item.id == id) {
                         match result {
                             Ok(path) => {
+                                if let Ok(json) = serde_json::to_string(&download.item) {
+                                    store::put_download(&id, &json, &path.to_string_lossy());
+                                }
                                 download.path = Some(path);
                                 download.state = State::Done;
                             }
                             Err(error) => download.state = State::Failed(error.to_string()),
                         }
                     }
-                    this.save();
                     this.pump(cx);
                     cx.notify();
                 });

@@ -1,7 +1,7 @@
 //! The single root view: login, library browsing, detail pages, downloads,
 //! the now-playing bar and the embedded video player.
 
-use crate::api::{Client, Item};
+use crate::api::{Client, Item, Unauthorized};
 use crate::config::Config;
 use crate::downloads::{Downloads, State};
 use crate::images;
@@ -311,7 +311,7 @@ impl AppView {
                         this.config.username = username.trim().to_string();
                         this.config.user_id = client.user_id.clone();
                         this.config.token = client.token.clone();
-                        this.config.save();
+                        this.config.save_session();
                         this.password.update(cx, |field, _| field.text.clear());
                         this.enter(client, cx);
                     }
@@ -332,18 +332,37 @@ impl AppView {
 
         let views = cx.background_spawn(async move { client.views() });
         cx.spawn(async move |this, cx| {
-            if let Ok(views) = views.await {
-                let _ = this.update(cx, |this, cx| {
-                    this.views = views;
-                    cx.notify();
-                });
-            }
+            let views = views.await;
+            let _ = this.update(cx, |this, cx| {
+                match views {
+                    Ok(views) => this.views = views,
+                    Err(error) if error.is::<Unauthorized>() => this.session_expired(cx),
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
         })
         .detach();
         self.open_home(cx);
     }
 
     fn logout(&mut self, cx: &mut Context<Self>) {
+        if let Some(client) = self.client.clone() {
+            cx.background_spawn(async move { client.logout() }).detach();
+        }
+        self.leave(cx);
+    }
+
+    /// Called when the server answers 401 to a request made with the saved
+    /// token: drop the session and ask the user to sign in again.
+    fn session_expired(&mut self, cx: &mut Context<Self>) {
+        if self.client.is_some() {
+            self.leave(cx);
+            self.login_error = Some("Your session has expired. Please sign in again.".into());
+        }
+    }
+
+    fn leave(&mut self, cx: &mut Context<Self>) {
         self.player.update(cx, |player, cx| {
             player.stop(cx);
             player.set_client(None);
@@ -351,11 +370,23 @@ impl AppView {
         self.downloads
             .update(cx, |downloads, _| downloads.set_client(None));
         self.config.token.clear();
-        self.config.save();
+        self.config.save_session();
         self.client = None;
+        self.login_error = None;
         self.views.clear();
         self.pages.clear();
+        self.show_video = false;
         cx.notify();
+    }
+
+    /// Records a failed request on its page; a rejected token ends the session.
+    fn fail(&mut self, page_id: u64, error: anyhow::Error, cx: &mut Context<Self>) {
+        if error.is::<Unauthorized>() {
+            self.session_expired(cx);
+        } else if let Some(page) = self.pages.iter_mut().find(|p| p.id == page_id) {
+            page.loading = false;
+            page.error = Some(error.to_string());
+        }
     }
 
     // ---- navigation ----------------------------------------------------
@@ -394,12 +425,14 @@ impl AppView {
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
-                if let Some(page) = this.pages.iter_mut().find(|p| p.id == page_id) {
-                    page.loading = false;
-                    match result {
-                        Ok(value) => apply(page, value),
-                        Err(error) => page.error = Some(error.to_string()),
+                match result {
+                    Ok(value) => {
+                        if let Some(page) = this.pages.iter_mut().find(|p| p.id == page_id) {
+                            page.loading = false;
+                            apply(page, value);
+                        }
                     }
+                    Err(error) => this.fail(page_id, error, cx),
                 }
                 cx.notify();
             });
@@ -461,11 +494,11 @@ impl AppView {
                 let result = fetch.await;
                 let more = this.update(cx, |this, cx| {
                     cx.notify();
-                    let Some(page) = this.pages.iter_mut().find(|p| p.id == id) else {
-                        return false;
-                    };
                     match result {
                         Ok((items, total)) => {
+                            let Some(page) = this.pages.iter_mut().find(|p| p.id == id) else {
+                                return false;
+                            };
                             let got = items.len();
                             page.items.extend(items);
                             let more = got > 0 && page.items.len() < total;
@@ -473,8 +506,7 @@ impl AppView {
                             more
                         }
                         Err(error) => {
-                            page.loading = false;
-                            page.error = Some(error.to_string());
+                            this.fail(id, error, cx);
                             false
                         }
                     }
@@ -649,7 +681,7 @@ impl AppView {
             player.volume
         });
         self.config.volume = Some(volume);
-        self.config.save();
+        self.config.save_volume();
         self.osd = Some((
             format!("Volume {volume:.0}%"),
             Instant::now() + Duration::from_secs(2),

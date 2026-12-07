@@ -1,8 +1,9 @@
+use crate::store::{self, Session};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-/// Persisted session and settings. The access token is stored in plain text,
-/// with owner-only permissions on Unix.
+/// Session and settings, persisted in the Turso database (see `store`). The
+/// access token is stored in plain text in that owner-only file.
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -26,36 +27,48 @@ pub fn data_dir() -> PathBuf {
                 .join("slap-lipper")
         });
     let _ = std::fs::create_dir_all(&dir);
+    // The database and its write-ahead log hold the access token.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
     dir
 }
 
 impl Config {
-    fn path() -> PathBuf {
-        data_dir().join("config.json")
-    }
-
     pub fn load() -> Self {
-        let mut config: Config = std::fs::read(Self::path())
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        migrate_json_files();
+        let session = store::session().unwrap_or_default();
+        let mut config = Config {
+            server: session.server,
+            username: session.username,
+            user_id: session.user_id,
+            token: session.token,
+            device_id: store::setting("device_id").unwrap_or_default(),
+            download_dir: store::setting("download_dir").map(PathBuf::from),
+            volume: store::setting("volume").and_then(|v| v.parse().ok()),
+        };
         if config.device_id.is_empty() {
             config.device_id = uuid::Uuid::new_v4().to_string();
-            config.save();
+            store::set_setting("device_id", Some(&config.device_id));
         }
         config
     }
 
-    pub fn save(&self) {
-        let path = Self::path();
-        if let Ok(json) = serde_json::to_vec_pretty(self) {
-            let _ = std::fs::write(&path, json);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-            }
-        }
+    /// Persists the session (server, account and token).
+    pub fn save_session(&self) {
+        store::set_session(&Session {
+            server: self.server.clone(),
+            username: self.username.clone(),
+            user_id: self.user_id.clone(),
+            token: self.token.clone(),
+        });
+    }
+
+    pub fn save_volume(&self) {
+        let volume = self.volume.map(|v| v.to_string());
+        store::set_setting("volume", volume.as_deref());
     }
 
     pub fn download_dir(&self) -> PathBuf {
@@ -69,5 +82,46 @@ impl Config {
 
     pub fn logged_in(&self) -> bool {
         !self.token.is_empty() && !self.server.is_empty()
+    }
+}
+
+/// One-time import of the JSON files that earlier versions wrote, after
+/// which they are deleted so the token no longer sits in a second place.
+fn migrate_json_files() {
+    let dir = data_dir();
+    let config_path = dir.join("config.json");
+    if let Ok(bytes) = std::fs::read(&config_path) {
+        if store::setting("device_id").is_none()
+            && let Ok(old) = serde_json::from_slice::<Config>(&bytes)
+        {
+            if !old.device_id.is_empty() {
+                store::set_setting("device_id", Some(&old.device_id));
+            }
+            if let Some(dir) = &old.download_dir {
+                store::set_setting("download_dir", Some(&dir.to_string_lossy()));
+            }
+            old.save_volume();
+            if !old.server.is_empty() {
+                old.save_session();
+            }
+        }
+        let _ = std::fs::remove_file(&config_path);
+    }
+
+    let downloads_path = dir.join("downloads.json");
+    if let Ok(bytes) = std::fs::read(&downloads_path) {
+        #[derive(Deserialize)]
+        struct Saved {
+            item: crate::api::Item,
+            path: PathBuf,
+        }
+        if let Ok(saved) = serde_json::from_slice::<Vec<Saved>>(&bytes) {
+            for entry in saved {
+                if let Ok(json) = serde_json::to_string(&entry.item) {
+                    store::put_download(&entry.item.id, &json, &entry.path.to_string_lossy());
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&downloads_path);
     }
 }
