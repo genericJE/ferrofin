@@ -10,8 +10,8 @@ use crate::player::{Player, Track};
 use anyhow::Result;
 use gpui::{
     AnyElement, App, ClickEvent, Context, Div, Entity, FocusHandle, KeyDownEvent, MouseButton,
-    MouseDownEvent, ObjectFit, SharedString, Stateful, Subscription, UniformListScrollHandle,
-    Window, div, img, prelude::*, px, relative, rgb, rgba, uniform_list,
+    MouseDownEvent, ObjectFit, ScrollEvent, ScrollHandle, SharedString, Stateful, Subscription,
+    UniformListScrollHandle, Window, div, img, prelude::*, px, relative, rgb, rgba, uniform_list,
 };
 use std::ops::Range;
 use std::time::{Duration, Instant};
@@ -54,6 +54,8 @@ struct Page {
     loading: bool,
     error: Option<String>,
     scroll: UniformListScrollHandle,
+    /// Scroll position of the non-grid page bodies.
+    body: ScrollHandle,
 }
 
 pub struct AppView {
@@ -71,6 +73,8 @@ pub struct AppView {
     pages: Vec<Page>,
     next_page: u64,
     cols: usize,
+    /// The current page's body scroll handle, refreshed on every render.
+    body_scroll: ScrollHandle,
     focus: FocusHandle,
     show_video: bool,
     controls_until: Instant,
@@ -262,6 +266,7 @@ impl AppView {
             pages: Vec::new(),
             next_page: 0,
             cols: 4,
+            body_scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             show_video: false,
             controls_until: Instant::now(),
@@ -409,6 +414,7 @@ impl AppView {
             season: 0,
             error: None,
             scroll: UniformListScrollHandle::new(),
+            body: ScrollHandle::new(),
         });
         self.next_page
     }
@@ -727,6 +733,34 @@ impl AppView {
         });
     }
 
+    /// The page body only scrolls while the cursor is over it. This forwards
+    /// wheel events from the rest of the content pane (the padding around
+    /// the body and the title row) so the page scrolls from there too.
+    fn scroll_outside_body(
+        &mut self,
+        event: &ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(page) = self.pages.last() else {
+            return;
+        };
+        let handle = if page.kind == Kind::Grid {
+            page.scroll.0.borrow().base_handle.clone()
+        } else {
+            page.body.clone()
+        };
+        if handle.bounds().contains(&event.position) {
+            return; // The body handles this one itself.
+        }
+        let delta = event.delta.pixel_delta(window.line_height());
+        let mut offset = handle.offset();
+        let lowest = -handle.max_offset().y;
+        offset.y = (offset.y + delta.y).clamp(lowest.min(px(0.)), px(0.));
+        handle.set_offset(offset);
+        cx.notify();
+    }
+
     // ---- rendering -----------------------------------------------------
 
     fn seek_bar(&self, position: f64, duration: f64, cx: &mut Context<Self>) -> impl IntoElement {
@@ -942,6 +976,7 @@ impl AppView {
             .id("home")
             .size_full()
             .overflow_y_scroll()
+            .track_scroll(&self.body_scroll)
             .flex()
             .flex_col()
             .gap_5();
@@ -959,6 +994,9 @@ impl AppView {
                             .flex()
                             .gap(px(CARD_GAP))
                             .overflow_x_scroll()
+                            // Without this gpui turns a vertical wheel into a
+                            // sideways scroll of the row under the cursor.
+                            .restrict_scroll_to_axis()
                             .children(items.iter().map(|item| card(item, &client, square, cx))),
                     ),
             );
@@ -1052,6 +1090,7 @@ impl AppView {
             .id("detail")
             .size_full()
             .overflow_y_scroll()
+            .track_scroll(&self.body_scroll)
             .flex()
             .flex_col()
             .gap_3()
@@ -1107,6 +1146,7 @@ impl AppView {
             .id("children")
             .size_full()
             .overflow_y_scroll()
+            .track_scroll(&self.body_scroll)
             .flex()
             .flex_col()
             .gap_3()
@@ -1193,6 +1233,7 @@ impl AppView {
             .id("downloads")
             .size_full()
             .overflow_y_scroll()
+            .track_scroll(&self.body_scroll)
             .flex()
             .flex_col()
             .gap_1()
@@ -1530,6 +1571,9 @@ impl AppView {
         let width = f32::from(window.viewport_size().width) - SIDEBAR_W - 2. * PAGE_PAD;
         self.cols = (((width + CARD_GAP) / (CARD_W + CARD_GAP)).floor() as usize).max(1);
 
+        if let Some(page) = self.pages.last() {
+            self.body_scroll = page.body.clone();
+        }
         let (title, loading, error, count, kind_is) = match self.pages.last() {
             Some(page) => (
                 page.title.clone(),
@@ -1558,6 +1602,7 @@ impl AppView {
             .flex_1()
             .min_w(px(0.))
             .h_full()
+            .on_scroll(cx.listener(Self::scroll_outside_body))
             .flex()
             .flex_col()
             .px(px(PAGE_PAD))
