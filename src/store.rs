@@ -66,10 +66,8 @@ fn store() -> Option<&'static Mutex<Store>> {
                     #[cfg(unix)]
                     {
                         use std::os::unix::fs::PermissionsExt;
-                        let _ = std::fs::set_permissions(
-                            &path,
-                            std::fs::Permissions::from_mode(0o600),
-                        );
+                        let _ =
+                            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
                     }
                     Some(Mutex::new(store))
                 }
@@ -173,13 +171,16 @@ pub fn set_session(session: &Session) {
 
 /// Finished downloads as (item JSON, file path).
 pub fn downloads() -> Vec<(String, String)> {
-    query("SELECT item, path FROM downloads ORDER BY rowid", Vec::new())
-        .into_iter()
-        .filter_map(|row| {
-            let mut columns = row.into_iter();
-            Some((columns.next()?, columns.next()?))
-        })
-        .collect()
+    query(
+        "SELECT item, path FROM downloads ORDER BY rowid",
+        Vec::new(),
+    )
+    .into_iter()
+    .filter_map(|row| {
+        let mut columns = row.into_iter();
+        Some((columns.next()?, columns.next()?))
+    })
+    .collect()
 }
 
 pub fn put_download(item_id: &str, item_json: &str, path: &str) {

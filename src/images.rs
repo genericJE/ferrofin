@@ -61,7 +61,9 @@ pub fn get(url: &str, cx: &mut App) -> Option<Arc<RenderImage>> {
             let mut evicted = Vec::new();
             match loaded {
                 Some(image) => {
-                    images.slots.insert(url.clone(), Slot::Ready(Arc::new(image)));
+                    images
+                        .slots
+                        .insert(url.clone(), Slot::Ready(Arc::new(image)));
                     images.order.push_back(url);
                     while images.order.len() > MAX_IMAGES {
                         if let Some(old) = images.order.pop_front()

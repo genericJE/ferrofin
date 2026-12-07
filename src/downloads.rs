@@ -113,7 +113,10 @@ fn relative_path(item: &Item, extension: &str) -> PathBuf {
 fn extension(disposition: Option<&str>, item: &Item) -> String {
     let from_header = disposition.and_then(|header| {
         let name = header.rsplit("filename").next()?;
-        let name = name.split(';').next()?.trim_matches(|c| "*=\"' ".contains(c));
+        let name = name
+            .split(';')
+            .next()?
+            .trim_matches(|c| "*=\"' ".contains(c));
         let ext = name.rsplit_once('.')?.1;
         (ext.len() <= 5 && ext.chars().all(|c| c.is_ascii_alphanumeric()))
             .then(|| ext.to_ascii_lowercase())
@@ -238,9 +241,10 @@ impl Downloads {
         let children = cx.background_spawn(async move {
             match item.kind.as_str() {
                 "Series" => client.episodes(&item.id, None),
-                "Season" => {
-                    client.episodes(item.series_id.as_deref().unwrap_or(&item.id), Some(&item.id))
-                }
+                "Season" => client.episodes(
+                    item.series_id.as_deref().unwrap_or(&item.id),
+                    Some(&item.id),
+                ),
                 _ => client.album_tracks(&item.id),
             }
         });

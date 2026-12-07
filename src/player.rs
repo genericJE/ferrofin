@@ -270,10 +270,8 @@ impl Player {
             self.last_report = Instant::now();
             if let (Some(track), Some(client)) = (self.current(), self.client.clone()) {
                 let id = track.item.id.clone();
-                cx.background_spawn(
-                    async move { client.report_progress(&id, position, paused) },
-                )
-                .detach();
+                cx.background_spawn(async move { client.report_progress(&id, position, paused) })
+                    .detach();
             }
         }
 
@@ -291,9 +289,10 @@ impl Player {
                         && let Some(image) = RgbaImage::from_raw(width, height, buffer)
                     {
                         this.clear_frame(cx);
-                        this.frame = Some(Arc::new(RenderImage::new(smallvec::smallvec![
-                            Frame::new(image)
-                        ])));
+                        this.frame =
+                            Some(Arc::new(RenderImage::new(smallvec::smallvec![Frame::new(
+                                image
+                            )])));
                         cx.notify();
                     }
                 });

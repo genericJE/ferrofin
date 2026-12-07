@@ -187,9 +187,11 @@ fn card(item: &Item, client: &Client, square: bool, cx: &mut Context<AppView>) -
         .gap_1()
         .cursor_pointer()
         .hover(|s| s.opacity(0.8))
-        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-            this.open_item(&target, window, cx)
-        }))
+        .on_click(
+            cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.open_item(&target, window, cx)
+            }),
+        )
         .child(poster(item, client, CARD_W, height, cx))
         .child(div().truncate().child(item.name.clone()))
         .child(
@@ -208,7 +210,8 @@ impl AppView {
         let config = Config::load();
         let player = cx.new(|cx| Player::new(config.volume.unwrap_or(100.0), cx));
         let downloads = cx.new(|_| Downloads::new(config.download_dir()));
-        let server = cx.new(|cx| TextField::new("Server, e.g. http://192.168.1.10:8096", false, cx));
+        let server =
+            cx.new(|cx| TextField::new("Server, e.g. http://192.168.1.10:8096", false, cx));
         let username = cx.new(|cx| TextField::new("User name", false, cx));
         let password = cx.new(|cx| TextField::new("Password", true, cx));
         let search = cx.new(|cx| TextField::new("Search", false, cx));
@@ -326,8 +329,9 @@ impl AppView {
     fn enter(&mut self, client: Client, cx: &mut Context<Self>) {
         self.player
             .update(cx, |player, _| player.set_client(Some(client.clone())));
-        self.downloads
-            .update(cx, |downloads, _| downloads.set_client(Some(client.clone())));
+        self.downloads.update(cx, |downloads, _| {
+            downloads.set_client(Some(client.clone()))
+        });
         self.client = Some(client.clone());
 
         let views = cx.background_spawn(async move { client.views() });
@@ -456,10 +460,7 @@ impl AppView {
             |client| {
                 let mut sections = vec![
                     ("Continue watching".to_string(), client.resume()?),
-                    (
-                        "Next up".to_string(),
-                        client.next_up().unwrap_or_default(),
-                    ),
+                    ("Next up".to_string(), client.next_up().unwrap_or_default()),
                 ];
                 for view in client.views()? {
                     if let Ok(latest) = client.latest(&view.id) {
@@ -814,10 +815,17 @@ impl AppView {
                         form.child(div().text_color(rgb(0xff6b6b)).child(error))
                     })
                     .child(
-                        primary("login", if self.busy { "Signing in…" } else { "Sign in" })
-                            .flex()
-                            .justify_center()
-                            .on_click(cx.listener(|this, _, _, cx| this.login(cx))),
+                        primary(
+                            "login",
+                            if self.busy {
+                                "Signing in…"
+                            } else {
+                                "Sign in"
+                            },
+                        )
+                        .flex()
+                        .justify_center()
+                        .on_click(cx.listener(|this, _, _, cx| this.login(cx))),
                     ),
             )
             .into_any_element()
@@ -851,10 +859,10 @@ impl AppView {
             );
         for view in self.views.clone() {
             let label = view.name.clone();
-            sidebar = sidebar.child(
-                entry(format!("nav-{}", view.id).into(), label)
-                    .on_click(cx.listener(move |this, _, _, cx| this.open_library(&view, true, cx))),
-            );
+            sidebar =
+                sidebar.child(entry(format!("nav-{}", view.id).into(), label).on_click(
+                    cx.listener(move |this, _, _, cx| this.open_library(&view, true, cx)),
+                ));
         }
         let active = self
             .downloads
@@ -1073,26 +1081,27 @@ impl AppView {
             item.clone()
         };
         let all = items.clone();
-        let actions = div()
-            .flex()
-            .gap_2()
-            .pt_2()
-            .child(primary("play-all", "▶  Play").on_click(cx.listener(
-                move |this, _, window, cx| this.play(all.clone(), 0, false, window, cx),
-            )))
-            .child(
-                button(
-                    "download-all",
-                    if is_series {
-                        "⬇  Download season"
-                    } else {
-                        "⬇  Download album"
-                    },
-                )
-                .on_click(move |_, _, cx| {
-                    downloads.update(cx, |downloads, cx| downloads.enqueue(&whole, cx))
-                }),
-            );
+        let actions =
+            div()
+                .flex()
+                .gap_2()
+                .pt_2()
+                .child(primary("play-all", "▶  Play").on_click(cx.listener(
+                    move |this, _, window, cx| this.play(all.clone(), 0, false, window, cx),
+                )))
+                .child(
+                    button(
+                        "download-all",
+                        if is_series {
+                            "⬇  Download season"
+                        } else {
+                            "⬇  Download album"
+                        },
+                    )
+                    .on_click(move |_, _, cx| {
+                        downloads.update(cx, |downloads, cx| downloads.enqueue(&whole, cx))
+                    }),
+                );
 
         let mut column = div()
             .id("children")
@@ -1144,12 +1153,20 @@ impl AppView {
                         this.play(queue.clone(), index, resume, window, cx)
                     }))
                     .child(
-                        div()
-                            .w(px(28.))
-                            .text_color(rgb(MUTED))
-                            .child(child.index_number.map(|n| n.to_string()).unwrap_or_default()),
+                        div().w(px(28.)).text_color(rgb(MUTED)).child(
+                            child
+                                .index_number
+                                .map(|n| n.to_string())
+                                .unwrap_or_default(),
+                        ),
                     )
-                    .child(div().flex_1().min_w(px(0.)).truncate().child(child.name.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .child(child.name.clone()),
+                    )
                     .child(div().text_color(rgb(ACCENT)).child(state))
                     .child(
                         div()
@@ -1326,23 +1343,19 @@ impl AppView {
                                 .child(format!("{} / {}", clock(position), clock(duration))),
                         )
                         .child(
-                            button("np-quieter", "−")
-                                .bg(rgb(PANEL))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.change_volume(-5.0, cx)
-                                })),
+                            button("np-quieter", "−").bg(rgb(PANEL)).on_click(
+                                cx.listener(|this, _, _, cx| this.change_volume(-5.0, cx)),
+                            ),
                         )
                         .child(
-                            button("np-louder", "+")
-                                .bg(rgb(PANEL))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.change_volume(5.0, cx)
-                                })),
+                            button("np-louder", "+").bg(rgb(PANEL)).on_click(
+                                cx.listener(|this, _, _, cx| this.change_volume(5.0, cx)),
+                            ),
                         )
                         .when(video, |bar| {
-                            bar.child(button("np-video", "Show video").on_click(cx.listener(
-                                |this, _, window, cx| this.show_video(window, cx),
-                            )))
+                            bar.child(button("np-video", "Show video").on_click(
+                                cx.listener(|this, _, window, cx| this.show_video(window, cx)),
+                            ))
                         })
                         .child(control("np-stop", "✕", |p, cx| p.stop(cx))),
                 )
@@ -1357,8 +1370,7 @@ impl AppView {
             (f32::from(viewport.width) * scale).min(MAX_VIDEO.0) as u32,
             (f32::from(viewport.height) * scale).min(MAX_VIDEO.1) as u32,
         );
-        self.player
-            .update(cx, |player, _| player.viewport = target);
+        self.player.update(cx, |player, _| player.viewport = target);
 
         let player = self.player.read(cx);
         let (frame, position, duration, paused) = (
@@ -1449,11 +1461,18 @@ impl AppView {
                         .child(
                             button("video-close", "←  Stop")
                                 .bg(rgba(0xffffff18))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.close_video(window, cx)
-                                })),
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.close_video(window, cx)),
+                                ),
                         )
-                        .child(div().flex_1().min_w(px(0.)).truncate().text_lg().child(title)),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_lg()
+                                .child(title),
+                        ),
                 )
                 .child(
                     div()
@@ -1482,26 +1501,20 @@ impl AppView {
                                 ))
                                 .child(control("v-fwd", "+30s", |p, cx| p.seek_by(30.0, cx)))
                                 .child(control("v-next", "⏭", |p, cx| p.skip(1, cx)))
-                                .child(
-                                    div()
-                                        .px_2()
-                                        .child(format!("{} / {}", clock(position), clock(duration))),
-                                )
+                                .child(div().px_2().child(format!(
+                                    "{} / {}",
+                                    clock(position),
+                                    clock(duration)
+                                )))
                                 .child(div().flex_1())
                                 .child(
-                                    button("v-subs", "Subtitles")
-                                        .bg(rgba(0xffffff18))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.cycle("sub", cx)
-                                        })),
+                                    button("v-subs", "Subtitles").bg(rgba(0xffffff18)).on_click(
+                                        cx.listener(|this, _, _, cx| this.cycle("sub", cx)),
+                                    ),
                                 )
-                                .child(
-                                    button("v-audio", "Audio")
-                                        .bg(rgba(0xffffff18))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.cycle("audio", cx)
-                                        })),
-                                )
+                                .child(button("v-audio", "Audio").bg(rgba(0xffffff18)).on_click(
+                                    cx.listener(|this, _, _, cx| this.cycle("audio", cx)),
+                                ))
                                 .child(
                                     button("v-full", "Fullscreen")
                                         .bg(rgba(0xffffff18))
@@ -1557,7 +1570,8 @@ impl AppView {
                     .gap_3()
                     .when(self.pages.len() > 1, |header| {
                         header.child(
-                            button("back", "←").on_click(cx.listener(|this, _, _, cx| this.back(cx))),
+                            button("back", "←")
+                                .on_click(cx.listener(|this, _, _, cx| this.back(cx))),
                         )
                     })
                     .child(div().text_xl().truncate().child(title))

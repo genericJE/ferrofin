@@ -54,8 +54,7 @@ impl TextField {
             }
             "v" if command => {
                 if let Some(pasted) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    self.text
-                        .extend(pasted.chars().filter(|c| !c.is_control()));
+                    self.text.extend(pasted.chars().filter(|c| !c.is_control()));
                 }
             }
             // Everything else is left alone, so the platform turns it into
@@ -80,7 +79,9 @@ impl TextField {
     }
 
     fn byte_to_utf16(&self, offset: usize) -> usize {
-        self.text[..offset.min(self.text.len())].encode_utf16().count()
+        self.text[..offset.min(self.text.len())]
+            .encode_utf16()
+            .count()
     }
 
     fn range_from_utf16(&self, range: &Range<usize>) -> Range<usize> {
@@ -164,7 +165,12 @@ impl EntityInputHandler for TextField {
         cx: &mut Context<Self>,
     ) {
         let end = self.replace(range_utf16, new_text);
-        let start = end - new_text.chars().filter(|c| !c.is_control()).map(char::len_utf8).sum::<usize>();
+        let start = end
+            - new_text
+                .chars()
+                .filter(|c| !c.is_control())
+                .map(char::len_utf8)
+                .sum::<usize>();
         self.marked = (start < end).then_some(start..end);
         cx.notify();
     }

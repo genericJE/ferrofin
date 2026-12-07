@@ -50,7 +50,10 @@ pub struct Item {
 
 impl Item {
     pub fn is_video(&self) -> bool {
-        matches!(self.kind.as_str(), "Movie" | "Episode" | "Video" | "MusicVideo")
+        matches!(
+            self.kind.as_str(),
+            "Movie" | "Episode" | "Video" | "MusicVideo"
+        )
     }
 
     pub fn is_audio(&self) -> bool {
@@ -261,7 +264,12 @@ impl Client {
     }
 
     /// One page of a library, filtered to the type that library is about.
-    pub fn library_page(&self, view: &Item, start: usize, limit: usize) -> Result<(Vec<Item>, usize)> {
+    pub fn library_page(
+        &self,
+        view: &Item,
+        start: usize,
+        limit: usize,
+    ) -> Result<(Vec<Item>, usize)> {
         let start = start.to_string();
         let limit = limit.to_string();
         let mut query = vec![
