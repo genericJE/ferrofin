@@ -19,6 +19,13 @@ pub struct Track {
     pub stream: String,
 }
 
+/// One selectable audio or subtitle track of the playing item.
+pub struct TrackInfo {
+    pub id: i64,
+    pub label: String,
+    pub selected: bool,
+}
+
 pub enum PlayerEvent {
     /// Playback of an item stopped at `seconds` of `duration`.
     Progress {
@@ -283,6 +290,65 @@ impl Player {
             mpv.set("volume", &self.volume.to_string());
         }
         cx.notify();
+    }
+
+    /// The subtitle ("sub") or audio ("audio") tracks of what is playing,
+    /// including subtitle files loaded from beside a downloaded video.
+    pub fn tracks(&self, kind: &str) -> Vec<TrackInfo> {
+        let Some(mpv) = &self.mpv else {
+            return Vec::new();
+        };
+        let count = mpv
+            .get_string("track-list/count")
+            .and_then(|count| count.parse::<usize>().ok())
+            .unwrap_or(0);
+        let mut tracks = Vec::new();
+        for index in 0..count {
+            let field = |name: &str| mpv.get_string(&format!("track-list/{index}/{name}"));
+            if field("type").as_deref() != Some(kind) {
+                continue;
+            }
+            let Some(id) = field("id").and_then(|id| id.parse::<i64>().ok()) else {
+                continue;
+            };
+            // "German", or the raw code for a language not in the list.
+            let language = field("lang").map(|code| {
+                let lower = code.to_ascii_lowercase();
+                api::LANGUAGES
+                    .iter()
+                    .find(|language| language.aliases.contains(&lower.as_str()))
+                    .map_or(code, |language| language.name.to_string())
+            });
+            // Files from beside the video carry the file name as title,
+            // which says nothing the language does not.
+            let external = field("external").as_deref() == Some("yes");
+            let title = field("title").filter(|_| !external);
+            let mut label = match (language, title) {
+                (Some(language), Some(title)) => format!("{language} · {title}"),
+                (Some(language), None) => language,
+                (None, Some(title)) => title,
+                (None, None) => format!("Track {id}"),
+            };
+            if field("forced").as_deref() == Some("yes") {
+                label.push_str(" (forced)");
+            }
+            tracks.push(TrackInfo {
+                id,
+                label,
+                selected: field("selected").as_deref() == Some("yes"),
+            });
+        }
+        tracks
+    }
+
+    /// Selects a subtitle or audio track by id; `None` turns the kind off.
+    pub fn select_track(&mut self, kind: &str, id: Option<i64>, cx: &mut Context<Self>) {
+        if let Some(mpv) = &self.mpv {
+            let property = if kind == "sub" { "sid" } else { "aid" };
+            let value = id.map_or("no".to_string(), |id| id.to_string());
+            mpv.set(property, &value);
+            cx.notify();
+        }
     }
 
     /// Switch to the next subtitle ("sub") or audio ("audio") track and

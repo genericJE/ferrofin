@@ -81,6 +81,9 @@ const PROBE_INTERVAL: Duration = Duration::from_secs(15);
 const TOGGLE_W: f32 = 40.;
 const TOGGLE_H: f32 = 22.;
 const TOGGLE_PAD: f32 = 3.;
+/// Distance of the track menu from the window's bottom edge, clearing
+/// the video controls.
+const TRACK_MENU_BOTTOM: f32 = 84.;
 const DROPDOWN_W: f32 = 150.;
 const DROPDOWN_MAX_H: f32 = 320.;
 /// A click this soon after its own press closed the menu is the same click.
@@ -141,6 +144,8 @@ pub struct AppView {
     stats: Option<Stats>,
     /// A manual connection check (the Retry button) is running.
     checking_connection: bool,
+    /// Which track menu is open in the video player: "sub" or "audio".
+    track_menu: Option<&'static str>,
     /// Which dropdown menu is open, by its id.
     open_menu: Option<&'static str>,
     /// The menu a press outside just closed, and when.
@@ -463,6 +468,7 @@ impl AppView {
             syncing: false,
             stats: None,
             checking_connection: false,
+            track_menu: None,
             open_menu: None,
             menu_closed: None,
             body_scroll: ScrollHandle::new(),
@@ -1121,6 +1127,7 @@ impl AppView {
     }
 
     fn close_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.track_menu = None;
         if window.is_fullscreen() {
             window.toggle_fullscreen();
         }
@@ -1164,6 +1171,7 @@ impl AppView {
             "f" => window.toggle_fullscreen(),
             "s" => self.cycle("sub", cx),
             "a" => self.cycle("audio", cx),
+            "escape" if self.track_menu.is_some() => self.track_menu = None,
             "escape" if window.is_fullscreen() => window.toggle_fullscreen(),
             "escape" => self.close_video(window, cx),
             _ => return,
@@ -2256,7 +2264,8 @@ impl AppView {
             })
             .unwrap_or_default();
         let now = Instant::now();
-        let controls = paused || now < self.controls_until;
+        // An open track menu keeps the controls on screen.
+        let controls = paused || now < self.controls_until || self.track_menu.is_some();
         let osd = self
             .osd
             .as_ref()
@@ -2372,14 +2381,8 @@ impl AppView {
                                     clock(duration)
                                 )))
                                 .child(div().flex_1())
-                                .child(
-                                    button("v-subs", "Subtitles").bg(rgba(0xffffff18)).on_click(
-                                        cx.listener(|this, _, _, cx| this.cycle("sub", cx)),
-                                    ),
-                                )
-                                .child(button("v-audio", "Audio").bg(rgba(0xffffff18)).on_click(
-                                    cx.listener(|this, _, _, cx| this.cycle("audio", cx)),
-                                ))
+                                .child(self.track_menu_button("sub", "Subtitles", cx))
+                                .child(self.track_menu_button("audio", "Audio", cx))
                                 .child(
                                     button("v-full", "Fullscreen")
                                         .bg(rgba(0xffffff18))
@@ -2388,7 +2391,124 @@ impl AppView {
                         ),
                 );
         }
+        if let Some(kind) = self.track_menu {
+            root = root.child(self.render_track_menu(kind, cx));
+        }
         root.into_any_element()
+    }
+
+    /// A button in the video controls that opens the menu of subtitle or
+    /// audio tracks.
+    fn track_menu_button(
+        &self,
+        kind: &'static str,
+        label: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let open = self.track_menu == Some(kind);
+        button(if kind == "sub" { "v-subs" } else { "v-audio" }, label)
+            .bg(if open {
+                rgba(0xffffff38)
+            } else {
+                rgba(0xffffff18)
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                // As with the dropdowns: the press that closed this menu
+                // must not reopen it when its click arrives.
+                let just_closed = this
+                    .menu_closed
+                    .take()
+                    .is_some_and(|(menu, at)| menu == kind && at.elapsed() < MENU_REOPEN_GUARD);
+                this.track_menu = (!just_closed).then_some(kind);
+                cx.notify();
+            }))
+    }
+
+    /// The translucent panel listing the tracks of one kind, shown above
+    /// the controls in the bottom right corner of the video.
+    fn render_track_menu(&mut self, kind: &'static str, cx: &mut Context<Self>) -> AnyElement {
+        let tracks = self.player.read(cx).tracks(kind);
+        let none_selected = !tracks.iter().any(|track| track.selected);
+        let title = if kind == "sub" { "Subtitles" } else { "Audio" };
+
+        let option = |id: SharedString, label: String, selected: bool| {
+            div()
+                .id(id)
+                .px_3()
+                .py_1p5()
+                .rounded_md()
+                .flex()
+                .items_center()
+                .gap_3()
+                .cursor_pointer()
+                .hover(|style| style.bg(rgba(0xffffff1c)))
+                .child(div().flex_1().min_w(px(0.)).truncate().child(label))
+                .child(div().w(px(14.)).text_color(rgb(ACCENT)).child(if selected {
+                    "✓"
+                } else {
+                    ""
+                }))
+        };
+        let pick = |track: Option<i64>| {
+            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.track_menu = None;
+                this.player
+                    .update(cx, |player, cx| player.select_track(kind, track, cx));
+                cx.notify();
+            })
+        };
+
+        let mut list = div().flex().flex_col();
+        // Subtitles can be switched off; there is always some audio.
+        if kind == "sub" {
+            list = list.child(
+                option("track-off".into(), "Off".into(), none_selected).on_click(pick(None)),
+            );
+        }
+        for track in tracks {
+            list = list.child(
+                option(
+                    format!("track-{}", track.id).into(),
+                    track.label,
+                    track.selected,
+                )
+                .on_click(pick(Some(track.id))),
+            );
+        }
+
+        div()
+            .id("track-menu")
+            .absolute()
+            .right(px(SEEK_PAD))
+            .bottom(px(TRACK_MENU_BOTTOM))
+            .w(px(280.))
+            .max_h(px(360.))
+            .overflow_y_scroll()
+            .restrict_scroll_to_axis()
+            .p_1()
+            .rounded_lg()
+            // Dark but see-through, so the picture stays visible behind.
+            .bg(rgba(0x0f1115c8))
+            .border_1()
+            .border_color(rgba(0xffffff26))
+            .shadow_lg()
+            .text_color(rgb(TEXT))
+            .occlude()
+            .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
+                this.track_menu = None;
+                this.menu_closed = Some((kind, Instant::now()));
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .px_3()
+                    .py_1p5()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(title),
+            )
+            .child(list)
+            .into_any_element()
     }
 
     fn render_main(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
