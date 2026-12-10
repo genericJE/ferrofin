@@ -108,6 +108,24 @@ pub struct Activity {
     pub peak: f64,
 }
 
+/// Moves the waiting download `id` to the place of the waiting download
+/// `onto`, which shifts towards where `id` came from. Downloads that are
+/// running or finished keep their place. Says whether anything moved.
+fn reorder(list: &mut Vec<Download>, id: &str, onto: &str) -> bool {
+    let place = |id: &str| {
+        list.iter()
+            .position(|d| d.item.id == id && d.state == State::Queued)
+    };
+    match (place(id), place(onto)) {
+        (Some(from), Some(to)) if from != to => {
+            let download = list.remove(from);
+            list.insert(to, download);
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Sort key that puts episodes in season then episode order, and tracks in
 /// disc then track order. Items without a number go last.
 fn play_order(item: &Item) -> (i32, i32) {
@@ -569,6 +587,14 @@ impl Downloads {
         })
     }
 
+    /// Changes the order in which waiting downloads will start: `id`
+    /// takes the place of `onto`.
+    pub fn move_queued(&mut self, id: &str, onto: &str, cx: &mut Context<Self>) {
+        if reorder(&mut self.list, id, onto) {
+            cx.notify();
+        }
+    }
+
     /// Adds a speed measurement for the time since the last one.
     fn sample(&mut self) {
         let (now, received) = (Instant::now(), RECEIVED.load(Relaxed));
@@ -799,6 +825,40 @@ mod tests {
         assert_eq!(part_count(MIN_PART - 1), 1);
         assert_eq!(part_count(3 * MIN_PART), 3);
         assert_eq!(part_count(1000 * MIN_PART), CONNECTIONS);
+    }
+
+    #[test]
+    fn waiting_downloads_can_be_reordered() {
+        let download = |id: &str, state: State| Download {
+            item: Item {
+                id: id.to_string(),
+                ..Item::default()
+            },
+            path: None,
+            extras: Vec::new(),
+            state,
+            progress: Arc::default(),
+        };
+        let mut list = vec![
+            download("done", State::Done),
+            download("active", State::Active),
+            download("a", State::Queued),
+            download("b", State::Queued),
+            download("c", State::Queued),
+        ];
+        let order =
+            |list: &[Download]| -> Vec<String> { list.iter().map(|d| d.item.id.clone()).collect() };
+        // Up: lands before the one it was dropped on.
+        assert!(reorder(&mut list, "c", "a"));
+        assert_eq!(order(&list), ["done", "active", "c", "a", "b"]);
+        // Down: lands after it.
+        assert!(reorder(&mut list, "c", "b"));
+        assert_eq!(order(&list), ["done", "active", "a", "b", "c"]);
+        // Running and finished downloads are not part of the queue.
+        assert!(!reorder(&mut list, "a", "active"));
+        assert!(!reorder(&mut list, "done", "a"));
+        assert!(!reorder(&mut list, "a", "a"));
+        assert_eq!(order(&list), ["done", "active", "a", "b", "c"]);
     }
 
     #[test]

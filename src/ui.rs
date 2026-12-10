@@ -29,6 +29,8 @@ const HOVER: u32 = 0x252a36;
 const TEXT: u32 = 0xe6e8ee;
 const MUTED: u32 = 0x8b91a1;
 const ACCENT: u32 = 0x00a4dc;
+/// A row something dragged can be dropped on.
+const DROP_TARGET: u32 = 0x173a4a;
 
 const SIDEBAR_W: f32 = 220.;
 const CARD_W: f32 = 150.;
@@ -1986,7 +1988,27 @@ impl AppView {
                 "Nothing downloaded yet. Use the download button on a movie, season or album.",
             ));
         }
-        for (item, state, fraction) in rows {
+        // What is running or waiting comes first, in the order it will
+        // run; waiting rows can be dragged onto each other to change it.
+        let (queue, rest): (Vec<_>, Vec<_>) = rows
+            .into_iter()
+            .partition(|(_, state, _)| matches!(state, State::Active | State::Queued));
+        let queued = queue.len();
+        let heading = |label: String| {
+            div()
+                .px_3()
+                .pt_2()
+                .pb_1()
+                .text_color(rgb(MUTED))
+                .child(label)
+        };
+        for (index, (item, state, fraction)) in queue.into_iter().chain(rest).enumerate() {
+            if queued > 0 && index == 0 {
+                column = column.child(heading(format!("Queue ({queued})")));
+            }
+            if queued > 0 && index == queued {
+                column = column.child(heading("Downloaded".to_string()));
+            }
             let done = state == State::Done;
             let target = item.clone();
             let status = match &state {
@@ -2010,6 +2032,26 @@ impl AppView {
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.play(vec![target.clone()], 0, true, window, cx)
                             }))
+                    })
+                    .when(state == State::Queued, |row| {
+                        let drag = QueueDrag {
+                            id: item.id.clone(),
+                            name: item.name.clone().into(),
+                        };
+                        let onto = item.id.clone();
+                        row.on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
+                            .drag_over::<QueueDrag>(|style, _, _, _| style.bg(rgb(DROP_TARGET)))
+                            .on_drop(cx.listener(move |this, drag: &QueueDrag, _, cx| {
+                                this.downloads.update(cx, |downloads, cx| {
+                                    downloads.move_queued(&drag.id, &onto, cx)
+                                })
+                            }))
+                            .child(div().text_color(rgb(MUTED)).child("≡"))
+                    })
+                    // The running row keeps the grip's space, so the names
+                    // in the queue line up.
+                    .when(state == State::Active, |row| {
+                        row.child(div().invisible().child("≡"))
                     })
                     .child(
                         div()
@@ -3043,6 +3085,27 @@ impl AppView {
             )
             .children(self.render_now_playing(cx))
             .into_any_element()
+    }
+}
+
+/// A waiting download being dragged to another place in the queue. Also
+/// what is drawn under the pointer meanwhile.
+#[derive(Clone)]
+struct QueueDrag {
+    id: String,
+    name: SharedString,
+}
+
+impl Render for QueueDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .bg(rgb(HOVER))
+            .text_color(rgb(TEXT))
+            .text_sm()
+            .child(self.name.clone())
     }
 }
 
