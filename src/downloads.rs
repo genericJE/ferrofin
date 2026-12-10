@@ -5,14 +5,22 @@ use crate::store;
 use anyhow::{Result, anyhow, bail};
 use gpui::{AppContext, Context};
 use std::collections::HashSet;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Downloads running at once, unless the user asked for one at a time.
 const MAX_PARALLEL: usize = 2;
+/// Connections one original file is fetched over, each taking its own part
+/// of the file, when the server can serve parts. A single connection is
+/// often held well below what the line can carry.
+const CONNECTIONS: u64 = 4;
+/// No part is smaller than this, so small files use fewer connections.
+const MIN_PART: u64 = 8 * 1024 * 1024;
+/// How often in a row a part may fail without getting any further.
+const PART_RETRIES: u32 = 3;
 
 #[derive(Default)]
 pub struct Progress {
@@ -235,6 +243,123 @@ fn fetch_subtitles(
     saved
 }
 
+/// The start and the full size from a "Content-Range: bytes 0-99/100"
+/// header, which a server sends when it serves part of a file.
+fn content_range(header: Option<&str>) -> Option<(u64, u64)> {
+    let (range, total) = header?.strip_prefix("bytes ")?.split_once('/')?;
+    let (start, _) = range.split_once('-')?;
+    Some((start.trim().parse().ok()?, total.trim().parse().ok()?))
+}
+
+/// How many connections to use for a file of this size.
+fn part_count(total: u64) -> u64 {
+    (total / MIN_PART).clamp(1, CONNECTIONS)
+}
+
+/// Fetches bytes `start..end` of a file into their place in `partial`.
+/// `first` is a response already open at `start`. A connection that
+/// breaks is reopened where it stopped, a few times.
+fn fetch_part(
+    client: &Client,
+    url: &str,
+    partial: &Path,
+    (start, end): (u64, u64),
+    first: Option<ureq::Response>,
+    progress: &Progress,
+    stop: &AtomicBool,
+) -> Result<()> {
+    let mut file = std::fs::OpenOptions::new().write(true).open(partial)?;
+    let mut buffer = vec![0u8; 256 * 1024];
+    let mut response = first;
+    let mut at = start;
+    let mut failures = 0;
+    while at < end {
+        let before = at;
+        let attempt = (|| -> Result<()> {
+            let response = match response.take() {
+                Some(response) => response,
+                None => {
+                    let response = client
+                        .request("GET", url)
+                        .set("Range", &format!("bytes={at}-{}", end - 1))
+                        .call()
+                        .map_err(|e| anyhow!("{e}"))?;
+                    let range = content_range(response.header("Content-Range"));
+                    if response.status() != 206 || range.map(|(from, _)| from) != Some(at) {
+                        bail!("The server did not send the requested part");
+                    }
+                    response
+                }
+            };
+            let mut reader = response.into_reader().take(end - at);
+            file.seek(SeekFrom::Start(at))?;
+            loop {
+                if progress.cancel.load(Relaxed) || stop.load(Relaxed) {
+                    bail!("Cancelled");
+                }
+                let read = reader.read(&mut buffer)?;
+                if read == 0 {
+                    return Ok(());
+                }
+                file.write_all(&buffer[..read])?;
+                at += read as u64;
+                progress.done.fetch_add(read as u64, Relaxed);
+            }
+        })();
+        if at >= end {
+            break;
+        }
+        if progress.cancel.load(Relaxed) || stop.load(Relaxed) {
+            bail!("Cancelled");
+        }
+        failures = if at > before { 0 } else { failures + 1 };
+        if failures >= PART_RETRIES {
+            return Err(attempt
+                .err()
+                .unwrap_or_else(|| anyhow!("Connection closed early")));
+        }
+    }
+    Ok(())
+}
+
+/// Fetches a file of `total` bytes over `parts` connections at once.
+/// `first` is the response already open at the start of the file; it is
+/// read for the first part only.
+fn fetch_parts(
+    client: &Client,
+    url: &str,
+    partial: &Path,
+    total: u64,
+    parts: u64,
+    first: ureq::Response,
+    progress: &Progress,
+) -> Result<()> {
+    // Full size up front, so every part can write at its own offset.
+    std::fs::File::create(partial)?.set_len(total)?;
+    let size = total.div_ceil(parts);
+    let range = |part: u64| (part * size, ((part + 1) * size).min(total));
+    let stop = AtomicBool::new(false);
+    // The first failure is the one worth reporting; it stops the others.
+    let failure: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+    let run = |part: u64, first: Option<ureq::Response>| {
+        if let Err(error) = fetch_part(client, url, partial, range(part), first, progress, &stop) {
+            failure.lock().unwrap().get_or_insert(error);
+            stop.store(true, Relaxed);
+        }
+    };
+    std::thread::scope(|scope| {
+        for part in 1..parts {
+            let run = &run;
+            scope.spawn(move || run(part, None));
+        }
+        run(0, Some(first));
+    });
+    match failure.into_inner().unwrap() {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
 fn fetch(
     client: &Client,
     item: &Item,
@@ -253,14 +378,23 @@ fn fetch(
     } else {
         Vec::new()
     };
+    let url = format!("/Items/{}/Download", item.id);
     let response = if transcode {
         let audio = audio_language.and_then(|language| pick_audio_stream(&streams, language));
         client.transcode_request(item, quality, audio)
     } else {
-        client.request("GET", &format!("/Items/{}/Download", item.id))
+        // Asking for a range, even the whole file, shows whether the
+        // server can serve parts: it then answers 206 instead of 200.
+        client.request("GET", &url).set("Range", "bytes=0-")
     }
     .call()
     .map_err(|e| anyhow!("{e}"))?;
+    // The file's size, if the server agreed to serve it in parts. A
+    // transcode is made on the fly and cannot be split.
+    let ranged = (!transcode && response.status() == 206)
+        .then(|| content_range(response.header("Content-Range")))
+        .flatten()
+        .and_then(|(start, total)| (start == 0).then_some(total));
 
     let length = response
         .header("Content-Length")
@@ -288,6 +422,20 @@ fn fetch(
     let partial = path.with_extension(format!("{extension}.part"));
 
     let result = (|| -> Result<()> {
+        if let Some(total) = ranged
+            && part_count(total) > 1
+        {
+            progress.total.store(total, Relaxed);
+            return fetch_parts(
+                client,
+                &url,
+                &partial,
+                total,
+                part_count(total),
+                response,
+                progress,
+            );
+        }
         let mut reader = response.into_reader();
         let mut file = std::io::BufWriter::new(std::fs::File::create(&partial)?);
         let mut buffer = vec![0u8; 256 * 1024];
@@ -560,6 +708,18 @@ impl Downloads {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parts_of_a_file() {
+        assert_eq!(content_range(Some("bytes 0-99/100")), Some((0, 100)));
+        assert_eq!(content_range(Some("bytes 50-99/100")), Some((50, 100)));
+        // A server may not know the size; such a file is not split.
+        assert_eq!(content_range(Some("bytes 0-99/*")), None);
+        assert_eq!(content_range(None), None);
+        assert_eq!(part_count(MIN_PART - 1), 1);
+        assert_eq!(part_count(3 * MIN_PART), 3);
+        assert_eq!(part_count(1000 * MIN_PART), CONNECTIONS);
+    }
 
     #[test]
     fn episodes_queue_in_season_then_episode_order() {
