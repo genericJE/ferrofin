@@ -2,7 +2,7 @@ use crate::store::{self, Session};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-/// Session and settings, persisted in the Turso database (see `store`). The
+/// Session and settings, persisted in the local database (see `store`). The
 /// access token is stored in plain text in that owner-only file.
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]

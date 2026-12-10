@@ -1,64 +1,39 @@
-//! Local persistence in an embedded Turso database (`slap-lipper.db`):
-//! the Jellyfin session, settings and the index of finished downloads.
+//! Local persistence in an embedded redb key-value store
+//! (`slap-lipper.redb`): the Jellyfin session, settings, the index of
+//! finished downloads and the library metadata saved for offline browsing.
 //!
-//! Turso's API is async but, for a local file, needs no particular runtime,
-//! so the few small statements the app runs are simply blocked on.
+//! redb keeps keys sorted, so "all episodes of a series, in order" is a
+//! range scan over an index table whose keys are built for that order.
 
 use crate::api::Item;
 use crate::config::data_dir;
-use pollster::block_on;
-use std::path::Path;
-use std::sync::{Mutex, OnceLock};
-use turso::{Builder, Connection, Database, Value};
+use redb::{
+    Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
+    WriteTransaction,
+};
+use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
 
-const SCHEMA: &[&str] = &[
-    "CREATE TABLE IF NOT EXISTS settings (
-        key TEXT PRIMARY KEY,
-        value TEXT NOT NULL
-    )",
-    // At most one row: the server and account the app is signed in to.
-    "CREATE TABLE IF NOT EXISTS session (
-        id INTEGER PRIMARY KEY CHECK (id = 1),
-        server TEXT NOT NULL,
-        username TEXT NOT NULL,
-        user_id TEXT NOT NULL,
-        token TEXT NOT NULL
-    )",
-    "CREATE TABLE IF NOT EXISTS downloads (
-        item_id TEXT PRIMARY KEY,
-        item TEXT NOT NULL,
-        path TEXT NOT NULL
-    )",
-    // Library metadata for offline browsing. `list_id` and `position` say
-    // which library or folder listing an item appears in and where;
-    // `view_id` and `generation` are set by the background sync so it can
-    // drop what has disappeared from the server.
-    "CREATE TABLE IF NOT EXISTS items (
-        id TEXT PRIMARY KEY,
-        kind TEXT NOT NULL,
-        name TEXT NOT NULL,
-        list_id TEXT,
-        position INTEGER,
-        series_id TEXT,
-        season_id TEXT,
-        album_id TEXT,
-        parent_index INTEGER,
-        idx INTEGER,
-        view_id TEXT,
-        generation INTEGER,
-        json TEXT NOT NULL
-    )",
-    "CREATE INDEX IF NOT EXISTS items_list ON items (list_id, position)",
-    "CREATE INDEX IF NOT EXISTS items_series ON items (series_id, kind)",
-    "CREATE INDEX IF NOT EXISTS items_album ON items (album_id, kind)",
-    // Whole responses that have no natural row shape (libraries, Home).
-    "CREATE TABLE IF NOT EXISTS cache (
-        key TEXT PRIMARY KEY,
-        value TEXT NOT NULL
-    )",
-];
+type Table = TableDefinition<'static, &'static str, &'static str>;
 
-#[derive(Clone, Default)]
+const SETTINGS: Table = TableDefinition::new("settings");
+/// At most one entry, under `CURRENT`: the signed-in server and account.
+const SESSION: Table = TableDefinition::new("session");
+/// Item id to a JSON `Download`.
+const DOWNLOADS: Table = TableDefinition::new("downloads");
+/// Item id to a JSON `Stored`.
+const ITEMS: Table = TableDefinition::new("items");
+/// Sort key (see `index_keys`) to item id.
+const INDEX: Table = TableDefinition::new("item_index");
+/// Whole responses that have no natural per-item shape (libraries, Home).
+const CACHE: Table = TableDefinition::new("cache");
+
+const ALL_TABLES: [Table; 6] = [SETTINGS, SESSION, DOWNLOADS, ITEMS, INDEX, CACHE];
+const CURRENT: &str = "current";
+/// Separates the parts of an index key; never occurs in ids.
+const SEP: char = '\0';
+
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Session {
     pub server: String,
     pub username: String,
@@ -66,172 +41,161 @@ pub struct Session {
     pub token: String,
 }
 
-struct Store {
-    conn: Connection,
-    _db: Database,
+#[derive(Serialize, Deserialize)]
+struct Download {
+    added: u64,
+    item: String,
+    path: String,
 }
 
-static STORE: OnceLock<Option<Mutex<Store>>> = OnceLock::new();
+/// An item as saved for offline browsing, with what the store needs to
+/// keep its indexes and the sync's pruning right.
+#[derive(Serialize, Deserialize)]
+struct Stored {
+    item: Item,
+    /// The library or folder listing this item appears in, and where.
+    list: Option<(String, u64)>,
+    /// Set by the background sync: owning library and sync generation.
+    view: Option<String>,
+    generation: Option<i64>,
+}
 
-fn open(path: &Path) -> turso::Result<Store> {
-    block_on(async {
-        let db = Builder::new_local(&path.to_string_lossy()).build().await?;
-        let conn = db.connect()?;
-        for statement in SCHEMA {
-            conn.execute(statement, ()).await?;
+static STORE: OnceLock<Option<Database>> = OnceLock::new();
+
+fn open() -> Result<Database, redb::Error> {
+    let dir = data_dir();
+    let path = dir.join("slap-lipper.redb");
+    let fresh = !path.exists();
+    let db = Database::create(&path)?;
+    // The file holds the access token: owner-only.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    // Create every table up front so reads never meet a missing one.
+    let txn = db.begin_write()?;
+    for table in ALL_TABLES {
+        txn.open_table(table)?;
+    }
+    txn.commit()?;
+
+    if fresh {
+        // An earlier version kept this data, token included, in a Turso
+        // database. It cannot be read any more, so do not leave it behind.
+        for name in ["slap-lipper.db", "slap-lipper.db-wal", "slap-lipper.db-shm"] {
+            let _ = std::fs::remove_file(dir.join(name));
         }
-        Ok(Store { conn, _db: db })
-    })
+    }
+    Ok(db)
 }
 
-fn store() -> Option<&'static Mutex<Store>> {
+fn db() -> Option<&'static Database> {
     STORE
         .get_or_init(|| {
-            let path = data_dir().join("slap-lipper.db");
-            match open(&path) {
-                Ok(store) => {
-                    // The database holds the access token: owner-only.
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ =
-                            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-                    }
-                    Some(Mutex::new(store))
-                }
-                Err(error) => {
-                    eprintln!("slap-lipper: cannot open {}: {error}", path.display());
-                    None
-                }
-            }
+            open()
+                .map_err(|error| eprintln!("slap-lipper: cannot open the database: {error}"))
+                .ok()
         })
         .as_ref()
 }
 
-fn execute(sql: &str, params: Vec<Value>) {
-    let Some(store) = store() else { return };
-    let Ok(store) = store.lock() else { return };
-    if let Err(error) = block_on(store.conn.execute(sql, params)) {
+/// Runs `work` in one write transaction and commits it.
+fn write(work: impl FnOnce(&WriteTransaction) -> Result<(), redb::Error>) {
+    let Some(db) = db() else { return };
+    let result = (|| {
+        let txn = db.begin_write()?;
+        work(&txn)?;
+        txn.commit()?;
+        Ok::<(), redb::Error>(())
+    })();
+    if let Err(error) = result {
         eprintln!("slap-lipper: database write failed: {error}");
     }
 }
 
-/// Runs a query and returns every row as text columns.
-fn query(sql: &str, params: Vec<Value>) -> Vec<Vec<String>> {
-    let Some(store) = store() else {
-        return Vec::new();
+fn read<T: Default>(work: impl FnOnce(&redb::ReadTransaction) -> Result<T, redb::Error>) -> T {
+    let Some(db) = db() else {
+        return T::default();
     };
-    let Ok(store) = store.lock() else {
-        return Vec::new();
-    };
-    let result: turso::Result<Vec<Vec<String>>> = block_on(async {
-        let mut rows = store.conn.query(sql, params).await?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next().await? {
-            let mut columns = Vec::with_capacity(row.column_count());
-            for index in 0..row.column_count() {
-                columns.push(match row.get_value(index)? {
-                    Value::Text(text) => text,
-                    Value::Integer(number) => number.to_string(),
-                    Value::Real(number) => number.to_string(),
-                    _ => String::new(),
-                });
-            }
-            out.push(columns);
-        }
-        Ok(out)
-    });
+    let result = (|| work(&db.begin_read()?))();
     result.unwrap_or_else(|error| {
         eprintln!("slap-lipper: database read failed: {error}");
-        Vec::new()
+        T::default()
     })
 }
 
-fn text(value: &str) -> Value {
-    Value::Text(value.to_string())
+fn get(table: Table, key: &str) -> Option<String> {
+    read(|txn| {
+        let table = txn.open_table(table)?;
+        Ok(table.get(key)?.map(|value| value.value().to_string()))
+    })
+}
+
+fn put(table: Table, key: &str, value: Option<&str>) {
+    write(|txn| {
+        let mut table = txn.open_table(table)?;
+        match value {
+            Some(value) => table.insert(key, value)?,
+            None => table.remove(key)?,
+        };
+        Ok(())
+    });
 }
 
 pub fn setting(key: &str) -> Option<String> {
-    query("SELECT value FROM settings WHERE key = ?1", vec![text(key)])
-        .into_iter()
-        .next()
-        .and_then(|row| row.into_iter().next())
+    get(SETTINGS, key)
 }
 
 pub fn set_setting(key: &str, value: Option<&str>) {
-    execute("DELETE FROM settings WHERE key = ?1", vec![text(key)]);
-    if let Some(value) = value {
-        execute(
-            "INSERT INTO settings (key, value) VALUES (?1, ?2)",
-            vec![text(key), text(value)],
-        );
-    }
+    put(SETTINGS, key, value);
 }
 
 pub fn session() -> Option<Session> {
-    let row = query(
-        "SELECT server, username, user_id, token FROM session WHERE id = 1",
-        Vec::new(),
-    )
-    .into_iter()
-    .next()?;
-    let mut columns = row.into_iter();
-    Some(Session {
-        server: columns.next()?,
-        username: columns.next()?,
-        user_id: columns.next()?,
-        token: columns.next()?,
-    })
+    serde_json::from_str(&get(SESSION, CURRENT)?).ok()
 }
 
 pub fn set_session(session: &Session) {
-    execute("DELETE FROM session", Vec::new());
-    execute(
-        "INSERT INTO session (id, server, username, user_id, token) VALUES (1, ?1, ?2, ?3, ?4)",
-        vec![
-            text(&session.server),
-            text(&session.username),
-            text(&session.user_id),
-            text(&session.token),
-        ],
-    );
+    if let Ok(json) = serde_json::to_string(session) {
+        put(SESSION, CURRENT, Some(&json));
+    }
 }
 
-/// Finished downloads as (item JSON, file path).
+/// Finished downloads as (item JSON, file path), oldest first.
 pub fn downloads() -> Vec<(String, String)> {
-    query(
-        "SELECT item, path FROM downloads ORDER BY rowid",
-        Vec::new(),
-    )
-    .into_iter()
-    .filter_map(|row| {
-        let mut columns = row.into_iter();
-        Some((columns.next()?, columns.next()?))
-    })
-    .collect()
+    let mut downloads: Vec<Download> = read(|txn| {
+        let table = txn.open_table(DOWNLOADS)?;
+        let mut out = Vec::new();
+        for entry in table.iter()? {
+            if let Ok(download) = serde_json::from_str(entry?.1.value()) {
+                out.push(download);
+            }
+        }
+        Ok(out)
+    });
+    downloads.sort_by_key(|download| download.added);
+    downloads
+        .into_iter()
+        .map(|download| (download.item, download.path))
+        .collect()
 }
 
 pub fn put_download(item_id: &str, item_json: &str, path: &str) {
-    delete_download(item_id);
-    execute(
-        "INSERT INTO downloads (item_id, item, path) VALUES (?1, ?2, ?3)",
-        vec![text(item_id), text(item_json), text(path)],
-    );
+    let download = Download {
+        added: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0),
+        item: item_json.to_string(),
+        path: path.to_string(),
+    };
+    if let Ok(json) = serde_json::to_string(&download) {
+        put(DOWNLOADS, item_id, Some(&json));
+    }
 }
 
 pub fn delete_download(item_id: &str) {
-    execute(
-        "DELETE FROM downloads WHERE item_id = ?1",
-        vec![text(item_id)],
-    );
-}
-
-fn optional_text(value: Option<&str>) -> Value {
-    value.map(text).unwrap_or(Value::Null)
-}
-
-fn optional_int(value: Option<i64>) -> Value {
-    value.map(Value::Integer).unwrap_or(Value::Null)
+    put(DOWNLOADS, item_id, None);
 }
 
 /// How a batch of items relates to the listing it came from.
@@ -244,145 +208,219 @@ pub struct Placement<'a> {
     pub sync: Option<(&'a str, i64)>,
 }
 
-/// Inserts or refreshes items in one transaction. Listing and sync
-/// columns keep their previous value when this batch does not set them.
-pub fn put_items(items: &[Item], placement: Placement) {
-    const UPSERT: &str = "INSERT INTO items
-        (id, kind, name, list_id, position, series_id, season_id, album_id,
-         parent_index, idx, view_id, generation, json)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
-        ON CONFLICT (id) DO UPDATE SET
-            kind = excluded.kind,
-            name = excluded.name,
-            list_id = COALESCE(excluded.list_id, items.list_id),
-            position = COALESCE(excluded.position, items.position),
-            series_id = excluded.series_id,
-            season_id = excluded.season_id,
-            album_id = excluded.album_id,
-            parent_index = excluded.parent_index,
-            idx = excluded.idx,
-            view_id = COALESCE(excluded.view_id, items.view_id),
-            generation = COALESCE(excluded.generation, items.generation),
-            json = excluded.json";
-    if items.is_empty() {
-        return;
-    }
-    let Some(store) = store() else { return };
-    let Ok(store) = store.lock() else { return };
-    let result: turso::Result<()> = block_on(async {
-        store.conn.execute("BEGIN", ()).await?;
-        for (offset, item) in items.iter().enumerate() {
-            let Ok(json) = serde_json::to_string(item) else {
-                continue;
-            };
-            let params = vec![
-                text(&item.id),
-                text(&item.kind),
-                text(&item.name),
-                optional_text(placement.list.map(|(id, _)| id)),
-                optional_int(placement.list.map(|(_, start)| (start + offset) as i64)),
-                optional_text(item.series_id.as_deref()),
-                optional_text(item.season_id.as_deref()),
-                optional_text(item.album_id.as_deref()),
-                optional_int(item.parent_index_number.map(i64::from)),
-                optional_int(item.index_number.map(i64::from)),
-                optional_text(placement.sync.map(|(view, _)| view)),
-                optional_int(placement.sync.map(|(_, generation)| generation)),
-                text(&json),
-            ];
-            store.conn.execute(UPSERT, params).await?;
-        }
-        store.conn.execute("COMMIT", ()).await?;
-        Ok(())
-    });
-    if let Err(error) = result {
-        let _ = block_on(store.conn.execute("ROLLBACK", ()));
-        eprintln!("slap-lipper: caching items failed: {error}");
-    }
+fn order(number: Option<i32>) -> String {
+    format!("{:010}", number.unwrap_or(0).max(0))
 }
 
-fn items_where(condition: &str, params: Vec<Value>) -> Vec<Item> {
-    query(&format!("SELECT json FROM items WHERE {condition}"), params)
-        .into_iter()
-        .filter_map(|row| serde_json::from_str(row.first()?).ok())
-        .collect()
+/// The index entries an item should have. Each key sorts its group in
+/// display order: listings by position, seasons by number, episodes by
+/// season then episode number, tracks by disc then track number.
+fn index_keys(stored: &Stored) -> Vec<String> {
+    let item = &stored.item;
+    let mut keys = Vec::new();
+    if let Some((list, position)) = &stored.list {
+        keys.push(format!("L{SEP}{list}{SEP}{position:010}"));
+    }
+    let id = &item.id;
+    let major = order(item.parent_index_number);
+    let minor = order(item.index_number);
+    match (item.kind.as_str(), &item.series_id, &item.album_id) {
+        ("Season", Some(series), _) => keys.push(format!("S{SEP}{series}{SEP}{minor}{SEP}{id}")),
+        ("Episode", Some(series), _) => {
+            keys.push(format!("E{SEP}{series}{SEP}{major}{SEP}{minor}{SEP}{id}"))
+        }
+        ("Audio", _, Some(album)) => {
+            keys.push(format!("T{SEP}{album}{SEP}{major}{SEP}{minor}{SEP}{id}"))
+        }
+        _ => {}
+    }
+    keys
+}
+
+fn remove_item(txn: &WriteTransaction, id: &str) -> Result<(), redb::Error> {
+    let mut items = txn.open_table(ITEMS)?;
+    let old = items.remove(id)?.map(|value| value.value().to_string());
+    if let Some(old) = old.and_then(|json| serde_json::from_str::<Stored>(&json).ok()) {
+        let mut index = txn.open_table(INDEX)?;
+        for key in index_keys(&old) {
+            // A listing slot may have been taken over by another item.
+            let ours = index.get(key.as_str())?.is_some_and(|v| v.value() == id);
+            if ours {
+                index.remove(key.as_str())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Inserts or refreshes items in one transaction. An item keeps its
+/// listing position and sync stamp when this batch does not set them.
+pub fn put_items(new_items: &[Item], placement: Placement) {
+    if new_items.is_empty() {
+        return;
+    }
+    write(|txn| {
+        for (offset, item) in new_items.iter().enumerate() {
+            let previous: Option<Stored> = {
+                let items = txn.open_table(ITEMS)?;
+                items
+                    .get(item.id.as_str())?
+                    .and_then(|value| serde_json::from_str(value.value()).ok())
+            };
+            let stored = Stored {
+                item: item.clone(),
+                list: placement
+                    .list
+                    .map(|(list, start)| (list.to_string(), (start + offset) as u64))
+                    .or(previous.as_ref().and_then(|p| p.list.clone())),
+                view: placement
+                    .sync
+                    .map(|(view, _)| view.to_string())
+                    .or(previous.as_ref().and_then(|p| p.view.clone())),
+                generation: placement
+                    .sync
+                    .map(|(_, generation)| generation)
+                    .or(previous.as_ref().and_then(|p| p.generation)),
+            };
+            let Ok(json) = serde_json::to_string(&stored) else {
+                continue;
+            };
+            // Drop the old index entries first: its position or episode
+            // number may have changed.
+            remove_item(txn, &item.id)?;
+            txn.open_table(ITEMS)?
+                .insert(item.id.as_str(), json.as_str())?;
+            let mut index = txn.open_table(INDEX)?;
+            for key in index_keys(&stored) {
+                index.insert(key.as_str(), item.id.as_str())?;
+            }
+        }
+        Ok(())
+    });
+}
+
+/// Items whose index key starts with `prefix`, in key order. `keep` can
+/// reject entries the index points at but that no longer belong there.
+fn scan(prefix: &str, keep: impl Fn(&Stored, &str) -> bool) -> Vec<Item> {
+    // Everything with this prefix sorts before the prefix followed by the
+    // next character after the separator.
+    let end = format!("{}\u{1}", prefix.trim_end_matches(SEP));
+    read(|txn| {
+        let index = txn.open_table(INDEX)?;
+        let items = txn.open_table(ITEMS)?;
+        let mut out = Vec::new();
+        for entry in index.range(prefix..end.as_str())? {
+            let (key, id) = entry?;
+            let Some(json) = items.get(id.value())? else {
+                continue;
+            };
+            if let Ok(stored) = serde_json::from_str::<Stored>(json.value())
+                && keep(&stored, key.value())
+            {
+                out.push(stored.item);
+            }
+        }
+        Ok(out)
+    })
 }
 
 /// The saved listing of a library or folder, in server order.
 pub fn listed_items(list_id: &str) -> Vec<Item> {
-    items_where("list_id = ?1 ORDER BY position", vec![text(list_id)])
+    scan(&format!("L{SEP}{list_id}{SEP}"), |stored, key| {
+        // Skip slots whose item has since moved to another position.
+        index_keys(stored).first().is_some_and(|own| own == key)
+    })
 }
 
 pub fn seasons(series_id: &str) -> Vec<Item> {
-    items_where(
-        "kind = 'Season' AND series_id = ?1 ORDER BY idx",
-        vec![text(series_id)],
-    )
+    scan(&format!("S{SEP}{series_id}{SEP}"), |_, _| true)
 }
 
 pub fn episodes(series_id: &str, season_id: Option<&str>) -> Vec<Item> {
-    match season_id {
-        Some(season_id) => items_where(
-            "kind = 'Episode' AND series_id = ?1 AND season_id = ?2 ORDER BY parent_index, idx",
-            vec![text(series_id), text(season_id)],
-        ),
-        None => items_where(
-            "kind = 'Episode' AND series_id = ?1 ORDER BY parent_index, idx",
-            vec![text(series_id)],
-        ),
-    }
+    scan(&format!("E{SEP}{series_id}{SEP}"), |stored, _| {
+        season_id.is_none_or(|season| stored.item.season_id.as_deref() == Some(season))
+    })
 }
 
 pub fn album_tracks(album_id: &str) -> Vec<Item> {
-    items_where(
-        "kind = 'Audio' AND album_id = ?1 ORDER BY parent_index, idx",
-        vec![text(album_id)],
-    )
+    scan(&format!("T{SEP}{album_id}{SEP}"), |_, _| true)
+}
+
+/// Visits every saved item. There is no query language to lean on, so
+/// search and pruning are plain scans; fine for a personal library.
+fn all_items(mut visit: impl FnMut(&str, &str)) {
+    read(|txn| {
+        let items = txn.open_table(ITEMS)?;
+        for entry in items.iter()? {
+            let (id, json) = entry?;
+            visit(id.value(), json.value());
+        }
+        Ok(())
+    })
 }
 
 pub fn search_items(term: &str) -> Vec<Item> {
-    let pattern = format!("%{}%", term.replace(['%', '_'], ""));
-    items_where(
-        "name LIKE ?1 AND kind IN ('Movie', 'Series', 'Episode', 'MusicAlbum', 'Audio')
-         ORDER BY name LIMIT 100",
-        vec![text(&pattern)],
-    )
+    const KINDS: [&str; 5] = ["Movie", "Series", "Episode", "MusicAlbum", "Audio"];
+    let needle = term.to_lowercase();
+    let mut found = Vec::new();
+    all_items(|_, json| {
+        // Cheap text check first, so most items are never parsed.
+        if json.to_lowercase().contains(&needle)
+            && let Ok(stored) = serde_json::from_str::<Stored>(json)
+            && KINDS.contains(&stored.item.kind.as_str())
+            && stored.item.name.to_lowercase().contains(&needle)
+        {
+            found.push(stored.item);
+        }
+    });
+    found.sort_by_key(|item| item.name.to_lowercase());
+    found.truncate(100);
+    found
 }
 
 /// Removes a library's items that the sync of `generation` did not see.
 pub fn prune_view(view_id: &str, generation: i64) {
-    execute(
-        "DELETE FROM items WHERE view_id = ?1 AND generation <> ?2",
-        vec![text(view_id), Value::Integer(generation)],
-    );
+    let mut stale = Vec::new();
+    all_items(|id, json| {
+        if let Ok(stored) = serde_json::from_str::<Stored>(json)
+            && stored.view.as_deref() == Some(view_id)
+            && stored.generation != Some(generation)
+        {
+            stale.push(id.to_string());
+        }
+    });
+    if stale.is_empty() {
+        return;
+    }
+    write(|txn| {
+        for id in &stale {
+            remove_item(txn, id)?;
+        }
+        Ok(())
+    });
 }
 
 pub fn item_count() -> usize {
-    query("SELECT COUNT(*) FROM items", Vec::new())
-        .first()
-        .and_then(|row| row.first()?.parse().ok())
-        .unwrap_or(0)
+    read(|txn| Ok(txn.open_table(ITEMS)?.len()? as usize))
 }
 
 pub fn cache_get(key: &str) -> Option<String> {
-    query("SELECT value FROM cache WHERE key = ?1", vec![text(key)])
-        .into_iter()
-        .next()
-        .and_then(|row| row.into_iter().next())
+    get(CACHE, key)
 }
 
 pub fn cache_put(key: &str, value: &str) {
-    execute("DELETE FROM cache WHERE key = ?1", vec![text(key)]);
-    execute(
-        "INSERT INTO cache (key, value) VALUES (?1, ?2)",
-        vec![text(key), text(value)],
-    );
+    put(CACHE, key, Some(value));
 }
 
 /// Forgets the cached library, e.g. when signing in to another account.
 pub fn clear_library() {
-    execute("DELETE FROM items", Vec::new());
-    execute("DELETE FROM cache", Vec::new());
+    write(|txn| {
+        for table in [ITEMS, INDEX, CACHE] {
+            txn.delete_table(table)?;
+            txn.open_table(table)?;
+        }
+        Ok(())
+    });
 }
 
 #[cfg(test)]
