@@ -81,6 +81,15 @@ impl Config {
         store::set_setting("volume", volume.as_deref());
     }
 
+    /// Persists the chosen download folder, or forgets it for `None`.
+    pub fn save_download_dir(&self) {
+        let dir = self
+            .download_dir
+            .as_ref()
+            .map(|dir| dir.to_string_lossy().into_owned());
+        store::set_setting("download_dir", dir.as_deref());
+    }
+
     pub fn download_dir(&self) -> PathBuf {
         self.download_dir.clone().unwrap_or_else(|| {
             dirs::download_dir()

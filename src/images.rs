@@ -41,6 +41,26 @@ fn cache_path(url: &str) -> Option<PathBuf> {
     Some(dir.join(format!("{:016x}", hasher.finish())))
 }
 
+/// Number of posters kept on disk and their total size in bytes.
+pub fn disk_usage() -> (usize, u64) {
+    let Ok(entries) = std::fs::read_dir(crate::config::cache_dir().join("images")) else {
+        return (0, 0);
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| entry.metadata().ok())
+        .filter(|metadata| metadata.is_file())
+        .fold((0, 0), |(count, bytes), metadata| {
+            (count + 1, bytes + metadata.len())
+        })
+}
+
+/// Deletes the posters kept on disk. Images already shown stay in memory
+/// until the app is closed.
+pub fn clear_disk() {
+    let _ = std::fs::remove_dir_all(crate::config::cache_dir().join("images"));
+}
+
 /// Downloads an image to the disk cache if it is not there yet, without
 /// decoding it. Used by the library sync so posters are ready offline.
 pub fn prefetch(url: &str) {

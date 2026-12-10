@@ -2,7 +2,7 @@
 //! the now-playing bar and the embedded video player.
 
 use crate::api::{Client, Item, Unauthorized};
-use crate::config::Config;
+use crate::config::{self, Config};
 use crate::downloads::{Downloads, State};
 use crate::images;
 use crate::input::{FieldEvent, TextField};
@@ -12,10 +12,12 @@ use crate::store;
 use anyhow::Result;
 use gpui::{
     AnyElement, App, ClickEvent, Context, Div, Entity, FocusHandle, KeyDownEvent, MouseButton,
-    MouseDownEvent, ObjectFit, ScrollEvent, ScrollHandle, SharedString, Stateful, Subscription,
-    UniformListScrollHandle, Window, div, img, prelude::*, px, relative, rgb, rgba, uniform_list,
+    MouseDownEvent, ObjectFit, PathPromptOptions, ScrollEvent, ScrollHandle, SharedString,
+    Stateful, Subscription, UniformListScrollHandle, Window, div, img, prelude::*, px, relative,
+    rgb, rgba, uniform_list,
 };
 use std::ops::Range;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const BG: u32 = 0x0f1115;
@@ -42,6 +44,7 @@ enum Kind {
     Album,
     Detail,
     Downloads,
+    Settings,
 }
 
 struct Page {
@@ -79,6 +82,8 @@ pub struct AppView {
     cols: usize,
     /// A background copy of the library into the database is running.
     syncing: bool,
+    /// Figures shown on the settings page, gathered off the main thread.
+    stats: Option<Stats>,
     /// The current page's body scroll handle, refreshed on every render.
     body_scroll: ScrollHandle,
     focus: FocusHandle,
@@ -86,6 +91,14 @@ pub struct AppView {
     controls_until: Instant,
     osd: Option<(String, Instant)>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// Figures for the settings page.
+struct Stats {
+    items: usize,
+    last_sync: Option<i64>,
+    posters: usize,
+    poster_bytes: u64,
 }
 
 fn clock(seconds: f64) -> String {
@@ -273,6 +286,7 @@ impl AppView {
             next_page: 0,
             cols: 4,
             syncing: false,
+            stats: None,
             body_scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             show_video: false,
@@ -353,7 +367,7 @@ impl AppView {
         });
         self.client = Some(client.clone());
 
-        self.start_sync(cx);
+        self.start_sync(false, cx);
         let views = cx.background_spawn(async move { library::views(&client) });
         cx.spawn(async move |this, cx| {
             let views = views.await;
@@ -372,7 +386,8 @@ impl AppView {
 
     /// Copies the library's metadata into the database in the background
     /// when the saved copy is missing or stale.
-    fn start_sync(&mut self, cx: &mut Context<Self>) {
+    /// `force` syncs now even if the saved copy is still fresh.
+    fn start_sync(&mut self, force: bool, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -381,7 +396,7 @@ impl AppView {
         }
         self.syncing = true;
         let work = cx.background_spawn(async move {
-            if library::sync_due() {
+            if force || library::sync_due() {
                 if let Err(error) = library::sync(&client) {
                     eprintln!("slap-lipper: library sync stopped: {error}");
                 }
@@ -391,6 +406,7 @@ impl AppView {
             work.await;
             let _ = this.update(cx, |this, cx| {
                 this.syncing = false;
+                this.refresh_stats(cx);
                 cx.notify();
             });
         })
@@ -449,7 +465,7 @@ impl AppView {
         self.next_page += 1;
         self.pages.push(Page {
             id: self.next_page,
-            loading: !matches!(kind, Kind::Detail | Kind::Downloads),
+            loading: !matches!(kind, Kind::Detail | Kind::Downloads | Kind::Settings),
             kind,
             title: title.to_string(),
             item,
@@ -585,6 +601,77 @@ impl AppView {
         self.pages.clear();
         self.page(Kind::Downloads, "Downloads", None);
         cx.notify();
+    }
+
+    fn open_settings(&mut self, cx: &mut Context<Self>) {
+        self.pages.clear();
+        self.page(Kind::Settings, "Settings", None);
+        self.refresh_stats(cx);
+        cx.notify();
+    }
+
+    /// Recounts saved items and poster files in the background.
+    fn refresh_stats(&mut self, cx: &mut Context<Self>) {
+        let work = cx.background_spawn(async move {
+            let (posters, poster_bytes) = images::disk_usage();
+            Stats {
+                items: store::item_count(),
+                last_sync: library::last_sync(),
+                posters,
+                poster_bytes,
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let stats = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.stats = Some(stats);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn set_download_dir(&mut self, dir: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.config.download_dir = dir;
+        self.config.save_download_dir();
+        let dir = self.config.download_dir();
+        self.downloads.update(cx, |downloads, cx| {
+            downloads.set_dir(dir);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn choose_download_dir(&mut self, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Use this folder".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = picked.await
+                && let Some(dir) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |this, cx| this.set_download_dir(Some(dir), cx));
+            }
+        })
+        .detach();
+    }
+
+    fn clear_saved_library(&mut self, cx: &mut Context<Self>) {
+        store::clear_library();
+        store::set_setting("last_sync", None);
+        self.refresh_stats(cx);
+    }
+
+    fn clear_posters(&mut self, cx: &mut Context<Self>) {
+        let work = cx.background_spawn(async move { images::clear_disk() });
+        cx.spawn(async move |this, cx| {
+            work.await;
+            let _ = this.update(cx, |this, cx| this.refresh_stats(cx));
+        })
+        .detach();
     }
 
     fn open_item(&mut self, item: &Item, window: &mut Window, cx: &mut Context<Self>) {
@@ -959,6 +1046,10 @@ impl AppView {
             .child(
                 entry("nav-downloads".into(), downloads_label)
                     .on_click(cx.listener(|this, _, _, cx| this.open_downloads(cx))),
+            )
+            .child(
+                entry("nav-settings".into(), "Settings".into())
+                    .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
             )
             .child(div().flex_1())
             .when(self.syncing, |sidebar| {
@@ -1378,6 +1469,159 @@ impl AppView {
         column.into_any_element()
     }
 
+    fn render_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let section = |title: &'static str| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_4()
+                .rounded_lg()
+                .bg(rgb(PANEL))
+                .child(div().text_lg().child(title))
+        };
+        // One setting: what it is, its current value, and its buttons.
+        let row = |label: &'static str, value: String| {
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .w(px(150.))
+                        .flex_none()
+                        .text_color(rgb(MUTED))
+                        .child(label),
+                )
+                .child(div().flex_1().min_w(px(0.)).truncate().child(value))
+        };
+
+        let volume = self.player.read(cx).volume;
+        let custom_dir = self.config.download_dir.is_some();
+        let download_dir = self.config.download_dir().to_string_lossy().into_owned();
+        let (saved, synced, posters) = match &self.stats {
+            Some(stats) => (
+                format!("{} items", stats.items),
+                match stats.last_sync {
+                    Some(when) => library::ago(when),
+                    None => "never".to_string(),
+                },
+                format!(
+                    "{} files, {:.1} MB",
+                    stats.posters,
+                    stats.poster_bytes as f64 / 1_048_576.0
+                ),
+            ),
+            None => ("…".into(), "…".into(), "…".into()),
+        };
+        let sync_label = if self.syncing {
+            "Syncing…"
+        } else {
+            "Sync now"
+        };
+
+        div()
+            .id("settings")
+            .size_full()
+            .overflow_y_scroll()
+            .restrict_scroll_to_axis()
+            .track_scroll(&self.body_scroll)
+            .child(
+                div()
+                    .max_w(px(760.))
+                    .pb_6()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        section("Account")
+                            .child(row("Server", self.config.server.clone()))
+                            .child(row("User", self.config.username.clone()).child(
+                                button("settings-logout", "Sign out").on_click(
+                                    cx.listener(|this, _, _, cx| this.logout(cx)),
+                                ),
+                            )),
+                    )
+                    .child(
+                        section("Playback").child(
+                            row("Volume", format!("{volume:.0}%"))
+                                .child(button("settings-quieter", "−").on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.change_volume(-5.0, cx);
+                                        cx.notify();
+                                    },
+                                )))
+                                .child(button("settings-louder", "+").on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.change_volume(5.0, cx);
+                                        cx.notify();
+                                    },
+                                ))),
+                        ),
+                    )
+                    .child(
+                        section("Downloads")
+                            .child(
+                                row("Save to", download_dir)
+                                    .child(button("settings-dir", "Change…").on_click(
+                                        cx.listener(|this, _, _, cx| this.choose_download_dir(cx)),
+                                    ))
+                                    .when(custom_dir, |row| {
+                                        row.child(button("settings-dir-reset", "Use default").on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.set_download_dir(None, cx)
+                                            }),
+                                        ))
+                                    }),
+                            )
+                            .child(
+                                div().text_xs().text_color(rgb(MUTED)).child(
+                                    "Applies to new downloads. Finished downloads stay where they are.",
+                                ),
+                            ),
+                    )
+                    .child(
+                        section("Offline library")
+                            .child(
+                                row("Saved", saved).child(
+                                    button("settings-clear-library", "Clear").on_click(
+                                        cx.listener(|this, _, _, cx| this.clear_saved_library(cx)),
+                                    ),
+                                ),
+                            )
+                            .child(row("Last synced", synced).child(
+                                button("settings-sync", sync_label).on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.start_sync(true, cx);
+                                        cx.notify();
+                                    },
+                                )),
+                            ))
+                            .child(row("Posters on disk", posters).child(
+                                button("settings-clear-posters", "Clear").on_click(
+                                    cx.listener(|this, _, _, cx| this.clear_posters(cx)),
+                                ),
+                            ))
+                            .child(div().text_xs().text_color(rgb(MUTED)).child(
+                                "The library is copied automatically when the saved copy is older than six hours.",
+                            )),
+                    )
+                    .child(
+                        section("About")
+                            .child(row("Version", env!("CARGO_PKG_VERSION").to_string()))
+                            .child(row(
+                                "Data folder",
+                                config::data_dir().to_string_lossy().into_owned(),
+                            ))
+                            .child(row(
+                                "Cache folder",
+                                config::cache_dir().to_string_lossy().into_owned(),
+                            )),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_now_playing(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let player = self.player.read(cx);
         let client = self.client.clone()?;
@@ -1652,6 +1896,7 @@ impl AppView {
             Some(Kind::Series) | Some(Kind::Album) => self.render_children(cx),
             Some(Kind::Detail) => self.render_detail(cx),
             Some(Kind::Downloads) => self.render_downloads(window, cx),
+            Some(Kind::Settings) => self.render_settings(cx),
             None => div().into_any_element(),
         };
         let is_list = matches!(

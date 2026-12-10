@@ -162,6 +162,22 @@ pub fn search(client: &Client, term: &str) -> Result<Loaded<Vec<Item>>> {
     )
 }
 
+/// When the library was last copied completely, in Unix seconds.
+pub fn last_sync() -> Option<i64> {
+    store::setting("last_sync")?.parse().ok()
+}
+
+/// How long ago `timestamp` was, in words.
+pub fn ago(timestamp: i64) -> String {
+    let seconds = (now() - timestamp).max(0);
+    match seconds {
+        0..60 => "just now".into(),
+        60..3600 => format!("{} min ago", seconds / 60),
+        3600..86400 => format!("{} h ago", seconds / 3600),
+        _ => format!("{} days ago", seconds / 86400),
+    }
+}
+
 /// Whether the saved library is missing or older than the sync interval.
 pub fn sync_due() -> bool {
     let last = store::setting("last_sync")

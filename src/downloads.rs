@@ -210,6 +210,11 @@ impl Downloads {
         }
     }
 
+    /// Where new downloads are saved. Finished ones stay where they are.
+    pub fn set_dir(&mut self, dir: PathBuf) {
+        self.dir = dir;
+    }
+
     pub fn set_client(&mut self, client: Option<Client>) {
         self.client = client;
     }
