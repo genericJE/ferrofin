@@ -103,8 +103,6 @@ const FONT_DROPDOWN_W: f32 = 230.;
 const DROPDOWN_MAX_H: f32 = 320.;
 /// A click this soon after its own press closed the menu is the same click.
 const MENU_REOPEN_GUARD: Duration = Duration::from_millis(400);
-/// Size of a season's poster in the list of a show's seasons.
-const SEASON_ART: (f32, f32) = (48., 72.);
 /// Size of an episode's still in the list of a season's episodes.
 const EPISODE_ART: (f32, f32) = (112., 63.);
 /// Wide enough for the longest compact download label, "Failed, retry".
@@ -1895,9 +1893,10 @@ impl AppView {
             .child(self.render_header(&item, &client, cx))
             .child(actions);
 
-        // A show lists its seasons; each opens its own page of episodes.
+        // A show lists its seasons as poster cells; each opens its own
+        // page of episodes.
         if is_series {
-            let mut list = div().flex().flex_col();
+            let mut list = div().flex().flex_wrap().gap(px(CARD_GAP)).pt_2();
             for mut season in seasons {
                 season.series_name.get_or_insert_with(|| item.name.clone());
                 season.series_id.get_or_insert_with(|| item.id.clone());
@@ -1905,7 +1904,7 @@ impl AppView {
                 if season.series_primary_image_tag.is_none() {
                     season.series_primary_image_tag = item.image_tags.get("Primary").cloned();
                 }
-                let art = poster(&season, &client, SEASON_ART.0, SEASON_ART.1, cx);
+                let art = poster(&season, &client, CARD_W, CARD_W * 1.5, cx);
                 let episodes: Vec<&Item> = items
                     .iter()
                     .filter(|episode| episode.season_id.as_deref() == Some(season.id.as_str()))
@@ -1939,7 +1938,7 @@ impl AppView {
                             label,
                         )
                         .on_click(move |_, _, cx| {
-                            // Not also a click on the row, which opens
+                            // Not also a click on the cell, which opens
                             // the season.
                             cx.stop_propagation();
                             downloads.update(cx, |downloads, cx| downloads.enqueue(&whole, cx))
@@ -1949,30 +1948,39 @@ impl AppView {
                 list = list.child(
                     div()
                         .id(SharedString::from(format!("season-{}", season.id)))
+                        .w(px(CARD_W))
+                        .flex_none()
                         .flex()
-                        .items_center()
-                        .gap_3()
-                        .px_3()
-                        .py_2()
-                        .rounded_md()
+                        .flex_col()
+                        .gap_1()
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgb(HOVER)))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.open_item(&season, window, cx)
                         }))
                         .child(art)
-                        .child(div().flex_1().min_w(px(0.)).truncate().child(name))
-                        .when(watched, |row| {
-                            row.child(div().text_color(rgb(ACCENT)).child("✓"))
-                        })
-                        .child(div().text_color(rgb(MUTED)).child(count))
                         .child(
                             div()
-                                .w(px(DOWNLOAD_CELL_W))
-                                .flex_none()
                                 .flex()
-                                .justify_end()
-                                .child(download),
+                                .items_center()
+                                .gap_2()
+                                .child(div().flex_1().min_w(px(0.)).truncate().child(name))
+                                .when(watched, |line| {
+                                    line.child(div().text_color(rgb(ACCENT)).child("✓"))
+                                }),
+                        )
+                        // The count and the download button share a line of
+                        // fixed height, so cells line up whatever the button
+                        // currently says.
+                        .child(
+                            div()
+                                .h(px(28.))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .text_xs()
+                                .child(div().text_color(rgb(MUTED)).truncate().child(count))
+                                .child(div().flex_none().child(download)),
                         ),
                 );
             }
