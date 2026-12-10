@@ -1908,6 +1908,7 @@ impl AppView {
         let _ = window;
         let downloads = self.downloads.read(cx);
         let folder = downloads.dir.to_string_lossy().into_owned();
+        let paused = downloads.paused();
         let rows: Vec<(Item, State, f32)> = downloads
             .list
             .iter()
@@ -1991,7 +1992,22 @@ impl AppView {
         };
         for (index, (item, state, fraction)) in queue.into_iter().chain(rest).enumerate() {
             if queued > 0 && index == 0 {
-                column = column.child(heading(format!("Queue ({queued})")));
+                // One button for the whole queue: it stops the running
+                // download where it is and keeps the rest from starting.
+                let toggle = button("downloads-pause", if paused { "Resume" } else { "Pause" })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.downloads
+                            .update(cx, |downloads, cx| downloads.set_paused(!paused, cx))
+                    }));
+                column = column.child(
+                    div()
+                        .flex()
+                        .items_end()
+                        .justify_between()
+                        .pr_3()
+                        .child(heading(format!("Queue ({queued})")))
+                        .child(toggle),
+                );
             }
             if queued > 0 && index == queued {
                 column = column.child(heading("Downloaded".to_string()));
@@ -2000,6 +2016,7 @@ impl AppView {
             let target = item.clone();
             let status = match &state {
                 State::Queued => "Queued".to_string(),
+                State::Active if paused => "Paused".to_string(),
                 State::Active => format!("{:.0}%", fraction * 100.),
                 State::Done => "Play".to_string(),
                 State::Failed(error) => format!("Failed: {error}"),
@@ -2488,6 +2505,11 @@ impl AppView {
         }
         let downloads = self.downloads.read(cx);
         let activity = downloads.activity()?;
+        let state = if downloads.paused() {
+            "Paused"
+        } else {
+            "Downloading"
+        };
         let bars = speed_bars(downloads.speeds());
         let progress = progress_label(&activity);
         Some(
@@ -2514,8 +2536,8 @@ impl AppView {
                         .flex_col()
                         .child(div().text_xs().text_color(rgb(MUTED)).child(
                             match activity.others {
-                                0 => "Downloading".to_string(),
-                                others => format!("Downloading, {others} more to go"),
+                                0 => state.to_string(),
+                                others => format!("{state}, {others} more to go"),
                             },
                         ))
                         .child(div().truncate().child(activity.name))

@@ -26,6 +26,13 @@ pub const HISTORY: usize = 120;
 /// download finishes or is removed.
 static RECEIVED: AtomicU64 = AtomicU64::new(0);
 
+/// Set while the user has paused downloading. A download in parts lets
+/// go of its connections and asks for the rest when resumed; one that
+/// cannot be fetched in parts holds its connection and waits.
+static PAUSED: AtomicBool = AtomicBool::new(false);
+/// How often a paused download looks whether it may go on.
+const PAUSE_POLL: Duration = Duration::from_millis(200);
+
 /// How often in a row a part may fail without getting any further.
 const PART_RETRIES: u32 = 3;
 
@@ -338,6 +345,11 @@ fn fetch_part(
                 if progress.cancel.load(Relaxed) || stop.load(Relaxed) {
                     bail!("Cancelled");
                 }
+                // Paused: let go of the connection. The rest is asked for
+                // afresh on resuming.
+                if PAUSED.load(Relaxed) {
+                    return Ok(());
+                }
                 let read = reader.read(&mut buffer)?;
                 if read == 0 {
                     return Ok(());
@@ -351,8 +363,17 @@ fn fetch_part(
         if at >= end {
             break;
         }
+        let mut waited = false;
+        while PAUSED.load(Relaxed) && !progress.cancel.load(Relaxed) && !stop.load(Relaxed) {
+            std::thread::sleep(PAUSE_POLL);
+            waited = true;
+        }
         if progress.cancel.load(Relaxed) || stop.load(Relaxed) {
             bail!("Cancelled");
+        }
+        if waited {
+            // Stopping for a pause is not a failure.
+            continue;
         }
         failures = if at > before { 0 } else { failures + 1 };
         if failures >= PART_RETRIES {
@@ -464,9 +485,10 @@ fn fetch(
     let partial = path.with_extension(format!("{extension}.part"));
 
     let result = (|| -> Result<()> {
-        if let Some(total) = ranged
-            && part_count(total) > 1
-        {
+        // Also for a file small enough for one connection: fetched this
+        // way it can be paused, and picks up again after a broken
+        // connection.
+        if let Some(total) = ranged {
             progress.total.store(total, Relaxed);
             return fetch_parts(
                 client,
@@ -482,6 +504,11 @@ fn fetch(
         let mut file = std::io::BufWriter::new(std::fs::File::create(&partial)?);
         let mut buffer = vec![0u8; 256 * 1024];
         loop {
+            // This connection cannot be reopened part-way, so a pause
+            // holds it open and waits.
+            while PAUSED.load(Relaxed) && !progress.cancel.load(Relaxed) {
+                std::thread::sleep(PAUSE_POLL);
+            }
             if progress.cancel.load(Relaxed) {
                 bail!("Cancelled");
             }
@@ -579,6 +606,19 @@ impl Downloads {
             speed: recent.sum::<f64>() / count,
             peak: self.speeds.iter().copied().fold(0.0, f64::max),
         })
+    }
+
+    /// Whether the user has paused downloading.
+    pub fn paused(&self) -> bool {
+        PAUSED.load(Relaxed)
+    }
+
+    /// Pauses or resumes all downloading: the running download stops
+    /// where it is and nothing waiting starts.
+    pub fn set_paused(&mut self, paused: bool, cx: &mut Context<Self>) {
+        PAUSED.store(paused, Relaxed);
+        self.pump(cx);
+        cx.notify();
     }
 
     /// Changes the order in which waiting downloads will start: `id`
@@ -721,7 +761,7 @@ impl Downloads {
         // One download at a time, so that it gets the whole line to the
         // server and the queue runs in the order shown.
         for download in &mut self.list {
-            if active >= 1 {
+            if active >= 1 || PAUSED.load(Relaxed) {
                 break;
             }
             if download.state != State::Queued {
