@@ -862,6 +862,19 @@ impl AppView {
         cx.notify();
     }
 
+    /// Whether the view is exactly this sidebar destination: its page with
+    /// nothing opened on top of it. Clicking the menu item for the page
+    /// already on screen then does nothing, instead of loading it again.
+    /// `item_id` tells the libraries apart, which all share one page kind.
+    fn showing(&self, kind: &Kind, item_id: Option<&str>) -> bool {
+        match self.pages.as_slice() {
+            [page] => {
+                page.kind == *kind && page.item.as_ref().map(|item| item.id.as_str()) == item_id
+            }
+            _ => false,
+        }
+    }
+
     fn clear_player_error(&mut self, cx: &mut Context<Self>) {
         if self.player.read(cx).error.is_some() {
             self.player.update(cx, |player, _| player.error = None);
@@ -1497,15 +1510,21 @@ impl AppView {
             .bg(rgb(PANEL))
             .child(div().pb_2().child(self.search.clone()))
             .child(
-                entry("nav-home".into(), "Home".into())
-                    .on_click(cx.listener(|this, _, _, cx| this.open_home(cx))),
+                entry("nav-home".into(), "Home".into()).on_click(cx.listener(|this, _, _, cx| {
+                    if !this.showing(&Kind::Home, None) {
+                        this.open_home(cx)
+                    }
+                })),
             );
         for view in self.views.clone() {
             let label = view.name.clone();
-            sidebar =
-                sidebar.child(entry(format!("nav-{}", view.id).into(), label).on_click(
-                    cx.listener(move |this, _, _, cx| this.open_library(&view, true, cx)),
-                ));
+            sidebar = sidebar.child(entry(format!("nav-{}", view.id).into(), label).on_click(
+                cx.listener(move |this, _, _, cx| {
+                    if !this.showing(&Kind::Grid, Some(&view.id)) {
+                        this.open_library(&view, true, cx)
+                    }
+                }),
+            ));
         }
         let active = self
             .downloads
@@ -1521,8 +1540,13 @@ impl AppView {
         };
         sidebar
             .child(
-                entry("nav-downloads".into(), downloads_label)
-                    .on_click(cx.listener(|this, _, _, cx| this.open_downloads(cx))),
+                entry("nav-downloads".into(), downloads_label).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        if !this.showing(&Kind::Downloads, None) {
+                            this.open_downloads(cx)
+                        }
+                    },
+                )),
             )
             .child(div().flex_1())
             .when(self.syncing, |sidebar| {
@@ -1546,7 +1570,11 @@ impl AppView {
             .child(
                 entry("nav-settings".into(), "Settings".into())
                     .text_color(rgb(MUTED))
-                    .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if !this.showing(&Kind::Settings, None) {
+                            this.open_settings(cx)
+                        }
+                    })),
             )
             .child(
                 entry("nav-logout".into(), "Sign out".into())
