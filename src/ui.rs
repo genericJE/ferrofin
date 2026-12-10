@@ -4,7 +4,7 @@
 use crate::api::{self, Client, Item, Quality, Unauthorized};
 use crate::assets;
 use crate::config::{self, Config, SubtitleStyle};
-use crate::downloads::{Downloads, State};
+use crate::downloads::{self, Downloads, State};
 use crate::images;
 use crate::input::{FieldEvent, TextField};
 use crate::library::{self, Loaded};
@@ -2417,6 +2417,96 @@ impl AppView {
             .into_any_element()
     }
 
+    /// A strip along the bottom while something is downloading: what it
+    /// is, how fast it comes in, and a bar graph of the speed over the
+    /// last minute, newest on the right.
+    fn render_download_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let downloads = self.downloads.read(cx);
+        let activity = downloads.activity()?;
+        let speeds = downloads.speeds();
+        // Bars are drawn against the highest speed in view.
+        let scale = speeds.iter().copied().fold(1.0, f64::max);
+        let empty = downloads::HISTORY - speeds.len().min(downloads::HISTORY);
+        let bars: Vec<Div> = std::iter::repeat_n(0.0, empty)
+            .chain(speeds.iter().copied())
+            .map(|speed| {
+                // Even a trickle shows as a sliver; a stall as nothing.
+                let height = if speed > 0.0 {
+                    (speed / scale).max(0.04) as f32
+                } else {
+                    0.0
+                };
+                div().flex_1().h(relative(height)).bg(rgb(ACCENT))
+            })
+            .collect();
+        let megabytes = |bytes: u64| bytes as f64 / 1_048_576.0;
+        let progress = if activity.total > 0 {
+            format!(
+                "{:.0} of {:.0} MB",
+                megabytes(activity.done),
+                megabytes(activity.total)
+            )
+        } else {
+            format!("{:.0} MB", megabytes(activity.done))
+        };
+        Some(
+            div()
+                .id("download-banner")
+                .flex()
+                .items_center()
+                .gap_4()
+                .px_4()
+                .py_2()
+                .bg(rgb(PANEL))
+                .border_t_1()
+                .border_color(rgb(HOVER))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if !this.showing(&Kind::Downloads, None) {
+                        this.open_downloads(cx)
+                    }
+                }))
+                .child(
+                    div()
+                        .w(px(220.))
+                        .flex()
+                        .flex_col()
+                        .child(div().text_xs().text_color(rgb(MUTED)).child(
+                            match activity.others {
+                                0 => "Downloading".to_string(),
+                                others => format!("Downloading, {others} more to go"),
+                            },
+                        ))
+                        .child(div().truncate().child(activity.name))
+                        .child(div().text_xs().text_color(rgb(MUTED)).child(progress)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .h(px(44.))
+                        .flex()
+                        .items_end()
+                        .gap(px(1.))
+                        .children(bars),
+                )
+                .child(
+                    div()
+                        .w(px(120.))
+                        .flex()
+                        .flex_col()
+                        .items_end()
+                        .child(div().text_base().child(speed_label(activity.speed)))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child(format!("Peak {}", speed_label(activity.peak))),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn render_now_playing(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let player = self.player.read(cx);
         let client = self.client.clone()?;
@@ -2917,10 +3007,32 @@ impl AppView {
                     .min_h(px(0.))
                     .flex()
                     .child(self.render_sidebar(cx))
-                    .child(content),
+                    // The download banner sits under the page only, so the
+                    // sidebar keeps its full height and its entries stay put.
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .child(div().flex_1().min_h(px(0.)).flex().child(content))
+                            .children(self.render_download_banner(cx)),
+                    ),
             )
             .children(self.render_now_playing(cx))
             .into_any_element()
+    }
+}
+
+/// A download speed for display, from bytes per second.
+fn speed_label(speed: f64) -> String {
+    let megabytes = speed / 1_048_576.0;
+    if megabytes >= 100.0 {
+        format!("{megabytes:.0} MB/s")
+    } else if megabytes >= 1.0 {
+        format!("{megabytes:.1} MB/s")
+    } else {
+        format!("{:.0} KB/s", speed / 1024.0)
     }
 }
 

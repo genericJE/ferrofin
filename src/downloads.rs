@@ -4,12 +4,12 @@ use crate::api::{Client, Item, Language, MediaStream, Quality, pick_audio_stream
 use crate::store;
 use anyhow::{Result, anyhow, bail};
 use gpui::{AppContext, Context};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Downloads running at once, unless the user asked for one at a time.
 const MAX_PARALLEL: usize = 2;
@@ -19,6 +19,15 @@ const MAX_PARALLEL: usize = 2;
 const CONNECTIONS: u64 = 4;
 /// No part is smaller than this, so small files use fewer connections.
 const MIN_PART: u64 = 8 * 1024 * 1024;
+/// How often the download speed is measured.
+const SAMPLE: Duration = Duration::from_millis(500);
+/// Speed measurements kept for the graph: the last minute.
+pub const HISTORY: usize = 120;
+/// Every byte of media received by any download, for measuring speed.
+/// Counting here, not per download, keeps the measure steady when a
+/// download finishes or is removed.
+static RECEIVED: AtomicU64 = AtomicU64::new(0);
+
 /// How often in a row a part may fail without getting any further.
 const PART_RETRIES: u32 = 3;
 
@@ -78,6 +87,25 @@ pub struct Downloads {
     quality: Quality,
     /// Preferred audio language for converted downloads.
     audio_language: Option<&'static Language>,
+    /// Download speed in bytes per second, one entry per `SAMPLE`, oldest
+    /// first, since downloading last started.
+    speeds: VecDeque<f64>,
+    /// When the last entry was taken, and the byte count at that moment.
+    sampled: Option<(Instant, u64)>,
+}
+
+/// What is downloading right now, for the banner at the bottom.
+pub struct Activity {
+    /// Name of the first running download.
+    pub name: String,
+    /// Downloads running or waiting besides that one.
+    pub others: usize,
+    /// Bytes received and expected for the running downloads.
+    pub done: u64,
+    pub total: u64,
+    /// Bytes per second, averaged over the last second.
+    pub speed: f64,
+    pub peak: f64,
 }
 
 /// Sort key that puts episodes in season then episode order, and tracks in
@@ -304,6 +332,7 @@ fn fetch_part(
                 file.write_all(&buffer[..read])?;
                 at += read as u64;
                 progress.done.fetch_add(read as u64, Relaxed);
+                RECEIVED.fetch_add(read as u64, Relaxed);
             }
         })();
         if at >= end {
@@ -449,6 +478,7 @@ fn fetch(
             }
             file.write_all(&buffer[..read])?;
             progress.done.fetch_add(read as u64, Relaxed);
+            RECEIVED.fetch_add(read as u64, Relaxed);
         }
         file.flush()?;
         let total = progress.total.load(Relaxed);
@@ -504,7 +534,55 @@ impl Downloads {
             sequential,
             quality,
             audio_language: None,
+            speeds: VecDeque::new(),
+            sampled: None,
         }
+    }
+
+    /// The speed measurements for the graph, oldest first.
+    pub fn speeds(&self) -> &VecDeque<f64> {
+        &self.speeds
+    }
+
+    /// `None` while nothing is downloading.
+    pub fn activity(&self) -> Option<Activity> {
+        let first = self.list.iter().find(|d| d.state == State::Active)?;
+        let waiting = self
+            .list
+            .iter()
+            .filter(|d| matches!(d.state, State::Active | State::Queued))
+            .count();
+        let (mut done, mut total) = (0, 0);
+        for download in self.list.iter().filter(|d| d.state == State::Active) {
+            done += download.progress.done.load(Relaxed);
+            total += download.progress.total.load(Relaxed);
+        }
+        let recent = self.speeds.iter().rev().take(2);
+        let count = recent.len().max(1) as f64;
+        Some(Activity {
+            name: first.item.name.clone(),
+            others: waiting - 1,
+            done,
+            total,
+            speed: recent.sum::<f64>() / count,
+            peak: self.speeds.iter().copied().fold(0.0, f64::max),
+        })
+    }
+
+    /// Adds a speed measurement for the time since the last one.
+    fn sample(&mut self) {
+        let (now, received) = (Instant::now(), RECEIVED.load(Relaxed));
+        if let Some((then, before)) = self.sampled {
+            let seconds = now.duration_since(then).as_secs_f64();
+            if seconds > 0.0 {
+                self.speeds
+                    .push_back(received.saturating_sub(before) as f64 / seconds);
+            }
+            while self.speeds.len() > HISTORY {
+                self.speeds.pop_front();
+            }
+        }
+        self.sampled = Some((now, received));
     }
 
     /// The audio language converted downloads should carry, from now on.
@@ -681,15 +759,17 @@ impl Downloads {
             .detach();
         }
 
-        // Repaint progress bars while anything is running.
+        // Repaint progress bars and measure the speed while anything is
+        // running. The graph starts afresh each time downloading does.
         if active > 0 && !self.polling {
             self.polling = true;
+            self.speeds.clear();
+            self.sampled = Some((Instant::now(), RECEIVED.load(Relaxed)));
             cx.spawn(async move |this, cx| {
                 loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(400))
-                        .await;
+                    cx.background_executor().timer(SAMPLE).await;
                     let running = this.update(cx, |this, cx| {
+                        this.sample();
                         cx.notify();
                         let running = this.list.iter().any(|d| d.state == State::Active);
                         this.polling = running;
