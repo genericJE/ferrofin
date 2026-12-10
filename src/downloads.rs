@@ -1,6 +1,6 @@
 //! Download manager: saves the original media files for offline playback.
 
-use crate::api::{Client, Item, Quality};
+use crate::api::{Client, Item, Language, MediaStream, Quality, pick_audio_stream};
 use crate::store;
 use anyhow::{Result, anyhow, bail};
 use gpui::{AppContext, Context};
@@ -68,6 +68,8 @@ pub struct Downloads {
     sequential: bool,
     /// Resolution and bitrate limits applied to new video downloads.
     quality: Quality,
+    /// Preferred audio language for converted downloads.
+    audio_language: Option<&'static Language>,
 }
 
 /// Sort key that puts episodes in season then episode order, and tracks in
@@ -171,13 +173,11 @@ struct Fetched {
 fn fetch_subtitles(
     client: &Client,
     item: &Item,
+    streams: Vec<MediaStream>,
     video: &Path,
     all: bool,
     progress: &Progress,
 ) -> Vec<PathBuf> {
-    let Ok(streams) = client.media_streams(&item.id) else {
-        return Vec::new();
-    };
     let stem = video.with_extension("").to_string_lossy().into_owned();
     let mut saved = Vec::new();
     let mut used = HashSet::new();
@@ -241,12 +241,21 @@ fn fetch(
     dir: &Path,
     progress: &Progress,
     quality: Quality,
+    audio_language: Option<&'static Language>,
 ) -> Result<Fetched> {
     // Video with a quality limit is transcoded by the server; everything
     // else, music included, is the original file.
     let transcode = item.is_video() && !quality.is_original();
+    // The file's tracks: needed to choose the audio track of a transcode
+    // and to fetch subtitles. Not having them is not fatal.
+    let streams = if item.is_video() {
+        client.media_streams(&item.id).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let response = if transcode {
-        client.transcode_request(item, quality)
+        let audio = audio_language.and_then(|language| pick_audio_stream(&streams, language));
+        client.transcode_request(item, quality, audio)
     } else {
         client.request("GET", &format!("/Items/{}/Download", item.id))
     }
@@ -308,11 +317,7 @@ fn fetch(
     match result {
         Ok(()) => {
             std::fs::rename(&partial, &path)?;
-            let extras = if item.is_video() {
-                fetch_subtitles(client, item, &path, transcode, progress)
-            } else {
-                Vec::new()
-            };
+            let extras = fetch_subtitles(client, item, streams, &path, transcode, progress);
             Ok(Fetched { path, extras })
         }
         Err(error) => {
@@ -350,7 +355,13 @@ impl Downloads {
             polling: false,
             sequential,
             quality,
+            audio_language: None,
         }
+    }
+
+    /// The audio language converted downloads should carry, from now on.
+    pub fn set_audio_language(&mut self, language: Option<&'static Language>) {
+        self.audio_language = language;
     }
 
     /// Applies to downloads started from now on.
@@ -487,7 +498,8 @@ impl Downloads {
                 let dir = self.dir.clone();
                 let progress = download.progress.clone();
                 let quality = self.quality;
-                async move { fetch(&client, &item, &dir, &progress, quality) }
+                let audio_language = self.audio_language;
+                async move { fetch(&client, &item, &dir, &progress, quality, audio_language) }
             });
             cx.spawn(async move |this, cx| {
                 let result = work.await;

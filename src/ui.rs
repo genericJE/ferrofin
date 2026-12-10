@@ -18,6 +18,7 @@ use gpui::{
 };
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 const BG: u32 = 0x0f1115;
@@ -32,6 +33,17 @@ const CARD_W: f32 = 150.;
 const CARD_GAP: f32 = 18.;
 const PAGE_PAD: f32 = 24.;
 const SEEK_PAD: f32 = 16.;
+/// Choices for the preferred audio language: the file's own default, then
+/// every known language.
+static AUDIO_LANGUAGES: LazyLock<Vec<(&'static str, Option<&'static str>)>> = LazyLock::new(|| {
+    let languages = api::LANGUAGES
+        .iter()
+        .map(|language| (language.name, Some(language.code)));
+    std::iter::once(("File default", None))
+        .chain(languages)
+        .collect()
+});
+
 /// Choices offered for downloaded video in Settings.
 const RESOLUTIONS: [(&str, Option<u32>); 8] = [
     ("Original", None),
@@ -363,6 +375,11 @@ impl AppView {
         });
         let player =
             cx.new(|cx| Player::new(config.volume.unwrap_or(100.0), downloads.clone(), cx));
+        let audio_language = config.audio_language();
+        player.update(cx, |player, _| player.set_audio_language(audio_language));
+        downloads.update(cx, |downloads, _| {
+            downloads.set_audio_language(audio_language)
+        });
         let server =
             cx.new(|cx| TextField::new("Server, e.g. http://192.168.1.10:8096", false, cx));
         let username = cx.new(|cx| TextField::new("User name", false, cx));
@@ -908,6 +925,19 @@ impl AppView {
             downloads.set_dir(dir);
             cx.notify();
         });
+        cx.notify();
+    }
+
+    /// Sets the preferred audio language for playback and for the single
+    /// audio track of converted downloads.
+    fn set_audio_language(&mut self, code: Option<&'static str>, cx: &mut Context<Self>) {
+        self.config.audio_language = code.map(String::from);
+        self.config.save_audio_language();
+        let language = self.config.audio_language();
+        self.player
+            .update(cx, |player, _| player.set_audio_language(language));
+        self.downloads
+            .update(cx, |downloads, _| downloads.set_audio_language(language));
         cx.notify();
     }
 
@@ -1940,6 +1970,13 @@ impl AppView {
         let custom_dir = self.config.download_dir.is_some();
         let sequential = self.config.sequential_downloads;
         let quality = self.config.download_quality;
+        let audio_languages = self.dropdown(
+            "audio-language",
+            &AUDIO_LANGUAGES,
+            self.config.audio_language().map(|language| language.code),
+            |this, code, cx| this.set_audio_language(code, cx),
+            cx,
+        );
         let resolutions = self.dropdown(
             "resolution",
             &RESOLUTIONS,
@@ -2011,7 +2048,9 @@ impl AppView {
                             )),
                     )
                     .child(
-                        section("Playback").child(
+                        section("Playback")
+                            .child(row("Audio language", String::new()).child(audio_languages))
+                            .child(
                             row("Volume", format!("{volume:.0}%"))
                                 .child(button("settings-quieter", "−").on_click(cx.listener(
                                     |this, _, _, cx| {

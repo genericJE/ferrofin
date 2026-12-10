@@ -2,7 +2,7 @@
 //! frames are rendered by mpv's software render API into BGRA buffers that the
 //! UI paints as ordinary gpui images.
 
-use crate::api::{self, Client, Item};
+use crate::api::{self, Client, Item, Language};
 use crate::downloads::Downloads;
 use crate::library;
 use crate::mpv::{Mpv, MpvEvent};
@@ -265,6 +265,15 @@ impl Player {
             self.report_stop(cx);
             self.index = target as usize;
             self.load_current(0.0, cx);
+        }
+    }
+
+    /// Which audio track to pick when a file has several. `None` leaves
+    /// the choice to the file's own default.
+    pub fn set_audio_language(&mut self, language: Option<&Language>) {
+        if let Some(mpv) = &self.mpv {
+            let codes = language.map(|l| l.aliases.join(",")).unwrap_or_default();
+            mpv.set("alang", &codes);
         }
     }
 

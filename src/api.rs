@@ -155,6 +155,7 @@ pub struct MediaStream {
     #[serde(rename = "Type")]
     pub kind: String,
     pub language: Option<String>,
+    pub title: Option<String>,
     pub codec: Option<String>,
     pub is_forced: bool,
     /// Stored as its own file on the server, not inside the media file.
@@ -162,6 +163,149 @@ pub struct MediaStream {
     /// Text-based, so it can be delivered as SRT or ASS. Picture-based
     /// subtitles (PGS, VobSub) cannot.
     pub is_text_subtitle_stream: bool,
+}
+
+/// A language the user can prefer for audio.
+pub struct Language {
+    /// The code the setting is stored under.
+    pub code: &'static str,
+    pub name: &'static str,
+    /// Every code media files use for it: ISO 639-2 in both of its
+    /// variants ("ger" and "deu") and the two-letter form.
+    pub aliases: &'static [&'static str],
+}
+
+pub const LANGUAGES: [Language; 20] = [
+    Language {
+        code: "eng",
+        name: "English",
+        aliases: &["eng", "en"],
+    },
+    Language {
+        code: "ger",
+        name: "German",
+        aliases: &["ger", "deu", "de"],
+    },
+    Language {
+        code: "fre",
+        name: "French",
+        aliases: &["fre", "fra", "fr"],
+    },
+    Language {
+        code: "spa",
+        name: "Spanish",
+        aliases: &["spa", "es"],
+    },
+    Language {
+        code: "ita",
+        name: "Italian",
+        aliases: &["ita", "it"],
+    },
+    Language {
+        code: "por",
+        name: "Portuguese",
+        aliases: &["por", "pt"],
+    },
+    Language {
+        code: "dut",
+        name: "Dutch",
+        aliases: &["dut", "nld", "nl"],
+    },
+    Language {
+        code: "swe",
+        name: "Swedish",
+        aliases: &["swe", "sv"],
+    },
+    Language {
+        code: "dan",
+        name: "Danish",
+        aliases: &["dan", "da"],
+    },
+    Language {
+        code: "nor",
+        name: "Norwegian",
+        aliases: &["nor", "nob", "nno", "no"],
+    },
+    Language {
+        code: "fin",
+        name: "Finnish",
+        aliases: &["fin", "fi"],
+    },
+    Language {
+        code: "pol",
+        name: "Polish",
+        aliases: &["pol", "pl"],
+    },
+    Language {
+        code: "cze",
+        name: "Czech",
+        aliases: &["cze", "ces", "cs"],
+    },
+    Language {
+        code: "rus",
+        name: "Russian",
+        aliases: &["rus", "ru"],
+    },
+    Language {
+        code: "tur",
+        name: "Turkish",
+        aliases: &["tur", "tr"],
+    },
+    Language {
+        code: "jpn",
+        name: "Japanese",
+        aliases: &["jpn", "ja"],
+    },
+    Language {
+        code: "kor",
+        name: "Korean",
+        aliases: &["kor", "ko"],
+    },
+    Language {
+        code: "chi",
+        name: "Chinese",
+        aliases: &["chi", "zho", "zh"],
+    },
+    Language {
+        code: "hin",
+        name: "Hindi",
+        aliases: &["hin", "hi"],
+    },
+    Language {
+        code: "ara",
+        name: "Arabic",
+        aliases: &["ara", "ar"],
+    },
+];
+
+/// Looks a language up by the code it is stored under.
+pub fn language(code: &str) -> Option<&'static Language> {
+    LANGUAGES.iter().find(|language| language.code == code)
+}
+
+/// The audio track to use for `language`: the first one in that language,
+/// preferring a regular track over a commentary. `None` if the file has
+/// no track in that language.
+pub fn pick_audio_stream(streams: &[MediaStream], language: &Language) -> Option<i32> {
+    let mut matching = streams.iter().filter(|stream| {
+        stream.kind == "Audio"
+            && stream.language.as_deref().is_some_and(|code| {
+                language
+                    .aliases
+                    .contains(&code.to_ascii_lowercase().as_str())
+            })
+    });
+    let commentary = |stream: &&MediaStream| {
+        stream
+            .title
+            .as_deref()
+            .is_some_and(|title| title.to_lowercase().contains("comment"))
+    };
+    let first = matching.clone().next();
+    matching
+        .find(|stream| !commentary(stream))
+        .or(first)
+        .map(|stream| stream.index)
 }
 
 #[derive(Deserialize, Default)]
@@ -624,7 +768,12 @@ impl Client {
     /// A request for a server-side transcode of a video to H.264 and AAC in
     /// an MKV container, limited to `quality`. Parameter names follow the
     /// Jellyfin API's `/Videos/{itemId}/stream.{container}` endpoint.
-    pub fn transcode_request(&self, item: &Item, quality: Quality) -> ureq::Request {
+    pub fn transcode_request(
+        &self,
+        item: &Item,
+        quality: Quality,
+        audio_stream: Option<i32>,
+    ) -> ureq::Request {
         let mut request = self
             .request("GET", &format!("/Videos/{}/stream.mkv", item.id))
             .query("static", "false")
@@ -640,6 +789,11 @@ impl Client {
             request = request
                 .query("maxHeight", &height.to_string())
                 .query("maxWidth", &width.to_string());
+        }
+        // The output has room for one audio track; without this the
+        // server takes the file's first one.
+        if let Some(index) = audio_stream {
+            request = request.query("audioStreamIndex", &index.to_string());
         }
         request
     }
@@ -710,6 +864,44 @@ mod tests {
     }
 
     #[test]
+    fn audio_track_follows_the_preferred_language() {
+        let audio = |index, language: &str, title: Option<&str>| MediaStream {
+            index,
+            kind: "Audio".into(),
+            language: Some(language.into()),
+            title: title.map(String::from),
+            ..MediaStream::default()
+        };
+        let streams = [
+            MediaStream {
+                index: 0,
+                kind: "Video".into(),
+                ..MediaStream::default()
+            },
+            audio(1, "eng", None),
+            audio(2, "deu", Some("Kommentar / Commentary")),
+            audio(3, "DEU", None),
+            MediaStream {
+                index: 4,
+                kind: "Subtitle".into(),
+                language: Some("ger".into()),
+                ..MediaStream::default()
+            },
+        ];
+        let german = language("ger").unwrap();
+        // "deu" is German too; the commentary and the subtitle are passed over.
+        assert_eq!(pick_audio_stream(&streams, german), Some(3));
+        assert_eq!(
+            pick_audio_stream(&streams, language("eng").unwrap()),
+            Some(1)
+        );
+        assert_eq!(pick_audio_stream(&streams, language("jpn").unwrap()), None);
+        // A commentary is still better than nothing in that language.
+        assert_eq!(pick_audio_stream(&streams[..3], german), Some(2));
+        assert!(language("xx").is_none());
+    }
+
+    #[test]
     fn quality_picks_bitrates() {
         assert!(Quality::default().is_original());
 
@@ -750,7 +942,10 @@ mod tests {
             max_height: Some(720),
             max_bitrate: Some(4_000_000),
         };
-        let url = client.transcode_request(&item, quality).url().to_string();
+        let url = client
+            .transcode_request(&item, quality, Some(2))
+            .url()
+            .to_string();
         assert!(url.starts_with("http://server/Videos/abc/stream.mkv?"));
         for part in [
             "static=false",
@@ -761,6 +956,7 @@ mod tests {
             "audioBitRate=192000",
             "maxHeight=720",
             "maxWidth=1280",
+            "audioStreamIndex=2",
         ] {
             assert!(url.contains(part), "{part} missing from {url}");
         }

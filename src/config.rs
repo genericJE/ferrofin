@@ -1,4 +1,4 @@
-use crate::api::Quality;
+use crate::api::{self, Language, Quality};
 use crate::store::{self, Session};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -20,6 +20,8 @@ pub struct Config {
     /// Resolution and bitrate limits for downloaded video.
     #[serde(skip)]
     pub download_quality: Quality,
+    /// Preferred audio language, as a code from `api::LANGUAGES`.
+    pub audio_language: Option<String>,
 }
 
 /// Where the session, settings and download index live.
@@ -69,6 +71,7 @@ impl Config {
                 max_height: store::setting("download_max_height").and_then(|v| v.parse().ok()),
                 max_bitrate: store::setting("download_max_bitrate").and_then(|v| v.parse().ok()),
             },
+            audio_language: store::setting("audio_language"),
         };
         if config.device_id.is_empty() {
             config.device_id = uuid::Uuid::new_v4().to_string();
@@ -90,6 +93,15 @@ impl Config {
     pub fn save_volume(&self) {
         let volume = self.volume.map(|v| v.to_string());
         store::set_setting("volume", volume.as_deref());
+    }
+
+    pub fn save_audio_language(&self) {
+        store::set_setting("audio_language", self.audio_language.as_deref());
+    }
+
+    /// The preferred audio language, if one is set and still known.
+    pub fn audio_language(&self) -> Option<&'static Language> {
+        api::language(self.audio_language.as_deref()?)
     }
 
     pub fn save_download_quality(&self) {
