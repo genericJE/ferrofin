@@ -252,6 +252,8 @@ fn icon_button(id: impl Into<SharedString>, icon: &'static str) -> Stateful<Div>
 /// An on/off switch: a pill-shaped track with a knob that sits on the
 /// right and turns the track accent-coloured when `on`. It only draws the
 /// state it is given; the caller adds `on_click` and flips the value.
+/// Kept for the next on/off setting; none uses it at the moment.
+#[allow(dead_code)]
 fn toggle(id: impl Into<SharedString>, on: bool) -> Stateful<Div> {
     div()
         .id(id.into())
@@ -413,13 +415,7 @@ fn card(item: &Item, client: &Client, square: bool, cx: &mut Context<AppView>) -
 impl AppView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let config = Config::load();
-        let downloads = cx.new(|_| {
-            Downloads::new(
-                config.download_dir(),
-                config.sequential_downloads,
-                config.download_quality,
-            )
-        });
+        let downloads = cx.new(|_| Downloads::new(config.download_dir(), config.download_quality));
         let player =
             cx.new(|cx| Player::new(config.volume.unwrap_or(100.0), downloads.clone(), cx));
         let audio_language = config.audio_language();
@@ -1110,15 +1106,6 @@ impl AppView {
         self.config.save_download_quality();
         self.downloads
             .update(cx, |downloads, _| downloads.set_quality(quality));
-        cx.notify();
-    }
-
-    fn toggle_sequential_downloads(&mut self, cx: &mut Context<Self>) {
-        let sequential = !self.config.sequential_downloads;
-        self.config.sequential_downloads = sequential;
-        self.config.save_sequential_downloads();
-        self.downloads
-            .update(cx, |downloads, cx| downloads.set_sequential(sequential, cx));
         cx.notify();
     }
 
@@ -2232,7 +2219,6 @@ impl AppView {
 
         let volume = self.player.read(cx).volume;
         let custom_dir = self.config.download_dir.is_some();
-        let sequential = self.config.sequential_downloads;
         let quality = self.config.download_quality;
         let style = self.config.subtitle_style.clone();
         // The dropdown compares against its own static names.
@@ -2448,16 +2434,7 @@ impl AppView {
                                     }),
                             )
                             .child(row("Resolution", String::new()).child(resolutions))
-                            .child(row("Bitrate", String::new()).child(bitrates))
-                            .child(
-                                row("One at a time", String::new()).child(
-                                    toggle("settings-sequential", sequential).on_click(
-                                        cx.listener(|this, _, _, cx| {
-                                            this.toggle_sequential_downloads(cx)
-                                        }),
-                                    ),
-                                ),
-                            ),
+                            .child(row("Bitrate", String::new()).child(bitrates)),
                     )
                     .child(
                         section("Offline library")

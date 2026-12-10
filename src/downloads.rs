@@ -11,8 +11,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Downloads running at once, unless the user asked for one at a time.
-const MAX_PARALLEL: usize = 2;
 /// Connections one original file is fetched over, each taking its own part
 /// of the file, when the server can serve parts. A single connection is
 /// often held well below what the line can carry.
@@ -80,9 +78,6 @@ pub struct Downloads {
     pub list: Vec<Download>,
     client: Option<Client>,
     polling: bool,
-    /// Run one download at a time, so a single item gets the whole
-    /// connection to the server.
-    sequential: bool,
     /// Resolution and bitrate limits applied to new video downloads.
     quality: Quality,
     /// Preferred audio language for converted downloads.
@@ -524,7 +519,7 @@ fn fetch(
 }
 
 impl Downloads {
-    pub fn new(dir: PathBuf, sequential: bool, quality: Quality) -> Self {
+    pub fn new(dir: PathBuf, quality: Quality) -> Self {
         let list = store::downloads()
             .into_iter()
             .filter_map(|(item, path, extras)| {
@@ -549,7 +544,6 @@ impl Downloads {
             list,
             client: None,
             polling: false,
-            sequential,
             quality,
             audio_language: None,
             speeds: VecDeque::new(),
@@ -619,14 +613,6 @@ impl Downloads {
     /// Applies to downloads started from now on.
     pub fn set_quality(&mut self, quality: Quality) {
         self.quality = quality;
-    }
-
-    /// Switches between one download at a time and several in parallel.
-    /// Downloads already running are left to finish.
-    pub fn set_sequential(&mut self, sequential: bool, cx: &mut Context<Self>) {
-        self.sequential = sequential;
-        self.pump(cx);
-        cx.notify();
     }
 
     /// Where new downloads are saved. Finished ones stay where they are.
@@ -732,9 +718,10 @@ impl Downloads {
             .iter()
             .filter(|d| d.state == State::Active)
             .count();
-        let limit = if self.sequential { 1 } else { MAX_PARALLEL };
+        // One download at a time, so that it gets the whole line to the
+        // server and the queue runs in the order shown.
         for download in &mut self.list {
-            if active >= limit {
+            if active >= 1 {
                 break;
             }
             if download.state != State::Queued {

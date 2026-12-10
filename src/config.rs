@@ -15,8 +15,6 @@ pub struct Config {
     pub device_id: String,
     pub download_dir: Option<PathBuf>,
     pub volume: Option<f64>,
-    /// Download one item at a time instead of several in parallel.
-    pub sequential_downloads: bool,
     /// Resolution and bitrate limits for downloaded video.
     #[serde(skip)]
     pub download_quality: Quality,
@@ -115,7 +113,6 @@ impl Config {
             device_id: store::setting("device_id").unwrap_or_default(),
             download_dir: store::setting("download_dir").map(PathBuf::from),
             volume: store::setting("volume").and_then(|v| v.parse().ok()),
-            sequential_downloads: store::setting("sequential_downloads").as_deref() == Some("1"),
             download_quality: Quality {
                 max_height: store::setting("download_max_height").and_then(|v| v.parse().ok()),
                 max_bitrate: store::setting("download_max_bitrate").and_then(|v| v.parse().ok()),
@@ -166,11 +163,6 @@ impl Config {
         let bitrate = self.download_quality.max_bitrate.map(|v| v.to_string());
         store::set_setting("download_max_height", height.as_deref());
         store::set_setting("download_max_bitrate", bitrate.as_deref());
-    }
-
-    pub fn save_sequential_downloads(&self) {
-        let value = self.sequential_downloads.then_some("1");
-        store::set_setting("sequential_downloads", value);
     }
 
     /// Persists the chosen download folder, or forgets it for `None`.
