@@ -49,6 +49,9 @@ impl Mpv {
                 ("audio-display", "no"),
                 ("keep-open", "no"),
                 ("cache", "yes"),
+                // Give up on an unreachable stream quickly instead of
+                // mpv's default of a minute.
+                ("network-timeout", "15"),
                 ("demuxer-max-bytes", "200MiB"),
                 ("audio-client-name", "slap-lipper"),
             ] {

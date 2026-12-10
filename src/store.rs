@@ -28,7 +28,11 @@ const INDEX: Table = TableDefinition::new("item_index");
 /// Whole responses that have no natural per-item shape (libraries, Home).
 const CACHE: Table = TableDefinition::new("cache");
 
-const ALL_TABLES: [Table; 6] = [SETTINGS, SESSION, DOWNLOADS, ITEMS, INDEX, CACHE];
+/// Item id to the position, in seconds, where playback stopped while the
+/// server could not be told.
+const PENDING: Table = TableDefinition::new("pending_stops");
+
+const ALL_TABLES: [Table; 7] = [SETTINGS, SESSION, DOWNLOADS, ITEMS, INDEX, CACHE, PENDING];
 const CURRENT: &str = "current";
 /// Separates the parts of an index key; never occurs in ids.
 const SEP: char = '\0';
@@ -412,10 +416,88 @@ pub fn cache_put(key: &str, value: &str) {
     put(CACHE, key, Some(value));
 }
 
+/// Changes a saved item in place, e.g. its watch state. Its place in
+/// listings and its index entries are untouched, so `change` must not
+/// alter ids or episode numbers.
+pub fn update_item(item_id: &str, change: impl FnOnce(&mut Item)) {
+    write(|txn| {
+        let mut items = txn.open_table(ITEMS)?;
+        let stored: Option<Stored> = items
+            .get(item_id)?
+            .and_then(|value| serde_json::from_str(value.value()).ok());
+        if let Some(mut stored) = stored {
+            change(&mut stored.item);
+            if let Ok(json) = serde_json::to_string(&stored) {
+                items.insert(item_id, json.as_str())?;
+            }
+        }
+        Ok(())
+    });
+}
+
+/// Watch state of one item that the server has not been told yet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Pending {
+    /// Where playback stopped, in seconds.
+    pub seconds: Option<f64>,
+    /// A watched flag to set: finished playing, or marked by hand.
+    pub played: Option<bool>,
+}
+
+fn pending_change(item_id: &str, change: impl FnOnce(&mut Pending)) {
+    write(|txn| {
+        let mut table = txn.open_table(PENDING)?;
+        let mut pending: Pending = table
+            .get(item_id)?
+            .and_then(|value| serde_json::from_str(value.value()).ok())
+            .unwrap_or_default();
+        change(&mut pending);
+        if let Ok(json) = serde_json::to_string(&pending) {
+            table.insert(item_id, json.as_str())?;
+        }
+        Ok(())
+    });
+}
+
+/// Queues a stop position. A watched flag already queued for the item is
+/// kept and sent first.
+pub fn pending_position(item_id: &str, seconds: f64) {
+    pending_change(item_id, |pending| pending.seconds = Some(seconds));
+}
+
+/// Queues a watched flag. It replaces any queued position: marking an item
+/// says more than where it was last stopped.
+pub fn pending_played(item_id: &str, played: bool) {
+    pending_change(item_id, |pending| {
+        *pending = Pending {
+            seconds: None,
+            played: Some(played),
+        }
+    });
+}
+
+pub fn pending_remove(item_id: &str) {
+    put(PENDING, item_id, None);
+}
+
+pub fn pending_all() -> Vec<(String, Pending)> {
+    read(|txn| {
+        let table = txn.open_table(PENDING)?;
+        let mut out = Vec::new();
+        for entry in table.iter()? {
+            let (id, value) = entry?;
+            if let Ok(pending) = serde_json::from_str(value.value()) {
+                out.push((id.value().to_string(), pending));
+            }
+        }
+        Ok(out)
+    })
+}
+
 /// Forgets the cached library, e.g. when signing in to another account.
 pub fn clear_library() {
     write(|txn| {
-        for table in [ITEMS, INDEX, CACHE] {
+        for table in [ITEMS, INDEX, CACHE, PENDING] {
             txn.delete_table(table)?;
             txn.open_table(table)?;
         }
@@ -486,6 +568,28 @@ mod tests {
         cache_put("views", "[1]");
         cache_put("views", "[2]");
         assert_eq!(cache_get("views").as_deref(), Some("[2]"));
+
+        // Watch progress made offline: saved into the item and queued.
+        update_item("m1", |item| item.set_progress(0.0001234, 0.0));
+        let resumed = listed_items("view");
+        assert_eq!(
+            resumed[0]
+                .user_data
+                .as_ref()
+                .map(|d| d.playback_position_ticks),
+            Some(1234)
+        );
+        pending_position("m1", 10.0);
+        pending_position("m1", 42.5);
+        let queued = |seconds, played| vec![("m1".to_string(), Pending { seconds, played })];
+        assert_eq!(pending_all(), queued(Some(42.5), None));
+        // A mark replaces the position; a later position keeps the mark.
+        pending_played("m1", true);
+        assert_eq!(pending_all(), queued(None, Some(true)));
+        pending_position("m1", 7.0);
+        assert_eq!(pending_all(), queued(Some(7.0), Some(true)));
+        pending_remove("m1");
+        assert!(pending_all().is_empty());
 
         clear_library();
         assert_eq!(item_count(), 0);

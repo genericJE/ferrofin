@@ -9,9 +9,11 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 const MAX_IMAGES: usize = 500;
+const RETRY_FAILED: Duration = Duration::from_secs(30);
 
 /// Width requested for every poster and cover. One size everywhere means
 /// one cached file per image.
@@ -20,7 +22,8 @@ pub const POSTER_WIDTH: u32 = 320;
 enum Slot {
     Loading,
     Ready(Arc<RenderImage>),
-    Failed,
+    /// Could not be loaded; tried again after `RETRY_FAILED`.
+    Failed(Instant),
 }
 
 #[derive(Default)]
@@ -39,6 +42,14 @@ fn cache_path(url: &str) -> Option<PathBuf> {
     let dir = crate::config::cache_dir().join("images");
     std::fs::create_dir_all(&dir).ok()?;
     Some(dir.join(format!("{:016x}", hasher.finish())))
+}
+
+/// Lets posters that failed to load be requested again right away, e.g.
+/// when the connection has come back.
+pub fn forget_failures(cx: &mut App) {
+    cx.default_global::<Images>()
+        .slots
+        .retain(|_, slot| !matches!(slot, Slot::Failed(_)));
 }
 
 /// Number of posters kept on disk and their total size in bytes.
@@ -73,7 +84,18 @@ pub fn prefetch(url: &str) {
 }
 
 fn download(url: &str) -> Option<Vec<u8>> {
-    let response = ureq::get(url).call().ok()?;
+    // Known to be offline: do not tie up a worker waiting for a timeout.
+    if crate::api::is_offline() {
+        return None;
+    }
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    let agent = AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(5))
+            .timeout_read(Duration::from_secs(20))
+            .build()
+    });
+    let response = agent.get(url).call().ok()?;
     let mut bytes = Vec::new();
     response
         .into_reader()
@@ -108,8 +130,11 @@ pub fn get(url: &str, cx: &mut App) -> Option<Arc<RenderImage>> {
     let images = cx.default_global::<Images>();
     match images.slots.get(url) {
         Some(Slot::Ready(image)) => return Some(image.clone()),
-        Some(_) => return None,
-        None => {}
+        Some(Slot::Loading) => return None,
+        // A failure is not final: the poster may just have been requested
+        // while offline.
+        Some(Slot::Failed(at)) if at.elapsed() < RETRY_FAILED => return None,
+        Some(Slot::Failed(_)) | None => {}
     }
     images.slots.insert(url.to_string(), Slot::Loading);
 
@@ -138,7 +163,7 @@ pub fn get(url: &str, cx: &mut App) -> Option<Arc<RenderImage>> {
                     }
                 }
                 None => {
-                    images.slots.insert(url, Slot::Failed);
+                    images.slots.insert(url, Slot::Failed(Instant::now()));
                 }
             }
             for image in evicted {

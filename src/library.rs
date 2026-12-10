@@ -3,9 +3,9 @@
 //! the same request is answered from there, so anything that was synced or
 //! seen before can still be browsed offline.
 
-use crate::api::{Client, Item, Unreachable};
+use crate::api::{self, Client, Item, Unreachable};
 use crate::images;
-use crate::store::{self, Placement};
+use crate::store::{self, Pending, Placement};
 use anyhow::Result;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -160,6 +160,104 @@ pub fn search(client: &Client, term: &str) -> Result<Loaded<Vec<Item>>> {
         |_| {},
         || Some(store::search_items(term)),
     )
+}
+
+/// Updates the saved copy of an item with a playback position, so the
+/// resume point and watched mark are right even offline.
+fn save_progress(item_id: &str, seconds: f64, duration: f64) {
+    store::update_item(item_id, |item| item.set_progress(seconds, duration));
+}
+
+/// Sends one item's watch state: the watched flag first, then the stop
+/// position, so that a position recorded after a mark survives it.
+fn send(client: &Client, item_id: &str, pending: Pending) -> Result<()> {
+    if let Some(played) = pending.played {
+        client.set_played(item_id, played)?;
+    }
+    if let Some(seconds) = pending.seconds {
+        client.report_stop(item_id, seconds)?;
+    }
+    Ok(())
+}
+
+/// Sends `pending` now, or queues it if the server cannot be reached.
+fn send_or_queue(client: &Client, item_id: &str, pending: Pending) {
+    match send(client, item_id, pending) {
+        // The server is up to date; nothing older needs sending.
+        Ok(()) => store::pending_remove(item_id),
+        Err(error) if error.is::<Unreachable>() => queue(item_id, pending),
+        Err(_) => {}
+    }
+}
+
+fn queue(item_id: &str, pending: Pending) {
+    if let Some(played) = pending.played {
+        store::pending_played(item_id, played);
+    }
+    if let Some(seconds) = pending.seconds {
+        store::pending_position(item_id, seconds);
+    }
+}
+
+/// What to tell the server when playback stops at `seconds`: the position,
+/// and explicitly that the item is watched if it got far enough.
+fn stop_state(seconds: f64, duration: f64) -> Pending {
+    Pending {
+        seconds: Some(seconds),
+        played: api::is_watched(seconds, duration).then_some(true),
+    }
+}
+
+/// Records how far playback has got: in the saved item at once, and on the
+/// server. `stopped` says whether playback ended there or is continuing.
+/// If the server cannot be told, the state is queued and sent by
+/// `flush_pending` once it can be reached.
+pub fn record_progress(
+    client: &Client,
+    item_id: &str,
+    seconds: f64,
+    duration: f64,
+    paused: bool,
+    stopped: bool,
+) {
+    save_progress(item_id, seconds, duration);
+    if stopped {
+        send_or_queue(client, item_id, stop_state(seconds, duration));
+        return;
+    }
+    match client.report_progress(item_id, seconds, paused) {
+        Ok(()) => {}
+        Err(error) if error.is::<Unreachable>() => store::pending_position(item_id, seconds),
+        Err(_) => {}
+    }
+}
+
+/// Records a position without talking to the server, for when the app is
+/// closing mid-playback. It is sent on the next launch.
+pub fn record_progress_for_later(item_id: &str, seconds: f64, duration: f64) {
+    save_progress(item_id, seconds, duration);
+    queue(item_id, stop_state(seconds, duration));
+}
+
+/// Marks an item watched or unwatched by hand, locally and on the server.
+pub fn set_played(client: &Client, item_id: &str, played: bool) {
+    store::update_item(item_id, |item| item.set_played(played));
+    let pending = Pending {
+        seconds: None,
+        played: Some(played),
+    };
+    send_or_queue(client, item_id, pending);
+}
+
+/// Sends the watch state that could not be sent when it was recorded.
+pub fn flush_pending(client: &Client) {
+    for (item_id, pending) in store::pending_all() {
+        match send(client, &item_id, pending) {
+            Err(error) if error.is::<Unreachable>() => break,
+            // Sent, or refused for good (the item may be gone): drop it.
+            _ => store::pending_remove(&item_id),
+        }
+    }
 }
 
 /// When the library was last copied completely, in Unix seconds.

@@ -2,10 +2,11 @@
 //! frames are rendered by mpv's software render API into BGRA buffers that the
 //! UI paints as ordinary gpui images.
 
-use crate::api::{Client, Item};
+use crate::api::{self, Client, Item};
 use crate::downloads::Downloads;
+use crate::library;
 use crate::mpv::{Mpv, MpvEvent};
-use gpui::{AppContext, Context, Entity, RenderImage, Task};
+use gpui::{AppContext, Context, Entity, EventEmitter, RenderImage, Task};
 use image::{Frame, RgbaImage};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::SeqCst;
@@ -18,6 +19,17 @@ pub struct Track {
     pub stream: String,
 }
 
+pub enum PlayerEvent {
+    /// Playback of an item stopped at `seconds` of `duration`.
+    Progress {
+        item_id: String,
+        seconds: f64,
+        duration: f64,
+    },
+}
+
+impl EventEmitter<PlayerEvent> for Player {}
+
 pub struct Player {
     mpv: Option<Arc<Mpv>>,
     client: Option<Client>,
@@ -25,6 +37,8 @@ pub struct Player {
     /// The current track is playing from its downloaded file.
     pub local: bool,
     pub error: Option<String>,
+    /// Why playback is impossible in this run, if mpv could not start.
+    unavailable: Option<String>,
     pub queue: Vec<Track>,
     pub index: usize,
     pub active: bool,
@@ -65,6 +79,7 @@ impl Player {
             client: None,
             downloads,
             local: false,
+            unavailable: error.clone(),
             error,
             queue: Vec::new(),
             index: 0,
@@ -112,11 +127,41 @@ impl Player {
 
     fn load_current(&mut self, start: f64, cx: &mut Context<Self>) {
         let Some(mpv) = self.mpv.clone() else {
+            // No player (see `unavailable`): say so on every attempt.
+            self.error = self.unavailable.clone();
+            cx.notify();
             return;
         };
         let Some(track) = self.queue.get(self.index).cloned() else {
             return;
         };
+        // A finished download always wins over streaming. This is decided
+        // when the track starts, not when the queue was built, so a track
+        // that finished downloading in the meantime is picked up too.
+        let downloaded = self.downloads.read(cx).local_path(&track.item.id);
+        if downloaded.is_none() && api::is_offline() {
+            // Streaming cannot work right now. Move on to the next track
+            // that is on disk, or stop with a clear message.
+            let downloads = self.downloads.read(cx);
+            let next = (self.index + 1..self.queue.len())
+                .find(|&i| downloads.local_path(&self.queue[i].item.id).is_some());
+            match next {
+                Some(next) => {
+                    self.index = next;
+                    self.load_current(0.0, cx);
+                }
+                None => {
+                    self.error = Some(format!(
+                        "\"{}\" is not downloaded and the server cannot be reached.",
+                        track.item.name
+                    ));
+                    self.active = false;
+                    self.clear_frame(cx);
+                    cx.notify();
+                }
+            }
+            return;
+        }
         self.error = None;
         self.active = true;
         self.paused = false;
@@ -132,10 +177,6 @@ impl Player {
         mpv.set("start", &start_option);
         mpv.set("vid", if track.item.is_video() { "auto" } else { "no" });
         mpv.set("pause", "no");
-        // A finished download always wins over streaming. This is decided
-        // when the track starts, not when the queue was built, so a track
-        // that finished downloading in the meantime is picked up too.
-        let downloaded = self.downloads.read(cx).local_path(&track.item.id);
         self.local = downloaded.is_some();
         let source = match downloaded {
             Some(path) => path.to_string_lossy().into_owned(),
@@ -152,12 +193,29 @@ impl Player {
         cx.notify();
     }
 
+    /// Playback of the current track ends here: save the position, send
+    /// it to the server and let the UI update what it shows.
     fn report_stop(&mut self, cx: &mut Context<Self>) {
         if let (Some(track), Some(client)) = (self.current(), self.client.clone()) {
             let id = track.item.id.clone();
-            let position = self.position;
-            cx.background_spawn(async move { client.report_stop(&id, position) })
-                .detach();
+            let (position, duration) = (self.position, self.duration);
+            cx.emit(PlayerEvent::Progress {
+                item_id: id.clone(),
+                seconds: position,
+                duration,
+            });
+            cx.background_spawn(async move {
+                library::record_progress(&client, &id, position, duration, false, true)
+            })
+            .detach();
+        }
+    }
+
+    /// Saves the current position without waiting for the network. Called
+    /// when the app is quitting, when background work may never run.
+    pub fn save_progress_now(&self) {
+        if let Some(track) = self.current() {
+            library::record_progress_for_later(&track.item.id, self.position, self.duration);
         }
     }
 
@@ -285,8 +343,12 @@ impl Player {
             self.last_report = Instant::now();
             if let (Some(track), Some(client)) = (self.current(), self.client.clone()) {
                 let id = track.item.id.clone();
-                cx.background_spawn(async move { client.report_progress(&id, position, paused) })
-                    .detach();
+                // Also saved locally each time, so a crash or power loss
+                // costs at most a few seconds of progress.
+                cx.background_spawn(async move {
+                    library::record_progress(&client, &id, position, duration, paused, false)
+                })
+                .detach();
             }
         }
 

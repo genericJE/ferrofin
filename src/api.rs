@@ -4,9 +4,18 @@ use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 pub const TICKS_PER_SECOND: f64 = 10_000_000.0;
+/// How far into an item playback must get for it to count as watched.
+/// Matches Jellyfin's default.
+const WATCHED_FRACTION: f64 = 0.9;
+
+/// Whether stopping at `seconds` of `duration` counts as having watched it.
+pub fn is_watched(seconds: f64, duration: f64) -> bool {
+    duration > 0.0 && seconds >= duration * WATCHED_FRACTION
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
@@ -83,6 +92,28 @@ impl Item {
     pub fn progress(&self) -> Option<f32> {
         let pct = self.user_data.as_ref()?.played_percentage?;
         (pct > 0.5 && pct < 99.5).then_some((pct / 100.0) as f32)
+    }
+
+    /// Applies a playback position to the item's own watch state, the way
+    /// the server would: near the end counts as watched and clears the
+    /// resume point, anything else becomes the resume point.
+    pub fn set_progress(&mut self, seconds: f64, duration: f64) {
+        if is_watched(seconds, duration) {
+            self.set_played(true);
+            return;
+        }
+        let data = self.user_data.get_or_insert_with(Default::default);
+        data.playback_position_ticks = (seconds.max(0.0) * TICKS_PER_SECOND) as i64;
+        data.played_percentage = (duration > 0.0).then(|| seconds / duration * 100.0);
+    }
+
+    /// Marks the item watched or unwatched. Either way there is no resume
+    /// point afterwards.
+    pub fn set_played(&mut self, played: bool) {
+        let data = self.user_data.get_or_insert_with(Default::default);
+        data.played = played;
+        data.playback_position_ticks = 0;
+        data.played_percentage = None;
     }
 
     /// Secondary line shown under the title in grids and lists.
@@ -173,9 +204,19 @@ pub struct Client {
 
 const FIELDS: &str = "Overview,PrimaryImageAspectRatio,ChildCount";
 
+/// Set when a request could not reach the server at all, cleared by the
+/// next one that does. While set, requests fail at once instead of each
+/// waiting for a connection timeout, so saved data shows up immediately.
+static OFFLINE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the last attempt to reach the server failed.
+pub fn is_offline() -> bool {
+    OFFLINE.load(Ordering::Relaxed)
+}
+
 fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
+        .timeout_connect(Duration::from_secs(5))
         .timeout_read(Duration::from_secs(30))
         .build()
 }
@@ -214,6 +255,25 @@ impl std::fmt::Display for Unreachable {
 }
 
 impl std::error::Error for Unreachable {}
+
+/// Records what a response says about the connection, then passes it on.
+fn track<T>(result: Result<T, ureq::Error>) -> Result<T, ureq::Error> {
+    match &result {
+        // Any answer, even an error status, means the server is there.
+        Ok(_) | Err(ureq::Error::Status(..)) => OFFLINE.store(false, Ordering::Relaxed),
+        Err(ureq::Error::Transport(transport)) => {
+            use ureq::ErrorKind::{ConnectionFailed, Dns, Io};
+            if matches!(transport.kind(), Dns | ConnectionFailed | Io) {
+                OFFLINE.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+    result
+}
+
+fn offline_error() -> anyhow::Error {
+    anyhow::Error::new(Unreachable("no connection".to_string()))
+}
 
 fn describe(err: ureq::Error) -> anyhow::Error {
     match err {
@@ -255,6 +315,7 @@ impl Client {
             .as_str()
             .ok_or_else(|| anyhow!("Server sent no access token"))?
             .to_string();
+        OFFLINE.store(false, Ordering::Relaxed);
         client.user_id = response["User"]["Id"]
             .as_str()
             .ok_or_else(|| anyhow!("Server sent no user id"))?
@@ -286,7 +347,10 @@ impl Client {
         for (key, value) in query {
             request = request.query(key, value);
         }
-        Ok(request.call().map_err(describe)?.into_json()?)
+        if is_offline() {
+            return Err(offline_error());
+        }
+        Ok(track(request.call()).map_err(describe)?.into_json()?)
     }
 
     fn items(&self, path: &str, query: &[(&str, &str)]) -> Result<(Vec<Item>, usize)> {
@@ -299,10 +363,44 @@ impl Client {
     }
 
     pub fn post(&self, path: &str, body: Value) -> Result<()> {
-        self.request("POST", path)
-            .send_json(body)
-            .map_err(describe)?;
+        if is_offline() {
+            return Err(offline_error());
+        }
+        track(self.request("POST", path).send_json(body)).map_err(describe)?;
         Ok(())
+    }
+
+    /// Sets the item's watched flag on the server.
+    pub fn set_played(&self, item_id: &str, played: bool) -> Result<()> {
+        if is_offline() {
+            return Err(offline_error());
+        }
+        let method = if played { "POST" } else { "DELETE" };
+        let attempt = |path: String| {
+            track(
+                self.request(method, &path)
+                    .query("userId", &self.user_id)
+                    .call(),
+            )
+        };
+        let result = match attempt(format!("/UserPlayedItems/{item_id}")) {
+            // Servers before 10.9 only know the older path.
+            Err(ureq::Error::Status(404, _)) => {
+                attempt(format!("/Users/{}/PlayedItems/{item_id}", self.user_id))
+            }
+            other => other,
+        };
+        result.map_err(describe)?;
+        Ok(())
+    }
+
+    /// Asks the server for its public info, ignoring the offline flag, to
+    /// find out whether it can be reached again.
+    pub fn probe(&self) -> bool {
+        let request = self.agent.get(&format!("{}/System/Info/Public", self.base));
+        // Any HTTP answer counts, even an error status from a proxy in
+        // front of the server: only a failed connection means unreachable.
+        !matches!(track(request.call()), Err(ureq::Error::Transport(_)))
     }
 
     /// Asks the server to invalidate this session's token.
@@ -499,8 +597,8 @@ impl Client {
         format!("{}/{kind}/{}/stream?static=true", self.base, item.id)
     }
 
-    fn report(&self, path: &str, item_id: &str, secs: f64, paused: bool) {
-        let _ = self.post(
+    fn report(&self, path: &str, item_id: &str, secs: f64, paused: bool) -> Result<()> {
+        self.post(
             path,
             json!({
                 "ItemId": item_id,
@@ -509,25 +607,53 @@ impl Client {
                 "CanSeek": true,
                 "PlayMethod": "DirectPlay",
             }),
-        );
+        )
     }
 
     pub fn report_start(&self, item_id: &str, secs: f64) {
-        self.report("/Sessions/Playing", item_id, secs, false);
+        let _ = self.report("/Sessions/Playing", item_id, secs, false);
     }
 
-    pub fn report_progress(&self, item_id: &str, secs: f64, paused: bool) {
-        self.report("/Sessions/Playing/Progress", item_id, secs, paused);
+    pub fn report_progress(&self, item_id: &str, secs: f64, paused: bool) -> Result<()> {
+        self.report("/Sessions/Playing/Progress", item_id, secs, paused)
     }
 
-    pub fn report_stop(&self, item_id: &str, secs: f64) {
-        self.report("/Sessions/Playing/Stopped", item_id, secs, false);
+    /// Tells the server where playback stopped, which is what sets the
+    /// resume position there.
+    pub fn report_stop(&self, item_id: &str, secs: f64) -> Result<()> {
+        self.report("/Sessions/Playing/Stopped", item_id, secs, false)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_updates_watch_state() {
+        let mut item = Item::default();
+        item.set_progress(600.0, 6000.0);
+        let data = item.user_data.clone().unwrap();
+        assert_eq!(data.playback_position_ticks, 6_000_000_000);
+        assert_eq!(data.played_percentage, Some(10.0));
+        assert!(!data.played);
+        assert_eq!(item.resume_secs(), 600.0);
+
+        // Past 90%: watched, and no resume point left.
+        item.set_progress(5500.0, 6000.0);
+        assert!(item.played());
+        assert_eq!(item.resume_secs(), 0.0);
+        assert_eq!(item.progress(), None);
+
+        // Marked unwatched by hand, then watched again.
+        item.set_played(false);
+        assert!(!item.played());
+        item.set_played(true);
+        assert!(item.played());
+        assert!(is_watched(54.0, 60.0));
+        assert!(!is_watched(53.0, 60.0));
+        assert!(!is_watched(10.0, 0.0));
+    }
 
     #[test]
     fn quality_picks_bitrates() {

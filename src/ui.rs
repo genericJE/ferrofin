@@ -1,13 +1,13 @@
 //! The single root view: login, library browsing, detail pages, downloads,
 //! the now-playing bar and the embedded video player.
 
-use crate::api::{Client, Item, Quality, Unauthorized};
+use crate::api::{self, Client, Item, Quality, Unauthorized};
 use crate::config::{self, Config};
 use crate::downloads::{Downloads, State};
 use crate::images;
 use crate::input::{FieldEvent, TextField};
 use crate::library::{self, Loaded};
-use crate::player::{Player, Track};
+use crate::player::{Player, PlayerEvent, Track};
 use crate::store;
 use anyhow::Result;
 use gpui::{
@@ -64,6 +64,8 @@ const BITRATES: [(&str, Option<u32>); 19] = [
     ("720 kbps", Some(720_000)),
     ("420 kbps", Some(420_000)),
 ];
+/// How often to check whether an unreachable server is back.
+const PROBE_INTERVAL: Duration = Duration::from_secs(15);
 const DROPDOWN_W: f32 = 150.;
 const DROPDOWN_MAX_H: f32 = 320.;
 /// A click this soon after its own press closed the menu is the same click.
@@ -122,6 +124,8 @@ pub struct AppView {
     syncing: bool,
     /// Figures shown on the settings page, gathered off the main thread.
     stats: Option<Stats>,
+    /// A manual connection check (the Retry button) is running.
+    checking_connection: bool,
     /// Which dropdown menu is open, by its id.
     open_menu: Option<&'static str>,
     /// The menu a press outside just closed, and when.
@@ -290,12 +294,40 @@ impl AppView {
         server.update(cx, |field, _| field.text = config.server.clone());
         username.update(cx, |field, _| field.text = config.username.clone());
 
+        // Closing the window quits the app, but destroys this view before
+        // the quit hook above could run, so save the position here as well.
+        window.on_window_should_close(cx, {
+            let player = player.clone();
+            move |_, cx| {
+                player.read(cx).save_progress_now();
+                true
+            }
+        });
+
         let mut subscriptions = vec![
             cx.observe(&player, |this, player, cx| {
                 if !player.read(cx).active {
                     this.show_video = false;
                 }
                 cx.notify();
+            }),
+            // Show the new resume point or watched mark right away on
+            // whatever pages are open.
+            cx.subscribe(&player, |this, _, event, cx| {
+                let PlayerEvent::Progress {
+                    item_id,
+                    seconds,
+                    duration,
+                } = event;
+                let (seconds, duration) = (*seconds, *duration);
+                this.update_item(item_id, |item| item.set_progress(seconds, duration));
+                cx.notify();
+            }),
+            // Quitting mid-playback (e.g. Cmd-Q): keep the position for the
+            // next launch.
+            cx.on_app_quit(|this, cx| {
+                this.player.read(cx).save_progress_now();
+                async {}
             }),
             cx.observe(&downloads, |_, _, cx| cx.notify()),
             cx.subscribe_in(&search, window, |this, _, event, _, cx| {
@@ -336,6 +368,7 @@ impl AppView {
             cols: 4,
             syncing: false,
             stats: None,
+            checking_connection: false,
             open_menu: None,
             menu_closed: None,
             body_scroll: ScrollHandle::new(),
@@ -346,6 +379,7 @@ impl AppView {
             _subscriptions: subscriptions,
             config,
         };
+        Self::watch_connection(cx);
         if this.config.logged_in() {
             let client = Client::new(
                 &this.config.server,
@@ -419,6 +453,15 @@ impl AppView {
         self.client = Some(client.clone());
 
         self.start_sync(false, cx);
+        self.refresh_views(cx);
+        self.open_home(cx);
+    }
+
+    /// Loads the list of libraries shown in the sidebar.
+    fn refresh_views(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
         let views = cx.background_spawn(async move { library::views(&client) });
         cx.spawn(async move |this, cx| {
             let views = views.await;
@@ -432,7 +475,70 @@ impl AppView {
             });
         })
         .detach();
-        self.open_home(cx);
+    }
+
+    /// While the server is unreachable, checks every so often whether it
+    /// is back. Runs for the lifetime of the view.
+    fn watch_connection(cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(PROBE_INTERVAL).await;
+                let Ok(client) = this.update(cx, |this, _| {
+                    api::is_offline().then(|| this.client.clone()).flatten()
+                }) else {
+                    break;
+                };
+                let Some(client) = client else {
+                    continue;
+                };
+                if cx.background_spawn(async move { client.probe() }).await {
+                    let _ = this.update(cx, |this, cx| this.came_online(cx));
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// The "Retry" button: check the connection now instead of waiting.
+    fn retry_connection(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        if self.checking_connection {
+            return;
+        }
+        self.checking_connection = true;
+        cx.notify();
+        let probe = cx.background_spawn(async move { client.probe() });
+        cx.spawn(async move |this, cx| {
+            let online = probe.await;
+            let _ = this.update(cx, |this, cx| {
+                this.checking_connection = false;
+                if online {
+                    this.came_online(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The server answered again after being unreachable: send what was
+    /// held back and refresh what is on screen.
+    fn came_online(&mut self, cx: &mut Context<Self>) {
+        images::forget_failures(cx);
+        // Also sends watch progress recorded while offline.
+        self.start_sync(false, cx);
+        self.refresh_views(cx);
+        if self.pages.len() == 1 {
+            let page = &self.pages[0];
+            match (&page.kind, page.item.clone()) {
+                (Kind::Home, _) => self.open_home(cx),
+                (Kind::Grid, Some(view)) => self.open_library(&view, true, cx),
+                _ => {}
+            }
+        }
+        cx.notify();
     }
 
     /// Copies the library's metadata into the database in the background
@@ -447,6 +553,7 @@ impl AppView {
         }
         self.syncing = true;
         let work = cx.background_spawn(async move {
+            library::flush_pending(&client);
             if force || library::sync_due() {
                 if let Err(error) = library::sync(&client) {
                     eprintln!("slap-lipper: library sync stopped: {error}");
@@ -512,7 +619,9 @@ impl AppView {
 
     // ---- navigation ----------------------------------------------------
 
-    fn page(&mut self, kind: Kind, title: &str, item: Option<Item>) -> u64 {
+    fn page(&mut self, cx: &mut Context<Self>, kind: Kind, title: &str, item: Option<Item>) -> u64 {
+        // A playback error belongs to the page it happened on.
+        self.clear_player_error(cx);
         self.next_page += 1;
         self.pages.push(Page {
             id: self.next_page,
@@ -564,7 +673,39 @@ impl AppView {
         .detach();
     }
 
+    /// Applies `change` to every copy of an item held by the open pages.
+    fn update_item(&mut self, item_id: &str, change: impl Fn(&mut Item)) {
+        for page in &mut self.pages {
+            let listed = page.items.iter_mut().chain(page.seasons.iter_mut());
+            let sectioned = page.sections.iter_mut().flat_map(|(_, items)| items);
+            for item in page.item.iter_mut().chain(listed).chain(sectioned) {
+                if item.id == item_id {
+                    change(item);
+                }
+            }
+        }
+    }
+
+    /// Marks an item watched or unwatched: on screen now, then in the
+    /// saved library and on the server.
+    fn set_played(&mut self, item_id: &str, played: bool, cx: &mut Context<Self>) {
+        self.update_item(item_id, |item| item.set_played(played));
+        if let Some(client) = self.client.clone() {
+            let item_id = item_id.to_string();
+            cx.background_spawn(async move { library::set_played(&client, &item_id, played) })
+                .detach();
+        }
+        cx.notify();
+    }
+
+    fn clear_player_error(&mut self, cx: &mut Context<Self>) {
+        if self.player.read(cx).error.is_some() {
+            self.player.update(cx, |player, _| player.error = None);
+        }
+    }
+
     fn back(&mut self, cx: &mut Context<Self>) {
+        self.clear_player_error(cx);
         if self.pages.len() > 1 {
             self.pages.pop();
             cx.notify();
@@ -573,7 +714,7 @@ impl AppView {
 
     fn open_home(&mut self, cx: &mut Context<Self>) {
         self.pages.clear();
-        let id = self.page(Kind::Home, "Home", None);
+        let id = self.page(cx, Kind::Home, "Home", None);
         self.load(
             id,
             cx,
@@ -590,7 +731,7 @@ impl AppView {
         if root {
             self.pages.clear();
         }
-        let id = self.page(Kind::Grid, &view.name, Some(view.clone()));
+        let id = self.page(cx, Kind::Grid, &view.name, Some(view.clone()));
         let view = view.clone();
         // Load page by page so the first posters show up immediately.
         cx.spawn(async move |this, cx| {
@@ -638,7 +779,7 @@ impl AppView {
             return;
         }
         self.pages.clear();
-        let id = self.page(Kind::Grid, &format!("Results for \"{term}\""), None);
+        let id = self.page(cx, Kind::Grid, &format!("Results for \"{term}\""), None);
         self.load(
             id,
             cx,
@@ -650,13 +791,13 @@ impl AppView {
 
     fn open_downloads(&mut self, cx: &mut Context<Self>) {
         self.pages.clear();
-        self.page(Kind::Downloads, "Downloads", None);
+        self.page(cx, Kind::Downloads, "Downloads", None);
         cx.notify();
     }
 
     fn open_settings(&mut self, cx: &mut Context<Self>) {
         self.pages.clear();
-        self.page(Kind::Settings, "Settings", None);
+        self.page(cx, Kind::Settings, "Settings", None);
         self.refresh_stats(cx);
         cx.notify();
     }
@@ -746,7 +887,7 @@ impl AppView {
         let target = item.clone();
         match item.kind.as_str() {
             "Series" => {
-                let id = self.page(Kind::Series, &item.name, Some(target.clone()));
+                let id = self.page(cx, Kind::Series, &item.name, Some(target.clone()));
                 self.load(
                     id,
                     cx,
@@ -766,7 +907,7 @@ impl AppView {
                 );
             }
             "Season" => {
-                let id = self.page(Kind::Grid, &item.name, Some(target.clone()));
+                let id = self.page(cx, Kind::Grid, &item.name, Some(target.clone()));
                 self.load(
                     id,
                     cx,
@@ -778,7 +919,7 @@ impl AppView {
                 );
             }
             "MusicAlbum" => {
-                let id = self.page(Kind::Album, &item.name, Some(target.clone()));
+                let id = self.page(cx, Kind::Album, &item.name, Some(target.clone()));
                 self.load(
                     id,
                     cx,
@@ -787,7 +928,7 @@ impl AppView {
                 );
             }
             "MusicArtist" => {
-                let id = self.page(Kind::Grid, &item.name, Some(target.clone()));
+                let id = self.page(cx, Kind::Grid, &item.name, Some(target.clone()));
                 self.load(
                     id,
                     cx,
@@ -802,7 +943,7 @@ impl AppView {
             }
             "Audio" => self.play(vec![target], 0, false, window, cx),
             _ if item.is_video() => {
-                self.page(Kind::Detail, &item.name, Some(target));
+                self.page(cx, Kind::Detail, &item.name, Some(target));
             }
             _ => self.open_library(item, false, cx),
         }
@@ -859,7 +1000,8 @@ impl AppView {
         let start = if resume { first.resume_secs() } else { 0.0 };
         self.player
             .update(cx, |player, cx| player.play(queue, index, start, cx));
-        if first.is_video() {
+        // Playback may have been refused, e.g. offline without a download.
+        if first.is_video() && self.player.read(cx).active {
             self.show_video(window, cx);
         }
     }
@@ -1312,7 +1454,19 @@ impl AppView {
             .child(play.on_click(cx.listener(move |this, _, window, cx| {
                 this.play(vec![target.clone()], 0, false, window, cx)
             })))
-            .child(self.download_button(&item, false, cx));
+            .child(self.download_button(&item, false, cx))
+            .child({
+                let (id, played) = (item.id.clone(), item.played());
+                button(
+                    "toggle-played",
+                    if played {
+                        "Mark unwatched"
+                    } else {
+                        "Mark watched"
+                    },
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.set_played(&id, !played, cx)))
+            });
         div()
             .id("detail")
             .size_full()
@@ -1409,13 +1563,19 @@ impl AppView {
         for (index, child) in items.iter().enumerate() {
             let queue = items.clone();
             let resume = child.resume_secs() > 10.0;
-            let state = if child.played() {
+            let played = child.played();
+            let state = if played {
                 "✓".to_string()
             } else if let Some(fraction) = child.progress() {
                 format!("{:.0}%", fraction * 100.)
+            } else if child.is_video() {
+                // A faint mark to click for marking the episode watched.
+                "○".to_string()
             } else {
                 String::new()
             };
+            let toggle_id = child.id.clone();
+            let can_toggle = child.is_video();
             list = list.child(
                 div()
                     .id(SharedString::from(format!("row-{}", child.id)))
@@ -1450,12 +1610,23 @@ impl AppView {
                     // button's label changes.
                     .child(
                         div()
+                            .id(SharedString::from(format!("played-{}", child.id)))
                             .w(px(44.))
                             .flex_none()
                             .flex()
                             .justify_end()
-                            .text_color(rgb(ACCENT))
-                            .child(state),
+                            .text_color(rgb(if state == "○" { 0x4a5063 } else { ACCENT }))
+                            .child(state)
+                            // Clicking the mark toggles watched, without
+                            // also starting playback of the row.
+                            .when(can_toggle, |cell| {
+                                cell.cursor_pointer().on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.set_played(&toggle_id, !played, cx)
+                                    },
+                                ))
+                            }),
                     )
                     .child(
                         div()
@@ -2145,6 +2316,7 @@ impl AppView {
             self.body_scroll = page.body.clone();
         }
         let offline = self.pages.last().is_some_and(|p| p.offline);
+        let checking = self.checking_connection;
         let (title, loading, error, count, kind_is) = match self.pages.last() {
             Some(page) => (
                 page.title.clone(),
@@ -2208,6 +2380,30 @@ impl AppView {
                         )
                     }),
             )
+            .when(api::is_offline(), |content| {
+                content.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .px_3()
+                        .py_1p5()
+                        .rounded_md()
+                        .bg(rgb(0x4a3a12))
+                        .text_color(rgb(0xf5c451))
+                        .child(div().flex_1().child(
+                            "No connection to the server. Showing saved data; downloads still play.",
+                        ))
+                        .child(
+                            button(
+                                "retry-connection",
+                                if checking { "Checking…" } else { "Retry" },
+                            )
+                            .text_color(rgb(TEXT))
+                            .on_click(cx.listener(|this, _, _, cx| this.retry_connection(cx))),
+                        ),
+                )
+            })
             .when_some(error, |content, error| {
                 content.child(div().text_color(rgb(0xff6b6b)).child(error))
             })
