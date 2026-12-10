@@ -231,8 +231,9 @@ fn card(item: &Item, client: &Client, square: bool, cx: &mut Context<AppView>) -
 impl AppView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let config = Config::load();
-        let player = cx.new(|cx| Player::new(config.volume.unwrap_or(100.0), cx));
         let downloads = cx.new(|_| Downloads::new(config.download_dir()));
+        let player =
+            cx.new(|cx| Player::new(config.volume.unwrap_or(100.0), downloads.clone(), cx));
         let server =
             cx.new(|cx| TextField::new("Server, e.g. http://192.168.1.10:8096", false, cx));
         let username = cx.new(|cx| TextField::new("User name", false, cx));
@@ -779,15 +780,13 @@ impl AppView {
         let (Some(client), Some(first)) = (self.client.clone(), items.get(index).cloned()) else {
             return;
         };
-        let downloads = self.downloads.read(cx);
+        // The player swaps in the downloaded file, if there is one, when
+        // each track starts.
         let queue: Vec<Track> = items
             .into_iter()
-            .map(|item| {
-                let source = downloads
-                    .local_path(&item.id)
-                    .map(|path| path.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| client.stream_url(&item));
-                Track { item, source }
+            .map(|item| Track {
+                stream: client.stream_url(&item),
+                item,
             })
             .collect();
         let start = if resume { first.resume_secs() } else { 0.0 };
@@ -1626,11 +1625,12 @@ impl AppView {
         let player = self.player.read(cx);
         let client = self.client.clone()?;
         let track = player.current()?.clone();
-        let (position, duration, paused, video) = (
+        let (position, duration, paused, video, local) = (
             player.position,
             player.duration,
             player.paused,
             player.is_video(),
+            player.local,
         );
         let handle = self.player.clone();
         let control = move |id: &'static str,
@@ -1666,13 +1666,13 @@ impl AppView {
                                 .flex()
                                 .flex_col()
                                 .child(div().truncate().child(track.item.name.clone()))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgb(MUTED))
-                                        .truncate()
-                                        .child(track.item.subtitle()),
-                                ),
+                                .child(div().text_xs().text_color(rgb(MUTED)).truncate().child(
+                                    if local {
+                                        format!("{} · from download", track.item.subtitle())
+                                    } else {
+                                        track.item.subtitle()
+                                    },
+                                )),
                         )
                         .child(control("np-prev", "⏮", |p, cx| p.skip(-1, cx)))
                         .child(control(
@@ -1729,10 +1729,15 @@ impl AppView {
             .current()
             .map(|t| {
                 let subtitle = t.item.subtitle();
-                if t.item.kind == "Episode" && !subtitle.is_empty() {
+                let title = if t.item.kind == "Episode" && !subtitle.is_empty() {
                     format!("{subtitle} · {}", t.item.name)
                 } else {
                     t.item.name.clone()
+                };
+                if player.local {
+                    format!("{title} · from download")
+                } else {
+                    title
                 }
             })
             .unwrap_or_default();

@@ -3,8 +3,9 @@
 //! UI paints as ordinary gpui images.
 
 use crate::api::{Client, Item};
+use crate::downloads::Downloads;
 use crate::mpv::{Mpv, MpvEvent};
-use gpui::{AppContext, Context, RenderImage, Task};
+use gpui::{AppContext, Context, Entity, RenderImage, Task};
 use image::{Frame, RgbaImage};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::SeqCst;
@@ -13,13 +14,16 @@ use std::time::{Duration, Instant};
 #[derive(Clone)]
 pub struct Track {
     pub item: Item,
-    /// Stream URL or path of a downloaded file.
-    pub source: String,
+    /// Where to stream the item from when there is no downloaded copy.
+    pub stream: String,
 }
 
 pub struct Player {
     mpv: Option<Arc<Mpv>>,
     client: Option<Client>,
+    downloads: Entity<Downloads>,
+    /// The current track is playing from its downloaded file.
+    pub local: bool,
     pub error: Option<String>,
     pub queue: Vec<Track>,
     pub index: usize,
@@ -37,7 +41,7 @@ pub struct Player {
 }
 
 impl Player {
-    pub fn new(volume: f64, cx: &mut Context<Self>) -> Self {
+    pub fn new(volume: f64, downloads: Entity<Downloads>, cx: &mut Context<Self>) -> Self {
         let (mpv, error) = match Mpv::new() {
             Ok(mpv) => (Some(Arc::new(mpv)), None),
             Err(error) => (None, Some(error)),
@@ -59,6 +63,8 @@ impl Player {
         Self {
             mpv,
             client: None,
+            downloads,
+            local: false,
             error,
             queue: Vec::new(),
             index: 0,
@@ -126,7 +132,16 @@ impl Player {
         mpv.set("start", &start_option);
         mpv.set("vid", if track.item.is_video() { "auto" } else { "no" });
         mpv.set("pause", "no");
-        mpv.command(&["loadfile", &track.source]);
+        // A finished download always wins over streaming. This is decided
+        // when the track starts, not when the queue was built, so a track
+        // that finished downloading in the meantime is picked up too.
+        let downloaded = self.downloads.read(cx).local_path(&track.item.id);
+        self.local = downloaded.is_some();
+        let source = match downloaded {
+            Some(path) => path.to_string_lossy().into_owned(),
+            None => track.stream.clone(),
+        };
+        mpv.command(&["loadfile", &source]);
 
         self.last_report = Instant::now();
         if let Some(client) = self.client.clone() {
