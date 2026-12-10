@@ -2048,7 +2048,6 @@ impl AppView {
     fn render_downloads(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let _ = window;
         let downloads = self.downloads.read(cx);
-        let folder = downloads.dir.to_string_lossy().into_owned();
         let paused = downloads.paused();
         let rows: Vec<(Item, State, f32)> = downloads
             .list
@@ -2105,18 +2104,7 @@ impl AppView {
             .flex()
             .flex_col()
             .gap_1()
-            .child(
-                div()
-                    .pb_2()
-                    .text_color(rgb(MUTED))
-                    .child(format!("Saved to {folder}")),
-            )
             .children(graph);
-        if rows.is_empty() {
-            column = column.child(div().text_color(rgb(MUTED)).child(
-                "Nothing downloaded yet. Use the download button on a movie, season or album.",
-            ));
-        }
         // What is running or waiting comes first, in the order it will
         // run; waiting rows can be dragged onto each other to change it.
         let (queue, rest): (Vec<_>, Vec<_>) = rows
