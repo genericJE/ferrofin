@@ -4,6 +4,7 @@ mod config;
 mod downloads;
 mod images;
 mod input;
+mod languages;
 mod library;
 #[cfg(feature = "mpv")]
 mod mpv;

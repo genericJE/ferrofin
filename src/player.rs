@@ -4,10 +4,12 @@
 
 use crate::api::{self, Client, Item, Language};
 use crate::downloads::Downloads;
+use crate::languages;
 use crate::library;
 use crate::mpv::{Mpv, MpvEvent};
 use gpui::{AppContext, Context, Entity, EventEmitter, RenderImage, Task};
 use image::{Frame, RgbaImage};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::{Duration, Instant};
@@ -17,6 +19,165 @@ pub struct Track {
     pub item: Item,
     /// Where to stream the item from when there is no downloaded copy.
     pub stream: String,
+}
+
+/// What the player reports about one track, as far as labelling goes.
+#[derive(Default)]
+struct RawTrack {
+    audio: bool,
+    language: Option<String>,
+    title: Option<String>,
+    codec: Option<String>,
+    profile: Option<String>,
+    channels: Option<u32>,
+    forced: bool,
+    hearing_impaired: bool,
+    external: bool,
+}
+
+/// The codec as people know it: "TrueHD", not "truehd".
+fn codec_name(codec: &str) -> String {
+    match codec {
+        "truehd" => "TrueHD",
+        "eac3" => "E-AC-3",
+        "ac3" => "AC-3",
+        "dts" => "DTS",
+        "aac" => "AAC",
+        "flac" => "FLAC",
+        "opus" => "Opus",
+        "vorbis" => "Vorbis",
+        "mp3" => "MP3",
+        "alac" => "ALAC",
+        "subrip" => "SRT",
+        "ass" | "ssa" => "ASS",
+        "hdmv_pgs_subtitle" => "PGS",
+        "dvd_subtitle" => "VobSub",
+        "webvtt" => "VTT",
+        "mov_text" => "text",
+        other if other.starts_with("pcm_") => "PCM",
+        other => return other.to_uppercase(),
+    }
+    .to_string()
+}
+
+fn channel_layout(channels: u32) -> String {
+    match channels {
+        1 => "mono".into(),
+        2 => "stereo".into(),
+        6 => "5.1".into(),
+        8 => "7.1".into(),
+        n => format!("{n} ch"),
+    }
+}
+
+/// The menu label of a track: language, then the file's own title for it,
+/// then what sets it apart. Audio always names its format, because a film
+/// often has several tracks per language that differ only there, e.g.
+/// "English · TrueHD 7.1" and "English · AC-3 5.1".
+fn track_label(track: &RawTrack) -> String {
+    // "Hungarian" for "hu" or "hun"; the raw code only for a language the
+    // table does not know. "und" and the like are not languages at all.
+    let language = track
+        .language
+        .as_ref()
+        .filter(|code| !languages::is_unspecified(code))
+        .map(|code| languages::name(code).unwrap_or_else(|| code.clone()));
+    // Files from beside the video carry the file name as title, and some
+    // titles only repeat the language: neither adds anything.
+    let title = track.title.as_ref().filter(|title| {
+        !track.external
+            && language
+                .as_ref()
+                .is_none_or(|language| !language.eq_ignore_ascii_case(title.trim()))
+    });
+
+    let mut parts: Vec<String> = language.into_iter().collect();
+    parts.extend(title.cloned());
+    if track.audio {
+        // DTS comes in variants that matter: "DTS-HD MA" versus plain DTS.
+        let codec = track
+            .profile
+            .clone()
+            .filter(|_| track.codec.as_deref() == Some("dts"))
+            .or(track.codec.as_deref().map(codec_name));
+        let format = [codec, track.channels.map(channel_layout)]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" ");
+        // Titles such as "TrueHD 7.1 Atmos" already say it.
+        let squash = |text: &str| -> String {
+            text.chars()
+                .filter(char::is_ascii_alphanumeric)
+                .collect::<String>()
+                .to_lowercase()
+        };
+        let said = title.is_some_and(|title| {
+            let codec_only = format.split(' ').next().unwrap_or_default();
+            squash(title).contains(&squash(codec_only))
+        });
+        if !format.is_empty() && !said {
+            parts.push(format);
+        }
+    }
+    let mut label = if parts.is_empty() {
+        "Unknown".to_string()
+    } else {
+        parts.join(" · ")
+    };
+    if track.forced {
+        label.push_str(" (forced)");
+    }
+    if track.hearing_impaired {
+        label.push_str(" (SDH)");
+    }
+    label
+}
+
+/// Makes every entry in the menu distinguishable. Tracks whose labels are
+/// identical get the hints that set them apart appended, e.g. two Chinese
+/// subtitle tracks become "Chinese · SRT" and "Chinese · PGS". A hint all
+/// of them share says nothing and is left out. Tracks the file gives no
+/// way to tell apart are numbered, all of them, so that it reads as "two
+/// tracks" rather than as one track listed twice.
+fn distinguish(mut labels: Vec<String>, hints: &[Vec<String>]) -> Vec<String> {
+    let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
+    for (index, label) in labels.iter().enumerate() {
+        groups.entry(label.clone()).or_default().push(index);
+    }
+    for indices in groups.values().filter(|indices| indices.len() > 1) {
+        for &index in indices {
+            let own: Vec<&str> = hints[index]
+                .iter()
+                .filter(|hint| !indices.iter().all(|&other| hints[other].contains(hint)))
+                .map(String::as_str)
+                .collect();
+            if !own.is_empty() {
+                labels[index] = format!("{} · {}", labels[index], own.join(", "));
+            }
+        }
+    }
+    number_duplicates(labels)
+}
+
+/// Numbers labels that occur more than once: "Spanish (1)", "Spanish (2)".
+fn number_duplicates(labels: Vec<String>) -> Vec<String> {
+    let mut total: HashMap<String, usize> = HashMap::new();
+    for label in &labels {
+        *total.entry(label.clone()).or_insert(0) += 1;
+    }
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    labels
+        .into_iter()
+        .map(|label| {
+            if total[&label] == 1 {
+                return label;
+            }
+            let count = seen.entry(label.clone()).or_insert(0);
+            *count += 1;
+            format!("{label} ({count})")
+        })
+        .collect()
 }
 
 /// One selectable audio or subtitle track of the playing item.
@@ -303,6 +464,8 @@ impl Player {
             .and_then(|count| count.parse::<usize>().ok())
             .unwrap_or(0);
         let mut tracks = Vec::new();
+        let mut labels = Vec::new();
+        let mut details = Vec::new();
         for index in 0..count {
             let field = |name: &str| mpv.get_string(&format!("track-list/{index}/{name}"));
             if field("type").as_deref() != Some(kind) {
@@ -311,32 +474,43 @@ impl Player {
             let Some(id) = field("id").and_then(|id| id.parse::<i64>().ok()) else {
                 continue;
             };
-            // "German", or the raw code for a language not in the list.
-            let language = field("lang").map(|code| {
-                let lower = code.to_ascii_lowercase();
-                api::LANGUAGES
-                    .iter()
-                    .find(|language| language.aliases.contains(&lower.as_str()))
-                    .map_or(code, |language| language.name.to_string())
-            });
-            // Files from beside the video carry the file name as title,
-            // which says nothing the language does not.
-            let external = field("external").as_deref() == Some("yes");
-            let title = field("title").filter(|_| !external);
-            let mut label = match (language, title) {
-                (Some(language), Some(title)) => format!("{language} · {title}"),
-                (Some(language), None) => language,
-                (None, Some(title)) => title,
-                (None, None) => format!("Track {id}"),
-            };
-            if field("forced").as_deref() == Some("yes") {
-                label.push_str(" (forced)");
+            let flag = |name: &str| field(name).as_deref() == Some("yes");
+            // Things that can tell two tracks with the same label apart.
+            // Audio labels already name the format, so it is a hint only
+            // for subtitles.
+            let mut hints = Vec::new();
+            if kind != "audio" {
+                hints.extend(field("codec").map(|codec| codec_name(&codec)));
             }
+            for (name, hint) in [
+                ("default", "default"),
+                ("visual-impaired", "audio description"),
+                ("dependent", "dependent"),
+            ] {
+                if flag(name) {
+                    hints.push(hint.to_string());
+                }
+            }
+            details.push(hints);
+            labels.push(track_label(&RawTrack {
+                audio: kind == "audio",
+                language: field("lang"),
+                title: field("title"),
+                codec: field("codec"),
+                profile: field("codec-profile"),
+                channels: field("demux-channel-count").and_then(|n| n.parse().ok()),
+                forced: flag("forced"),
+                hearing_impaired: flag("hearing-impaired"),
+                external: flag("external"),
+            }));
             tracks.push(TrackInfo {
                 id,
-                label,
-                selected: field("selected").as_deref() == Some("yes"),
+                label: String::new(),
+                selected: flag("selected"),
             });
+        }
+        for (track, label) in tracks.iter_mut().zip(distinguish(labels, &details)) {
+            track.label = label;
         }
         tracks
     }
@@ -452,5 +626,127 @@ impl Player {
             .detach();
         }
         video
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn audio(language: &str, title: Option<&str>, codec: &str, channels: u32) -> RawTrack {
+        RawTrack {
+            audio: true,
+            language: Some(language.into()),
+            title: title.map(String::from),
+            codec: Some(codec.into()),
+            channels: Some(channels),
+            ..RawTrack::default()
+        }
+    }
+
+    #[test]
+    fn audio_tracks_in_one_language_are_told_apart() {
+        // The usual pair on a film: lossless plus a compatibility track.
+        assert_eq!(
+            track_label(&audio("eng", None, "truehd", 8)),
+            "English · TrueHD 7.1"
+        );
+        assert_eq!(
+            track_label(&audio("eng", None, "ac3", 6)),
+            "English · AC-3 5.1"
+        );
+        // A title that already names the format is not repeated.
+        assert_eq!(
+            track_label(&audio("eng", Some("TrueHD 7.1 Atmos"), "truehd", 8)),
+            "English · TrueHD 7.1 Atmos"
+        );
+        // A title that only repeats the language is dropped.
+        assert_eq!(
+            track_label(&audio("deu", Some("German"), "aac", 2)),
+            "German · AAC stereo"
+        );
+        assert_eq!(
+            track_label(&audio("eng", Some("Commentary"), "aac", 2)),
+            "English · Commentary · AAC stereo"
+        );
+        let dts = RawTrack {
+            profile: Some("DTS-HD MA".into()),
+            ..audio("eng", None, "dts", 6)
+        };
+        assert_eq!(track_label(&dts), "English · DTS-HD MA 5.1");
+    }
+
+    #[test]
+    fn subtitle_labels_and_leftover_duplicates() {
+        let subtitle = |language: Option<&str>, codec: &str| RawTrack {
+            language: language.map(String::from),
+            codec: Some(codec.into()),
+            ..RawTrack::default()
+        };
+        assert_eq!(track_label(&subtitle(Some("eng"), "subrip")), "English");
+        assert_eq!(track_label(&subtitle(None, "hdmv_pgs_subtitle")), "Unknown");
+        let sdh = RawTrack {
+            hearing_impaired: true,
+            forced: true,
+            ..subtitle(Some("eng"), "subrip")
+        };
+        assert_eq!(track_label(&sdh), "English (forced) (SDH)");
+        // A file's name as title of a sidecar subtitle is not shown.
+        let sidecar = RawTrack {
+            external: true,
+            title: Some("Film (2021).eng.srt".into()),
+            ..subtitle(Some("eng"), "subrip")
+        };
+        assert_eq!(track_label(&sidecar), "English");
+
+        let labels = vec!["English".to_string(), "German".into(), "English".into()];
+        assert_eq!(
+            number_duplicates(labels),
+            ["English (1)", "German", "English (2)"]
+        );
+
+        // Codes outside the short settings list still get names, and
+        // "und" is not shown as a language.
+        assert_eq!(track_label(&subtitle(Some("hu"), "subrip")), "Hungarian");
+        assert_eq!(track_label(&subtitle(Some("ro"), "subrip")), "Romanian");
+        assert_eq!(track_label(&subtitle(Some("bg"), "subrip")), "Bulgarian");
+        assert_eq!(
+            track_label(&subtitle(Some("zh-Hant"), "subrip")),
+            "Chinese (Traditional)"
+        );
+        assert_eq!(track_label(&subtitle(Some("und"), "subrip")), "Unknown");
+        assert_eq!(track_label(&subtitle(Some("xx"), "subrip")), "xx");
+
+        // Two Chinese tracks: whatever differs tells them apart, and what
+        // they share is left out. Unique labels are left alone.
+        let chinese = |n: usize| vec!["Chinese".to_string(); n];
+        let hints = |list: &[&str]| list.iter().map(|hint| hint.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            distinguish(chinese(2), &[hints(&["SRT"]), hints(&["PGS"])]),
+            ["Chinese · SRT", "Chinese · PGS"]
+        );
+        assert_eq!(
+            distinguish(chinese(2), &[hints(&["PGS", "default"]), hints(&["PGS"])]),
+            ["Chinese · default", "Chinese"]
+        );
+        // Nothing differs: both are numbered.
+        assert_eq!(
+            distinguish(chinese(2), &[hints(&["PGS"]), hints(&["PGS"])]),
+            ["Chinese (1)", "Chinese (2)"]
+        );
+        assert_eq!(
+            distinguish(
+                chinese(3),
+                &[hints(&["SRT"]), hints(&["PGS"]), hints(&["SRT"])]
+            ),
+            ["Chinese · SRT (1)", "Chinese · PGS", "Chinese · SRT (2)"]
+        );
+        assert_eq!(
+            distinguish(
+                vec!["Czech".into(), "Polish".into()],
+                &[hints(&["SRT"]), hints(&["SRT"])]
+            ),
+            ["Czech", "Polish"]
+        );
     }
 }

@@ -290,9 +290,10 @@ pub fn pick_audio_stream(streams: &[MediaStream], language: &Language) -> Option
     let mut matching = streams.iter().filter(|stream| {
         stream.kind == "Audio"
             && stream.language.as_deref().is_some_and(|code| {
+                // "de-AT" is German too: compare the language part only.
                 language
                     .aliases
-                    .contains(&code.to_ascii_lowercase().as_str())
+                    .contains(&crate::languages::base(code).as_str())
             })
     });
     let commentary = |stream: &&MediaStream| {
@@ -880,7 +881,7 @@ mod tests {
             },
             audio(1, "eng", None),
             audio(2, "deu", Some("Kommentar / Commentary")),
-            audio(3, "DEU", None),
+            audio(3, "DE-at", None),
             MediaStream {
                 index: 4,
                 kind: "Subtitle".into(),
