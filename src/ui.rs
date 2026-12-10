@@ -66,6 +66,9 @@ const BITRATES: [(&str, Option<u32>); 19] = [
 ];
 /// How often to check whether an unreachable server is back.
 const PROBE_INTERVAL: Duration = Duration::from_secs(15);
+const TOGGLE_W: f32 = 40.;
+const TOGGLE_H: f32 = 22.;
+const TOGGLE_PAD: f32 = 3.;
 const DROPDOWN_W: f32 = 150.;
 const DROPDOWN_MAX_H: f32 = 320.;
 /// A click this soon after its own press closed the menu is the same click.
@@ -185,6 +188,32 @@ fn primary(id: impl Into<SharedString>, label: impl Into<SharedString>) -> State
     base_button(id, label, ACCENT, 0x19b5ea)
         .text_color(rgb(0x04121a))
         .font_weight(gpui::FontWeight::SEMIBOLD)
+}
+
+/// An on/off switch: a pill-shaped track with a knob that sits on the
+/// right and turns the track accent-coloured when `on`. It only draws the
+/// state it is given; the caller adds `on_click` and flips the value.
+fn toggle(id: impl Into<SharedString>, on: bool) -> Stateful<Div> {
+    div()
+        .id(id.into())
+        .w(px(TOGGLE_W))
+        .h(px(TOGGLE_H))
+        .p(px(TOGGLE_PAD))
+        .flex_none()
+        .flex()
+        .items_center()
+        // The knob is the only child, so its side is just the alignment.
+        .when(on, |track| track.justify_end())
+        .rounded_full()
+        .bg(rgb(if on { ACCENT } else { 0x3a4050 }))
+        .hover(move |style| style.bg(rgb(if on { 0x19b5ea } else { 0x4a5063 })))
+        .cursor_pointer()
+        .child(
+            div()
+                .size(px(TOGGLE_H - 2. * TOGGLE_PAD))
+                .rounded_full()
+                .bg(rgb(0xffffff)),
+        )
 }
 
 fn poster(item: &Item, client: &Client, width: f32, height: f32, cx: &mut App) -> Div {
@@ -2013,36 +2042,17 @@ impl AppView {
                                         ))
                                     }),
                             )
-                            .child(
-                                div().text_xs().text_color(rgb(MUTED)).child(
-                                    "Applies to new downloads. Finished downloads stay where they are.",
-                                ),
-                            )
                             .child(row("Resolution", String::new()).child(resolutions))
                             .child(row("Bitrate", String::new()).child(bitrates))
-                            .child(div().text_xs().text_color(rgb(MUTED)).child(if quality.is_original() {
-                                "Original: files are downloaded exactly as they are on the server."
-                            } else {
-                                "Video is converted by the server to H.264 before download: slower to start, needs transcoding to be allowed for your user, and keeps one audio track and no subtitles. Music is always the original file."
-                            }))
                             .child(
-                                row(
-                                    "One at a time",
-                                    if sequential { "On" } else { "Off" }.to_string(),
-                                )
-                                .child(
-                                    button(
-                                        "settings-sequential",
-                                        if sequential { "Turn off" } else { "Turn on" },
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_sequential_downloads(cx)
-                                    })),
+                                row("One at a time", String::new()).child(
+                                    toggle("settings-sequential", sequential).on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.toggle_sequential_downloads(cx)
+                                        }),
+                                    ),
                                 ),
-                            )
-                            .child(div().text_xs().text_color(rgb(MUTED)).child(
-                                "On: downloads run one after another, so each gets the full connection to the server. Off: two run at once.",
-                            )),
+                            ),
                     )
                     .child(
                         section("Offline library")
