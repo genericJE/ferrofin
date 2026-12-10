@@ -130,7 +130,6 @@ struct Page {
     items: Vec<Item>,
     sections: Vec<(String, Vec<Item>)>,
     seasons: Vec<Item>,
-    season: usize,
     loading: bool,
     /// The content came from the local copy because the server is unreachable.
     offline: bool,
@@ -806,7 +805,6 @@ impl AppView {
             items: Vec::new(),
             sections: Vec::new(),
             seasons: Vec::new(),
-            season: 0,
             offline: false,
             error: None,
             scroll: UniformListScrollHandle::new(),
@@ -1163,8 +1161,9 @@ impl AppView {
                     cx,
                     move |client| {
                         let seasons = library::seasons(&client, &target.id)?;
-                        let first = seasons.data.first().map(|s| s.id.clone());
-                        let episodes = library::episodes(&client, &target.id, first.as_deref())?;
+                        // Every episode: for the counts beside the seasons
+                        // and for playing the show from here.
+                        let episodes = library::episodes(&client, &target.id, None)?;
                         Ok(Loaded {
                             offline: seasons.offline || episodes.offline,
                             data: (full_item(&client, &target), seasons.data, episodes.data),
@@ -1281,31 +1280,6 @@ impl AppView {
             );
         }
         Some(path)
-    }
-
-    fn select_season(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(page) = self.pages.last_mut() else {
-            return;
-        };
-        let (Some(series), Some(season)) = (page.item.clone(), page.seasons.get(index).cloned())
-        else {
-            return;
-        };
-        page.season = index;
-        page.items.clear();
-        page.loading = true;
-        let id = page.id;
-        self.load(
-            id,
-            cx,
-            move |client| library::episodes(&client, &series.id, Some(&season.id)),
-            move |page, items| {
-                if page.season == index {
-                    page.items = items;
-                }
-            },
-        );
-        cx.notify();
     }
 
     // ---- playback ------------------------------------------------------
@@ -1831,7 +1805,7 @@ impl AppView {
         let Some(item) = page.item.clone() else {
             return div().into_any_element();
         };
-        let (items, seasons, selected) = (page.items.clone(), page.seasons.clone(), page.season);
+        let (items, seasons) = (page.items.clone(), page.seasons.clone());
         let is_series = page.kind == Kind::Series;
         let is_season = page.kind == Kind::Season;
 
@@ -1839,31 +1813,36 @@ impl AppView {
         let downloads = self.downloads.clone();
         let whole = item.clone();
         let all = items.clone();
-        let actions =
-            div()
-                .flex()
-                .gap_2()
-                .pt_2()
-                .child(primary("play-all", "▶  Play").on_click(cx.listener(
-                    move |this, _, window, cx| this.play(all.clone(), 0, false, window, cx),
-                )))
-                .child(
-                    button(
-                        "download-all",
-                        if is_series {
-                            "⬇  Download series"
-                        } else if is_season {
-                            "⬇  Download season"
-                        } else {
-                            "⬇  Download album"
-                        },
-                    )
-                    .on_click(move |_, _, cx| {
-                        downloads.update(cx, |downloads, cx| downloads.enqueue(&whole, cx))
-                    }),
-                );
+        // A show plays on from its first episode not yet watched.
+        let start = if is_series {
+            all.iter().position(|e| !e.played()).unwrap_or(0)
+        } else {
+            0
+        };
+        let actions = div()
+            .flex()
+            .gap_2()
+            .pt_2()
+            .child(primary("play-all", "▶  Play").on_click(cx.listener(
+                move |this, _, window, cx| this.play(all.clone(), start, false, window, cx),
+            )))
+            .child(
+                button(
+                    "download-all",
+                    if is_series {
+                        "⬇  Download series"
+                    } else if is_season {
+                        "⬇  Download season"
+                    } else {
+                        "⬇  Download album"
+                    },
+                )
+                .on_click(move |_, _, cx| {
+                    downloads.update(cx, |downloads, cx| downloads.enqueue(&whole, cx))
+                }),
+            );
 
-        let mut column = div()
+        let column = div()
             .id("children")
             .size_full()
             .overflow_y_scroll()
@@ -1875,18 +1854,81 @@ impl AppView {
             .child(self.render_header(&item, &client, cx))
             .child(actions);
 
-        if seasons.len() > 1 {
-            let mut tabs = div().flex().flex_wrap().gap_2();
-            for (index, season) in seasons.iter().enumerate() {
-                tabs = tabs.child(
-                    button(("season", index).1.to_string(), season.name.clone())
-                        .when(index == selected, |b| {
-                            b.bg(rgb(ACCENT)).text_color(rgb(0x04121a))
+        // A show lists its seasons; each opens its own page of episodes.
+        if is_series {
+            let mut list = div().flex().flex_col();
+            for mut season in seasons {
+                season.series_name.get_or_insert_with(|| item.name.clone());
+                season.series_id.get_or_insert_with(|| item.id.clone());
+                let episodes: Vec<&Item> = items
+                    .iter()
+                    .filter(|episode| episode.season_id.as_deref() == Some(season.id.as_str()))
+                    .collect();
+                let count = match episodes.len() {
+                    1 => "1 episode".to_string(),
+                    count => format!("{count} episodes"),
+                };
+                let watched = !episodes.is_empty() && episodes.iter().all(|e| e.played());
+                let name = season.name.clone();
+                // The season's download button: an arrow until its episodes
+                // are queued, then how many are saved, then "Saved".
+                let (mut saved, mut waiting) = (0, 0);
+                for episode in &episodes {
+                    match self.downloads.read(cx).get(&episode.id).map(|d| &d.state) {
+                        Some(State::Done) => saved += 1,
+                        Some(State::Active | State::Queued) => waiting += 1,
+                        _ => {}
+                    }
+                }
+                let download = if !episodes.is_empty() && saved == episodes.len() {
+                    div().text_color(rgb(ACCENT)).child("✓ Saved")
+                } else if waiting > 0 {
+                    div()
+                        .text_color(rgb(MUTED))
+                        .child(format!("{saved} of {}", episodes.len()))
+                } else {
+                    let downloads = self.downloads.clone();
+                    let whole = season.clone();
+                    div().child(
+                        button(SharedString::from(format!("season-dl-{}", season.id)), "⬇")
+                            .on_click(move |_, _, cx| {
+                                // Not also a click on the row, which opens
+                                // the season.
+                                cx.stop_propagation();
+                                downloads.update(cx, |downloads, cx| downloads.enqueue(&whole, cx))
+                            }),
+                    )
+                };
+                list = list.child(
+                    div()
+                        .id(SharedString::from(format!("season-{}", season.id)))
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(HOVER)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_item(&season, window, cx)
+                        }))
+                        .child(div().flex_1().min_w(px(0.)).truncate().child(name))
+                        .when(watched, |row| {
+                            row.child(div().text_color(rgb(ACCENT)).child("✓"))
                         })
-                        .on_click(cx.listener(move |this, _, _, cx| this.select_season(index, cx))),
+                        .child(div().text_color(rgb(MUTED)).child(count))
+                        .child(
+                            div()
+                                .w(px(DOWNLOAD_CELL_W))
+                                .flex_none()
+                                .flex()
+                                .justify_end()
+                                .child(download),
+                        ),
                 );
             }
-            column = column.child(tabs);
+            return column.child(list).into_any_element();
         }
 
         let mut list = div().flex().flex_col();
