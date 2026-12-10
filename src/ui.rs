@@ -1835,12 +1835,9 @@ impl AppView {
         let is_series = page.kind == Kind::Series;
         let is_season = page.kind == Kind::Season;
 
+        // One download button per level: the page's own item, whole.
         let downloads = self.downloads.clone();
-        let whole = if is_series {
-            seasons.get(selected).cloned().unwrap_or(item.clone())
-        } else {
-            item.clone()
-        };
+        let whole = item.clone();
         let all = items.clone();
         let actions =
             div()
@@ -1853,7 +1850,9 @@ impl AppView {
                 .child(
                     button(
                         "download-all",
-                        if is_series || is_season {
+                        if is_series {
+                            "⬇  Download series"
+                        } else if is_season {
                             "⬇  Download season"
                         } else {
                             "⬇  Download album"
@@ -1862,16 +1861,7 @@ impl AppView {
                     .on_click(move |_, _, cx| {
                         downloads.update(cx, |downloads, cx| downloads.enqueue(&whole, cx))
                     }),
-                )
-                .when(is_series, |actions| {
-                    let downloads = self.downloads.clone();
-                    let series = item.clone();
-                    actions.child(button("download-series", "⬇  Download series").on_click(
-                        move |_, _, cx| {
-                            downloads.update(cx, |downloads, cx| downloads.enqueue(&series, cx))
-                        },
-                    ))
-                });
+                );
 
         let mut column = div()
             .id("children")
