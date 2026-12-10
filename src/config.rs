@@ -36,6 +36,8 @@ pub struct SubtitleStyle {
     pub font: Option<String>,
     /// Text size, in the player's units (relative to a 720-line picture).
     pub size: f64,
+    /// Colour of the letters, as 0xRRGGBB.
+    pub color: u32,
     /// Colour of the box behind the text, as 0xRRGGBB.
     pub background: u32,
     /// 0 hides the box; 100 is solid.
@@ -51,6 +53,7 @@ impl Default for SubtitleStyle {
         Self {
             font: None,
             size: 38.0,
+            color: 0xffffff,
             background: 0x000000,
             background_opacity: 0,
             outline: 0x000000,

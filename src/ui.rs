@@ -2198,6 +2198,12 @@ impl AppView {
                 |style| style.size += 2.0,
                 cx,
             )))
+            .child(row("Text", String::new()).child(self.swatches(
+                "subtitle-color",
+                style.color,
+                |style, colour| style.color = colour,
+                cx,
+            )))
             .child(row("Background", String::new()).child(self.swatches(
                 "subtitle-background",
                 style.background,

@@ -27,6 +27,7 @@ pub struct Track {
 pub fn apply_subtitle_style(mpv: &Mpv, style: &SubtitleStyle) {
     mpv.set("sub-font", style.font.as_deref().unwrap_or("sans-serif"));
     mpv.set("sub-font-size", &style.size.to_string());
+    mpv.set("sub-color", &argb(style.color, 100));
     mpv.set("sub-outline-size", &style.outline_size.to_string());
     mpv.set(
         "sub-outline-color",
