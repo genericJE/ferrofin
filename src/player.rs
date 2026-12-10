@@ -22,8 +22,9 @@ pub struct Track {
     pub stream: String,
 }
 
-/// Sets the look of text subtitles on a player instance.
-fn apply_subtitle_style(mpv: &Mpv, style: &SubtitleStyle) {
+/// Sets the look of text subtitles on a player instance. Shared by
+/// playback and the settings preview so that the two cannot differ.
+pub fn apply_subtitle_style(mpv: &Mpv, style: &SubtitleStyle) {
     mpv.set("sub-font", style.font.as_deref().unwrap_or("sans-serif"));
     mpv.set("sub-font-size", &style.size.to_string());
     mpv.set("sub-outline-size", &style.outline_size.to_string());
@@ -704,7 +705,7 @@ impl Player {
         if video && !self.rendering && mpv.frame_ready.swap(false, SeqCst) {
             self.rendering = true;
             let viewport = self.viewport;
-            let render = cx.background_spawn(async move { mpv.render_frame(viewport) });
+            let render = cx.background_spawn(async move { mpv.render_frame(viewport, false) });
             cx.spawn(async move |this, cx| {
                 let rendered = render.await;
                 let _ = this.update(cx, |this, cx| {

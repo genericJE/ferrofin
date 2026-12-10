@@ -170,7 +170,10 @@ impl Mpv {
 
     /// Renders the current video frame scaled into `max`, as BGRA. Blocks
     /// until the frame is due, so call it off the main thread.
-    pub fn render_frame(&self, max: (u32, u32)) -> Option<(Vec<u8>, u32, u32)> {
+    ///
+    /// With `exact`, the frame is rendered at `max` itself even if the
+    /// video is smaller, so that subtitles drawn on it are sharp.
+    pub fn render_frame(&self, max: (u32, u32), exact: bool) -> Option<(Vec<u8>, u32, u32)> {
         let render = self.render.lock().ok()?;
         let flags = unsafe { mpv_render_context_update(*render) };
         if flags & (mpv_render_update_flag_MPV_RENDER_UPDATE_FRAME as u64) == 0 {
@@ -184,8 +187,14 @@ impl Mpv {
         let scale = (max.0 as f64 / video_w)
             .min(max.1 as f64 / video_h)
             .min(1.0);
-        let width = ((video_w * scale) as u32).max(16) & !1;
-        let height = ((video_h * scale) as u32).max(16) & !1;
+        let (width, height) = if exact {
+            (max.0.max(16) & !1, max.1.max(16) & !1)
+        } else {
+            (
+                ((video_w * scale) as u32).max(16) & !1,
+                ((video_h * scale) as u32).max(16) & !1,
+            )
+        };
 
         let mut size = [width as c_int, height as c_int];
         let mut stride: usize = width as usize * 4;

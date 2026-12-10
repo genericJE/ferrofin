@@ -12,6 +12,7 @@ mod mpv;
 #[path = "mpv_stub.rs"]
 mod mpv;
 mod player;
+mod preview;
 mod store;
 mod ui;
 

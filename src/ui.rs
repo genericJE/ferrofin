@@ -9,6 +9,7 @@ use crate::images;
 use crate::input::{FieldEvent, TextField};
 use crate::library::{self, Loaded};
 use crate::player::{Player, PlayerEvent, Track};
+use crate::preview::{self, Preview};
 use crate::store;
 use anyhow::Result;
 use gpui::{
@@ -156,6 +157,9 @@ pub struct AppView {
     stats: Option<Stats>,
     /// A manual connection check (the Retry button) is running.
     checking_connection: bool,
+    /// The live subtitle preview on the settings page, with the
+    /// subscription that redraws the page for each of its frames.
+    preview: Option<(Entity<Preview>, Subscription)>,
     /// The fonts offered for subtitles: "Default", then the system's.
     subtitle_fonts: &'static [(&'static str, Option<&'static str>)],
     /// Which track menu is open in the video player: "sub" or "audio".
@@ -525,6 +529,7 @@ impl AppView {
             stats: None,
             checking_connection: false,
             track_menu: None,
+            preview: None,
             subtitle_fonts,
             open_menu: None,
             menu_closed: None,
@@ -779,6 +784,8 @@ impl AppView {
     fn page(&mut self, cx: &mut Context<Self>, kind: Kind, title: &str, item: Option<Item>) -> u64 {
         // A playback error belongs to the page it happened on.
         self.clear_player_error(cx);
+        // Leaving Settings stops the subtitle preview.
+        self.preview = None;
         self.next_page += 1;
         self.pages.push(Page {
             id: self.next_page,
@@ -955,6 +962,11 @@ impl AppView {
     fn open_settings(&mut self, cx: &mut Context<Self>) {
         self.pages.clear();
         self.page(cx, Kind::Settings, "Settings", None);
+        // The subtitle preview runs a small player of its own, so it only
+        // exists while this page is open.
+        let preview = cx.new(|cx| Preview::new(&self.config.subtitle_style, cx));
+        let redraw = cx.observe(&preview, |_, _, cx| cx.notify());
+        self.preview = Some((preview, redraw));
         self.refresh_stats(cx);
         cx.notify();
     }
@@ -1018,6 +1030,9 @@ impl AppView {
         self.config.save_subtitle_style();
         self.player
             .update(cx, |player, _| player.set_subtitle_style(&style));
+        if let Some((preview, _)) = &self.preview {
+            preview.read(cx).set_style(&style);
+        }
         cx.notify();
     }
 
@@ -2124,7 +2139,29 @@ impl AppView {
             FONT_DROPDOWN_W,
             cx,
         );
+        let preview = self.preview.as_ref().map(|(preview, _)| {
+            let preview = preview.read(cx);
+            (preview.frame.clone(), preview.available())
+        });
+        let preview = div().flex().justify_center().py_1().child(
+            div()
+                .w(px(preview::WIDTH))
+                .h(px(preview::HEIGHT))
+                .rounded_md()
+                .overflow_hidden()
+                .bg(gpui::black())
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(rgb(MUTED))
+                .child(match preview {
+                    Some((Some(frame), _)) => img(frame).size_full().into_any_element(),
+                    Some((None, true)) => "Loading preview…".into_any_element(),
+                    _ => "Preview needs playback support".into_any_element(),
+                }),
+        );
         let subtitles = section("Subtitles")
+            .child(preview)
             .child(row("Font", String::new()).child(fonts))
             .child(row("Size", String::new()).child(self.stepper(
                 "subtitle-size",

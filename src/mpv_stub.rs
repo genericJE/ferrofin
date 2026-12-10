@@ -32,7 +32,7 @@ impl Mpv {
     pub fn poll_event(&self) -> Option<MpvEvent> {
         None
     }
-    pub fn render_frame(&self, _max: (u32, u32)) -> Option<(Vec<u8>, u32, u32)> {
+    pub fn render_frame(&self, _max: (u32, u32), _exact: bool) -> Option<(Vec<u8>, u32, u32)> {
         None
     }
 }
