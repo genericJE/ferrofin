@@ -114,6 +114,8 @@ enum Kind {
     Home,
     Grid,
     Series,
+    /// One season of a show: its episodes as a list.
+    Season,
     Album,
     Detail,
     Downloads,
@@ -136,6 +138,16 @@ struct Page {
     scroll: UniformListScrollHandle,
     /// Scroll position of the non-grid page bodies.
     body: ScrollHandle,
+}
+
+impl Page {
+    /// Replaces the page's item by a more complete copy, if there is one.
+    fn set_item(&mut self, item: Option<Item>) {
+        if let Some(item) = item {
+            self.title = item.name.clone();
+            self.item = Some(item);
+        }
+    }
 }
 
 pub struct AppView {
@@ -1155,25 +1167,33 @@ impl AppView {
                         let episodes = library::episodes(&client, &target.id, first.as_deref())?;
                         Ok(Loaded {
                             offline: seasons.offline || episodes.offline,
-                            data: (seasons.data, episodes.data),
+                            data: (full_item(&client, &target), seasons.data, episodes.data),
                         })
                     },
-                    |page, (seasons, episodes)| {
+                    |page, (series, seasons, episodes)| {
+                        page.set_item(series);
                         page.seasons = seasons;
                         page.items = episodes;
                     },
                 );
             }
             "Season" => {
-                let id = self.page(cx, Kind::Grid, &item.name, Some(target.clone()));
+                let id = self.page(cx, Kind::Season, &item.name, Some(target.clone()));
                 self.load(
                     id,
                     cx,
                     move |client| {
                         let series = target.series_id.clone().unwrap_or_default();
-                        library::episodes(&client, &series, Some(&target.id))
+                        let episodes = library::episodes(&client, &series, Some(&target.id))?;
+                        Ok(Loaded {
+                            offline: episodes.offline,
+                            data: (full_item(&client, &target), episodes.data),
+                        })
                     },
-                    |page, items| page.items = items,
+                    |page, (season, episodes)| {
+                        page.set_item(season);
+                        page.items = episodes;
+                    },
                 );
             }
             "MusicAlbum" => {
@@ -1206,6 +1226,61 @@ impl AppView {
             _ => self.open_library(item, false, cx),
         }
         cx.notify();
+    }
+
+    /// Goes up from an episode to its season, or from either to the show.
+    /// If that page is already open further down, returns to it instead
+    /// of opening it a second time.
+    fn open_parent(&mut self, parent: &Item, window: &mut Window, cx: &mut Context<Self>) {
+        let open = self.pages.iter().rposition(|page| {
+            matches!(page.kind, Kind::Series | Kind::Season)
+                && page.item.as_ref().is_some_and(|item| item.id == parent.id)
+        });
+        match open {
+            Some(index) => {
+                self.clear_player_error(cx);
+                self.pages.truncate(index + 1);
+                cx.notify();
+            }
+            None => self.open_item(parent, window, cx),
+        }
+    }
+
+    /// The path above an episode or a season, as links: the show, then for
+    /// an episode its season.
+    fn render_parents(&self, item: &Item, cx: &mut Context<Self>) -> Option<Div> {
+        let (series, season) = parents(item);
+        let series = series?;
+        let link = |id: &'static str, parent: Item, cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .cursor_pointer()
+                .text_color(rgb(ACCENT))
+                .hover(|style| style.text_color(rgb(0x5cc8f0)))
+                .child(parent.name.clone())
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.open_parent(&parent, window, cx)),
+                )
+        };
+        let separator = || div().text_color(rgb(MUTED)).child("›");
+        let mut path = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(link("parent-series", series, cx));
+        if let Some(season) = season {
+            path = path
+                .child(separator())
+                .child(link("parent-season", season, cx));
+        }
+        if let (true, Some(number)) = (item.kind == "Episode", item.index_number) {
+            path = path.child(separator()).child(
+                div()
+                    .text_color(rgb(MUTED))
+                    .child(format!("Episode {number}")),
+            );
+        }
+        Some(path)
     }
 
     fn select_season(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -1663,8 +1738,10 @@ impl AppView {
         if let Some(rating) = item.community_rating {
             facts.push(format!("★ {rating:.1}"));
         }
+        // Episodes and seasons show where they belong as links instead.
+        let parents = self.render_parents(item, cx);
         let subtitle = match item.kind.as_str() {
-            "Episode" | "MusicAlbum" => item.subtitle(),
+            "Episode" | "MusicAlbum" if parents.is_none() => item.subtitle(),
             _ => String::new(),
         };
         div()
@@ -1683,6 +1760,7 @@ impl AppView {
                     .flex_col()
                     .gap_2()
                     .child(div().text_2xl().child(item.name.clone()))
+                    .children(parents)
                     .when(!subtitle.is_empty(), |d| {
                         d.child(div().text_color(rgb(MUTED)).child(subtitle))
                     })
@@ -1755,6 +1833,7 @@ impl AppView {
         };
         let (items, seasons, selected) = (page.items.clone(), page.seasons.clone(), page.season);
         let is_series = page.kind == Kind::Series;
+        let is_season = page.kind == Kind::Season;
 
         let downloads = self.downloads.clone();
         let whole = if is_series {
@@ -1774,7 +1853,7 @@ impl AppView {
                 .child(
                     button(
                         "download-all",
-                        if is_series {
+                        if is_series || is_season {
                             "⬇  Download season"
                         } else {
                             "⬇  Download album"
@@ -2975,7 +3054,7 @@ impl AppView {
         let body = match kind_is {
             Some(Kind::Home) => self.render_home(cx),
             Some(Kind::Grid) => self.render_grid(cx),
-            Some(Kind::Series) | Some(Kind::Album) => self.render_children(cx),
+            Some(Kind::Series | Kind::Season | Kind::Album) => self.render_children(cx),
             Some(Kind::Detail) => self.render_detail(cx),
             Some(Kind::Downloads) => self.render_downloads(window, cx),
             Some(Kind::Settings) => self.render_settings(cx),
@@ -3140,6 +3219,49 @@ fn progress_label(activity: &downloads::Activity) -> String {
     } else {
         format!("{:.0} MB", megabytes(activity.done))
     }
+}
+
+/// The show and the season an episode or a season belongs to, as items
+/// that can be opened. They carry only what the child knows about them;
+/// their pages fetch the rest.
+fn parents(item: &Item) -> (Option<Item>, Option<Item>) {
+    if !matches!(item.kind.as_str(), "Episode" | "Season") {
+        return (None, None);
+    }
+    let series = item.series_id.as_ref().map(|id| Item {
+        id: id.clone(),
+        name: item.series_name.clone().unwrap_or_else(|| "Show".into()),
+        kind: "Series".into(),
+        ..Item::default()
+    });
+    let season = match (item.kind.as_str(), &item.season_id) {
+        ("Episode", Some(id)) => Some(Item {
+            id: id.clone(),
+            name: match item.parent_index_number {
+                Some(0) => "Specials".into(),
+                Some(number) => format!("Season {number}"),
+                None => "Season".into(),
+            },
+            kind: "Season".into(),
+            series_id: item.series_id.clone(),
+            series_name: item.series_name.clone(),
+            index_number: item.parent_index_number,
+            ..Item::default()
+        }),
+        _ => None,
+    };
+    (series, season)
+}
+
+/// The complete item behind one that was opened from a link and so
+/// carries little more than its id and name. `None` if the item is
+/// already complete or cannot be fetched; the page then keeps what it has.
+fn full_item(client: &Client, item: &Item) -> Option<Item> {
+    let partial = item.image_tags.is_empty() && item.overview.is_none();
+    partial
+        .then(|| library::item(client, &item.id).ok())
+        .flatten()
+        .map(|loaded| loaded.data)
 }
 
 /// A download speed for display, from bytes per second.

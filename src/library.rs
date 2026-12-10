@@ -126,6 +126,13 @@ pub fn library_page(
     )
 }
 
+/// One item by its id: from the server, or the saved copy when it cannot
+/// be reached. The live copy is not saved; the listings it appears in
+/// keep the saved copy current.
+pub fn item(client: &Client, item_id: &str) -> Result<Loaded<Item>> {
+    resolve(client.item(item_id), |_| {}, || store::item(item_id))
+}
+
 pub fn seasons(client: &Client, series_id: &str) -> Result<Loaded<Vec<Item>>> {
     resolve(
         client.seasons(series_id),

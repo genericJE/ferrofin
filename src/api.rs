@@ -1,6 +1,6 @@
 //! Blocking Jellyfin REST client. Call it from a background thread.
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -647,6 +647,31 @@ impl Client {
                 ],
             )?
             .0)
+    }
+
+    /// One item by its id, e.g. the show an episode belongs to.
+    pub fn item(&self, item_id: &str) -> Result<Item> {
+        let fields = ("Fields", FIELDS);
+        let legacy: Result<Item> = self.get(
+            &format!("/Users/{}/Items/{item_id}", self.user_id),
+            &[fields],
+        );
+        let item = match legacy {
+            Ok(item) => item,
+            Err(error) if error.is::<Unreachable>() || error.is::<Unauthorized>() => {
+                return Err(error);
+            }
+            // Newer servers serve single items from this path instead.
+            Err(_) => self.get(
+                &format!("/Items/{item_id}"),
+                &[("userId", &self.user_id), fields],
+            )?,
+        };
+        // Anything else is not the item: better to keep what is known.
+        if item.id != item_id || item.name.is_empty() {
+            bail!("The server did not return the item asked for");
+        }
+        Ok(item)
     }
 
     pub fn seasons(&self, series_id: &str) -> Result<Vec<Item>> {

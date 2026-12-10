@@ -340,6 +340,12 @@ pub fn listed_items(list_id: &str) -> Vec<Item> {
     })
 }
 
+/// One saved item by its id.
+pub fn item(item_id: &str) -> Option<Item> {
+    let stored: Stored = serde_json::from_str(&get(ITEMS, item_id)?).ok()?;
+    Some(stored.item)
+}
+
 pub fn seasons(series_id: &str) -> Vec<Item> {
     scan(&format!("S{SEP}{series_id}{SEP}"), |_, _| true)
 }
