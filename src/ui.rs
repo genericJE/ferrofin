@@ -231,7 +231,8 @@ fn card(item: &Item, client: &Client, square: bool, cx: &mut Context<AppView>) -
 impl AppView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let config = Config::load();
-        let downloads = cx.new(|_| Downloads::new(config.download_dir()));
+        let downloads =
+            cx.new(|_| Downloads::new(config.download_dir(), config.sequential_downloads));
         let player =
             cx.new(|cx| Player::new(config.volume.unwrap_or(100.0), downloads.clone(), cx));
         let server =
@@ -640,6 +641,15 @@ impl AppView {
             downloads.set_dir(dir);
             cx.notify();
         });
+        cx.notify();
+    }
+
+    fn toggle_sequential_downloads(&mut self, cx: &mut Context<Self>) {
+        let sequential = !self.config.sequential_downloads;
+        self.config.sequential_downloads = sequential;
+        self.config.save_sequential_downloads();
+        self.downloads
+            .update(cx, |downloads, cx| downloads.set_sequential(sequential, cx));
         cx.notify();
     }
 
@@ -1289,7 +1299,16 @@ impl AppView {
                     .on_click(move |_, _, cx| {
                         downloads.update(cx, |downloads, cx| downloads.enqueue(&whole, cx))
                     }),
-                );
+                )
+                .when(is_series, |actions| {
+                    let downloads = self.downloads.clone();
+                    let series = item.clone();
+                    actions.child(button("download-series", "⬇  Download series").on_click(
+                        move |_, _, cx| {
+                            downloads.update(cx, |downloads, cx| downloads.enqueue(&series, cx))
+                        },
+                    ))
+                });
 
         let mut column = div()
             .id("children")
@@ -1497,6 +1516,7 @@ impl AppView {
 
         let volume = self.player.read(cx).volume;
         let custom_dir = self.config.download_dir.is_some();
+        let sequential = self.config.sequential_downloads;
         let download_dir = self.config.download_dir().to_string_lossy().into_owned();
         let (saved, synced, posters) = match &self.stats {
             Some(stats) => (
@@ -1577,7 +1597,25 @@ impl AppView {
                                 div().text_xs().text_color(rgb(MUTED)).child(
                                     "Applies to new downloads. Finished downloads stay where they are.",
                                 ),
-                            ),
+                            )
+                            .child(
+                                row(
+                                    "One at a time",
+                                    if sequential { "On" } else { "Off" }.to_string(),
+                                )
+                                .child(
+                                    button(
+                                        "settings-sequential",
+                                        if sequential { "Turn off" } else { "Turn on" },
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_sequential_downloads(cx)
+                                    })),
+                                ),
+                            )
+                            .child(div().text_xs().text_color(rgb(MUTED)).child(
+                                "On: downloads run one after another, so each gets the full connection to the server. Off: two run at once.",
+                            )),
                     )
                     .child(
                         section("Offline library")

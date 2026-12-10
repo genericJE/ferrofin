@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
+/// Downloads running at once, unless the user asked for one at a time.
 const MAX_PARALLEL: usize = 2;
 
 #[derive(Default)]
@@ -50,6 +51,18 @@ pub struct Downloads {
     pub list: Vec<Download>,
     client: Option<Client>,
     polling: bool,
+    /// Run one download at a time, so a single item gets the whole
+    /// connection to the server.
+    sequential: bool,
+}
+
+/// Sort key that puts episodes in season then episode order, and tracks in
+/// disc then track order. Items without a number go last.
+fn play_order(item: &Item) -> (i32, i32) {
+    (
+        item.parent_index_number.unwrap_or(i32::MAX),
+        item.index_number.unwrap_or(i32::MAX),
+    )
 }
 
 fn sanitize(name: &str) -> String {
@@ -183,7 +196,7 @@ fn fetch(client: &Client, item: &Item, dir: &Path, progress: &Progress) -> Resul
 }
 
 impl Downloads {
-    pub fn new(dir: PathBuf) -> Self {
+    pub fn new(dir: PathBuf, sequential: bool) -> Self {
         let list = store::downloads()
             .into_iter()
             .filter_map(|(item, path)| {
@@ -207,7 +220,16 @@ impl Downloads {
             list,
             client: None,
             polling: false,
+            sequential,
         }
+    }
+
+    /// Switches between one download at a time and several in parallel.
+    /// Downloads already running are left to finish.
+    pub fn set_sequential(&mut self, sequential: bool, cx: &mut Context<Self>) {
+        self.sequential = sequential;
+        self.pump(cx);
+        cx.notify();
     }
 
     /// Where new downloads are saved. Finished ones stay where they are.
@@ -254,7 +276,10 @@ impl Downloads {
             }
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(children) = children.await {
+            if let Ok(mut children) = children.await {
+                // The queue is worked through front to back, so this is the
+                // order the episodes or tracks are downloaded in.
+                children.sort_by_key(play_order);
                 let _ = this.update(cx, |this, cx| this.enqueue_items(children, cx));
             }
         })
@@ -306,8 +331,9 @@ impl Downloads {
             .iter()
             .filter(|d| d.state == State::Active)
             .count();
+        let limit = if self.sequential { 1 } else { MAX_PARALLEL };
         for download in &mut self.list {
-            if active >= MAX_PARALLEL {
+            if active >= limit {
                 break;
             }
             if download.state != State::Queued {
@@ -367,5 +393,41 @@ impl Downloads {
             })
             .detach();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn episodes_queue_in_season_then_episode_order() {
+        let episode = |season: Option<i32>, number: Option<i32>| Item {
+            parent_index_number: season,
+            index_number: number,
+            ..Item::default()
+        };
+        let mut items = vec![
+            episode(Some(2), Some(1)),
+            episode(Some(1), Some(10)),
+            episode(None, None),
+            episode(Some(1), Some(2)),
+            episode(Some(2), None),
+        ];
+        items.sort_by_key(play_order);
+        let order: Vec<_> = items
+            .iter()
+            .map(|i| (i.parent_index_number, i.index_number))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                (Some(1), Some(2)),
+                (Some(1), Some(10)),
+                (Some(2), Some(1)),
+                (Some(2), None),
+                (None, None),
+            ]
+        );
     }
 }

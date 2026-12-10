@@ -14,6 +14,8 @@ pub struct Config {
     pub device_id: String,
     pub download_dir: Option<PathBuf>,
     pub volume: Option<f64>,
+    /// Download one item at a time instead of several in parallel.
+    pub sequential_downloads: bool,
 }
 
 /// Where the session, settings and download index live.
@@ -58,6 +60,7 @@ impl Config {
             device_id: store::setting("device_id").unwrap_or_default(),
             download_dir: store::setting("download_dir").map(PathBuf::from),
             volume: store::setting("volume").and_then(|v| v.parse().ok()),
+            sequential_downloads: store::setting("sequential_downloads").as_deref() == Some("1"),
         };
         if config.device_id.is_empty() {
             config.device_id = uuid::Uuid::new_v4().to_string();
@@ -79,6 +82,11 @@ impl Config {
     pub fn save_volume(&self) {
         let volume = self.volume.map(|v| v.to_string());
         store::set_setting("volume", volume.as_deref());
+    }
+
+    pub fn save_sequential_downloads(&self) {
+        let value = self.sequential_downloads.then_some("1");
+        store::set_setting("sequential_downloads", value);
     }
 
     /// Persists the chosen download folder, or forgets it for `None`.
