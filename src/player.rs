@@ -160,6 +160,12 @@ fn distinguish(mut labels: Vec<String>, hints: &[Vec<String>]) -> Vec<String> {
     number_duplicates(labels)
 }
 
+/// Sort key that orders labels alphabetically without regard to case, with
+/// "Unknown" after everything that has a name.
+fn sort_key(label: &str) -> (bool, String) {
+    (label.starts_with("Unknown"), label.to_lowercase())
+}
+
 /// Numbers labels that occur more than once: "Spanish (1)", "Spanish (2)".
 fn number_duplicates(labels: Vec<String>) -> Vec<String> {
     let mut total: HashMap<String, usize> = HashMap::new();
@@ -509,10 +515,61 @@ impl Player {
                 selected: flag("selected"),
             });
         }
-        for (track, label) in tracks.iter_mut().zip(distinguish(labels, &details)) {
+        // Alphabetical by language, as a long list is easier to scan that
+        // way than in the file's own order. Tracks without a language go
+        // last, and tracks sharing a label keep the file's order.
+        let mut order: Vec<usize> = (0..tracks.len()).collect();
+        order.sort_by_key(|&index| sort_key(&labels[index]));
+        let pick = |from: &[String]| order.iter().map(|&i| from[i].clone()).collect::<Vec<_>>();
+        let sorted_labels = pick(&labels);
+        let sorted_details: Vec<Vec<String>> = order.iter().map(|&i| details[i].clone()).collect();
+        let mut tracks: Vec<TrackInfo> = {
+            let mut slots: Vec<Option<TrackInfo>> = tracks.into_iter().map(Some).collect();
+            order.iter().filter_map(|&i| slots[i].take()).collect()
+        };
+        for (track, label) in tracks
+            .iter_mut()
+            .zip(distinguish(sorted_labels, &sorted_details))
+        {
             track.label = label;
         }
         tracks
+    }
+
+    /// Prints everything the player reports about each track of one kind,
+    /// for working out why two menu entries look alike.
+    pub fn log_tracks(&self, kind: &str) {
+        let Some(mpv) = &self.mpv else {
+            return;
+        };
+        let count = mpv
+            .get_string("track-list/count")
+            .and_then(|count| count.parse::<usize>().ok())
+            .unwrap_or(0);
+        eprintln!("slap-lipper: {kind} tracks as reported by the player:");
+        for index in 0..count {
+            let field = |name: &str| mpv.get_string(&format!("track-list/{index}/{name}"));
+            if field("type").as_deref() != Some(kind) {
+                continue;
+            }
+            let fields: Vec<String> = [
+                "id",
+                "lang",
+                "title",
+                "codec",
+                "codec-profile",
+                "default",
+                "forced",
+                "hearing-impaired",
+                "visual-impaired",
+                "external",
+                "demux-channel-count",
+            ]
+            .iter()
+            .filter_map(|name| Some(format!("{name}={:?}", field(name)?)))
+            .collect();
+            eprintln!("  {}", fields.join(" "));
+        }
     }
 
     /// Selects a subtitle or audio track by id; `None` turns the kind off.
@@ -704,6 +761,11 @@ mod tests {
             number_duplicates(labels),
             ["English (1)", "German", "English (2)"]
         );
+
+        // Menu order: by name, unnamed tracks last.
+        let mut menu = vec!["Polish", "Unknown", "chinese", "Czech", "Bulgarian"];
+        menu.sort_by_key(|label| sort_key(label));
+        assert_eq!(menu, ["Bulgarian", "chinese", "Czech", "Polish", "Unknown"]);
 
         // Codes outside the short settings list still get names, and
         // "und" is not shown as a language.

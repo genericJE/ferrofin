@@ -35,11 +35,13 @@ const CARD_GAP: f32 = 18.;
 const PAGE_PAD: f32 = 24.;
 const SEEK_PAD: f32 = 16.;
 /// Choices for the preferred audio language: the file's own default, then
-/// every known language.
+/// every known language in alphabetical order.
 static AUDIO_LANGUAGES: LazyLock<Vec<(&'static str, Option<&'static str>)>> = LazyLock::new(|| {
-    let languages = api::LANGUAGES
+    let mut languages: Vec<_> = api::LANGUAGES
         .iter()
-        .map(|language| (language.name, Some(language.code)));
+        .map(|language| (language.name, Some(language.code)))
+        .collect();
+    languages.sort_by_key(|(name, _)| *name);
     std::iter::once(("File default", None))
         .chain(languages)
         .collect()
@@ -2453,6 +2455,13 @@ impl AppView {
                     .take()
                     .is_some_and(|(menu, at)| menu == kind && at.elapsed() < MENU_REOPEN_GUARD);
                 this.track_menu = (!just_closed).then_some(kind);
+                // SLAP_LIPPER_DEBUG_TRACKS=1 prints what the player knows
+                // about the tracks whenever a menu is opened.
+                if this.track_menu.is_some()
+                    && std::env::var_os("SLAP_LIPPER_DEBUG_TRACKS").is_some()
+                {
+                    this.player.read(cx).log_tracks(kind);
+                }
                 cx.notify();
             }))
     }
