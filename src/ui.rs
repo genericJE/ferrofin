@@ -216,39 +216,85 @@ fn poster(item: &Item, client: &Client, width: f32, height: f32, cx: &mut App) -
                 .child(item.name.chars().next().unwrap_or('?').to_string()),
         ),
     };
-    frame
-        .when_some(item.progress(), |frame, fraction| {
-            frame.child(
-                div()
-                    .absolute()
-                    .bottom_0()
-                    .left_0()
-                    .h(px(4.))
-                    .w(relative(fraction))
-                    .bg(rgb(ACCENT)),
-            )
-        })
-        .when(item.played(), |frame| {
-            frame.child(
-                div()
-                    .absolute()
-                    .top_1()
-                    .right_1()
-                    .px_1p5()
-                    .rounded_full()
-                    .bg(rgb(ACCENT))
-                    .text_xs()
-                    .text_color(rgb(0x04121a))
-                    .child("✓"),
-            )
-        })
+    frame.when_some(item.progress(), |frame, fraction| {
+        frame.child(
+            div()
+                .absolute()
+                .bottom_0()
+                .left_0()
+                .h(px(4.))
+                .w(relative(fraction))
+                .bg(rgb(ACCENT)),
+        )
+    })
+}
+
+/// The round mark in a poster's corner that shows, and for films and
+/// episodes toggles, whether the item is watched. On an unwatched item it
+/// is an outline; with `hover_group` it only appears while that group (the
+/// card) is hovered, so grids are not littered with empty circles.
+fn watched_badge(
+    item: &Item,
+    hover_group: Option<SharedString>,
+    cx: &mut Context<AppView>,
+) -> Option<AnyElement> {
+    let played = item.played();
+    let can_toggle = item.is_video();
+    if !played && !can_toggle {
+        return None;
+    }
+    let badge = div()
+        .id(SharedString::from(format!("watched-{}", item.id)))
+        .absolute()
+        .top_1()
+        .right_1()
+        .size(px(22.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .text_xs()
+        .child("✓");
+    let badge = if played {
+        badge.bg(rgb(ACCENT)).text_color(rgb(0x04121a))
+    } else {
+        let outline = badge
+            .bg(rgba(0x000000a0))
+            .border_1()
+            .border_color(rgba(0xffffff70))
+            .text_color(rgba(0xffffffb0));
+        match hover_group {
+            Some(group) => outline
+                .opacity(0.)
+                .group_hover(group, |style| style.opacity(1.)),
+            None => outline,
+        }
+    };
+    if !can_toggle {
+        // A series or season: shown when watched, but not changed here.
+        return Some(badge.into_any_element());
+    }
+    let id = item.id.clone();
+    Some(
+        badge
+            .cursor_pointer()
+            .hover(|style| style.border_color(rgb(ACCENT)))
+            // Toggle without also opening the card underneath.
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                this.set_played(&id, !played, cx)
+            }))
+            .into_any_element(),
+    )
 }
 
 fn card(item: &Item, client: &Client, square: bool, cx: &mut Context<AppView>) -> AnyElement {
     let height = if square { CARD_W } else { CARD_W * 1.5 };
     let target = item.clone();
+    let group = SharedString::from(format!("card-{}", item.id));
     div()
-        .id(SharedString::from(format!("card-{}", item.id)))
+        .id(group.clone())
+        .group(group.clone())
         .w(px(CARD_W))
         .flex_none()
         .flex()
@@ -261,7 +307,9 @@ fn card(item: &Item, client: &Client, square: bool, cx: &mut Context<AppView>) -
                 this.open_item(&target, window, cx)
             }),
         )
-        .child(poster(item, client, CARD_W, height, cx))
+        .child(
+            poster(item, client, CARD_W, height, cx).children(watched_badge(item, Some(group), cx)),
+        )
         .child(div().truncate().child(item.name.clone()))
         .child(
             div()
@@ -1395,13 +1443,11 @@ impl AppView {
         div()
             .flex()
             .gap_5()
-            .child(poster(
-                item,
-                client,
-                180.,
-                if square { 180. } else { 270. },
-                cx,
-            ))
+            .child(
+                poster(item, client, 180., if square { 180. } else { 270. }, cx)
+                    // Always visible here: there is no card to hover.
+                    .children(watched_badge(item, None, cx)),
+            )
             .child(
                 div()
                     .flex_1()
@@ -1454,19 +1500,7 @@ impl AppView {
             .child(play.on_click(cx.listener(move |this, _, window, cx| {
                 this.play(vec![target.clone()], 0, false, window, cx)
             })))
-            .child(self.download_button(&item, false, cx))
-            .child({
-                let (id, played) = (item.id.clone(), item.played());
-                button(
-                    "toggle-played",
-                    if played {
-                        "Mark unwatched"
-                    } else {
-                        "Mark watched"
-                    },
-                )
-                .on_click(cx.listener(move |this, _, _, cx| this.set_played(&id, !played, cx)))
-            });
+            .child(self.download_button(&item, false, cx));
         div()
             .id("detail")
             .size_full()
