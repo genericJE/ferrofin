@@ -1924,6 +1924,47 @@ impl AppView {
             .iter()
             .map(|d| (d.item.clone(), d.state.clone(), d.fraction()))
             .collect();
+        // While something is downloading: the speed, large, with its graph.
+        let graph = downloads.activity().map(|activity| {
+            div()
+                .mb_3()
+                .p_4()
+                .rounded_lg()
+                .bg(rgb(PANEL))
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .items_end()
+                        .gap_3()
+                        .child(div().text_2xl().child(speed_label(activity.speed)))
+                        .child(
+                            div()
+                                .pb_1()
+                                .text_color(rgb(MUTED))
+                                .child(format!("Peak {}", speed_label(activity.peak))),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .pb_1()
+                                .text_color(rgb(MUTED))
+                                .child(progress_label(&activity)),
+                        ),
+                )
+                .child(
+                    div()
+                        .h(px(140.))
+                        .flex()
+                        .items_end()
+                        .gap(px(2.))
+                        .border_b_1()
+                        .border_color(rgb(HOVER))
+                        .children(speed_bars(downloads.speeds())),
+                )
+        });
         let mut column = div()
             .id("downloads")
             .size_full()
@@ -1938,7 +1979,8 @@ impl AppView {
                     .pb_2()
                     .text_color(rgb(MUTED))
                     .child(format!("Saved to {folder}")),
-            );
+            )
+            .children(graph);
         if rows.is_empty() {
             column = column.child(div().text_color(rgb(MUTED)).child(
                 "Nothing downloaded yet. Use the download button on a movie, season or album.",
@@ -2421,34 +2463,14 @@ impl AppView {
     /// is, how fast it comes in, and a bar graph of the speed over the
     /// last minute, newest on the right.
     fn render_download_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        // The Downloads page shows the same thing, larger.
+        if self.showing(&Kind::Downloads, None) {
+            return None;
+        }
         let downloads = self.downloads.read(cx);
         let activity = downloads.activity()?;
-        let speeds = downloads.speeds();
-        // Bars are drawn against the highest speed in view.
-        let scale = speeds.iter().copied().fold(1.0, f64::max);
-        let empty = downloads::HISTORY - speeds.len().min(downloads::HISTORY);
-        let bars: Vec<Div> = std::iter::repeat_n(0.0, empty)
-            .chain(speeds.iter().copied())
-            .map(|speed| {
-                // Even a trickle shows as a sliver; a stall as nothing.
-                let height = if speed > 0.0 {
-                    (speed / scale).max(0.04) as f32
-                } else {
-                    0.0
-                };
-                div().flex_1().h(relative(height)).bg(rgb(ACCENT))
-            })
-            .collect();
-        let megabytes = |bytes: u64| bytes as f64 / 1_048_576.0;
-        let progress = if activity.total > 0 {
-            format!(
-                "{:.0} of {:.0} MB",
-                megabytes(activity.done),
-                megabytes(activity.total)
-            )
-        } else {
-            format!("{:.0} MB", megabytes(activity.done))
-        };
+        let bars = speed_bars(downloads.speeds());
+        let progress = progress_label(&activity);
         Some(
             div()
                 .id("download-banner")
@@ -3021,6 +3043,40 @@ impl AppView {
             )
             .children(self.render_now_playing(cx))
             .into_any_element()
+    }
+}
+
+/// The speed graph: one bar per measurement over the last minute, newest
+/// on the right, drawn against the highest speed in view. The parent
+/// gives the height and lines the bars up along its bottom.
+fn speed_bars(speeds: &std::collections::VecDeque<f64>) -> Vec<Div> {
+    let scale = speeds.iter().copied().fold(1.0, f64::max);
+    let empty = downloads::HISTORY - speeds.len().min(downloads::HISTORY);
+    std::iter::repeat_n(0.0, empty)
+        .chain(speeds.iter().copied())
+        .map(|speed| {
+            // Even a trickle shows as a sliver; a stall as nothing.
+            let height = if speed > 0.0 {
+                (speed / scale).max(0.04) as f32
+            } else {
+                0.0
+            };
+            div().flex_1().h(relative(height)).bg(rgb(ACCENT))
+        })
+        .collect()
+}
+
+/// How much of the running downloads has arrived, as "85 of 160 MB".
+fn progress_label(activity: &downloads::Activity) -> String {
+    let megabytes = |bytes: u64| bytes as f64 / 1_048_576.0;
+    if activity.total > 0 {
+        format!(
+            "{:.0} of {:.0} MB",
+            megabytes(activity.done),
+            megabytes(activity.total)
+        )
+    } else {
+        format!("{:.0} MB", megabytes(activity.done))
     }
 }
 
