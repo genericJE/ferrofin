@@ -1124,10 +1124,6 @@ impl AppView {
                 entry("nav-downloads".into(), downloads_label)
                     .on_click(cx.listener(|this, _, _, cx| this.open_downloads(cx))),
             )
-            .child(
-                entry("nav-settings".into(), "Settings".into())
-                    .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
-            )
             .child(div().flex_1())
             .when(self.syncing, |sidebar| {
                 sidebar.child(
@@ -1146,6 +1142,11 @@ impl AppView {
                     .text_color(rgb(MUTED))
                     .truncate()
                     .child(self.config.username.clone()),
+            )
+            .child(
+                entry("nav-settings".into(), "Settings".into())
+                    .text_color(rgb(MUTED))
+                    .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
             )
             .child(
                 entry("nav-logout".into(), "Sign out".into())
