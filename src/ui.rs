@@ -2,6 +2,7 @@
 //! the now-playing bar and the embedded video player.
 
 use crate::api::{self, Client, Item, Quality, Unauthorized};
+use crate::assets;
 use crate::config::{self, Config};
 use crate::downloads::{Downloads, State};
 use crate::images;
@@ -14,7 +15,7 @@ use gpui::{
     Anchor, AnyElement, App, ClickEvent, Context, Div, Entity, FocusHandle, KeyDownEvent,
     MouseButton, MouseDownEvent, ObjectFit, PathPromptOptions, ScrollEvent, ScrollHandle,
     SharedString, Stateful, Subscription, UniformListScrollHandle, Window, anchored, deferred, div,
-    img, prelude::*, px, relative, rgb, rgba, uniform_list,
+    img, prelude::*, px, relative, rgb, rgba, svg, uniform_list,
 };
 use std::ops::Range;
 use std::path::PathBuf;
@@ -78,6 +79,8 @@ const BITRATES: [(&str, Option<u32>); 19] = [
 ];
 /// How often to check whether an unreachable server is back.
 const PROBE_INTERVAL: Duration = Duration::from_secs(15);
+/// Side length of an icon button; matches the height of a text button.
+const ICON_BUTTON: f32 = 32.;
 const TOGGLE_W: f32 = 40.;
 const TOGGLE_H: f32 = 22.;
 const TOGGLE_PAD: f32 = 3.;
@@ -205,6 +208,28 @@ fn primary(id: impl Into<SharedString>, label: impl Into<SharedString>) -> State
     base_button(id, label, ACCENT, 0x19b5ea)
         .text_color(rgb(0x04121a))
         .font_weight(gpui::FontWeight::SEMIBOLD)
+}
+
+/// A square button showing one of the icons from `assets` instead of a
+/// label. The caller adds `on_click`.
+fn icon_button(id: impl Into<SharedString>, icon: &'static str) -> Stateful<Div> {
+    div()
+        .id(id.into())
+        .size(px(ICON_BUTTON))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_md()
+        .bg(rgb(HOVER))
+        .hover(|style| style.bg(rgb(0x323848)))
+        .cursor_pointer()
+        .child(
+            svg()
+                .path(icon)
+                .size(px(ICON_BUTTON / 2.))
+                .text_color(rgb(TEXT)),
+        )
 }
 
 /// An on/off switch: a pill-shaped track with a knob that sits on the
@@ -2232,6 +2257,7 @@ impl AppView {
     }
 
     fn render_video(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let fullscreen = window.is_fullscreen();
         let viewport = window.viewport_size();
         let scale = window.scale_factor();
         let target = (
@@ -2384,9 +2410,16 @@ impl AppView {
                                 .child(self.track_menu_button("sub", "Subtitles", cx))
                                 .child(self.track_menu_button("audio", "Audio", cx))
                                 .child(
-                                    button("v-full", "Fullscreen")
-                                        .bg(rgba(0xffffff18))
-                                        .on_click(|_, window, _| window.toggle_fullscreen()),
+                                    icon_button(
+                                        "v-full",
+                                        if fullscreen {
+                                            assets::FULLSCREEN_EXIT
+                                        } else {
+                                            assets::FULLSCREEN
+                                        },
+                                    )
+                                    .bg(rgba(0xffffff18))
+                                    .on_click(|_, window, _| window.toggle_fullscreen()),
                                 ),
                         ),
                 );

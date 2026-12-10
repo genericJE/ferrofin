@@ -1,0 +1,36 @@
+//! Icons compiled into the binary, so the app is a single file and needs
+//! no asset folder at run time. gpui's `svg()` element loads them by path
+//! and tints them with the element's text colour.
+
+use gpui::{AssetSource, SharedString};
+use std::borrow::Cow;
+
+pub const FULLSCREEN: &str = "icons/fullscreen.svg";
+pub const FULLSCREEN_EXIT: &str = "icons/fullscreen-exit.svg";
+
+const ICONS: [(&str, &[u8]); 2] = [
+    (FULLSCREEN, include_bytes!("../assets/icons/fullscreen.svg")),
+    (
+        FULLSCREEN_EXIT,
+        include_bytes!("../assets/icons/fullscreen-exit.svg"),
+    ),
+];
+
+pub struct Assets;
+
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
+        Ok(ICONS
+            .iter()
+            .find(|(name, _)| *name == path)
+            .map(|(_, bytes)| Cow::Borrowed(*bytes)))
+    }
+
+    fn list(&self, path: &str) -> anyhow::Result<Vec<SharedString>> {
+        Ok(ICONS
+            .iter()
+            .filter(|(name, _)| name.starts_with(path))
+            .map(|(name, _)| SharedString::from(*name))
+            .collect())
+    }
+}
