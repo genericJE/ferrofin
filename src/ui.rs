@@ -103,6 +103,10 @@ const FONT_DROPDOWN_W: f32 = 230.;
 const DROPDOWN_MAX_H: f32 = 320.;
 /// A click this soon after its own press closed the menu is the same click.
 const MENU_REOPEN_GUARD: Duration = Duration::from_millis(400);
+/// Size of a season's poster in the list of a show's seasons.
+const SEASON_ART: (f32, f32) = (48., 72.);
+/// Size of an episode's still in the list of a season's episodes.
+const EPISODE_ART: (f32, f32) = (112., 63.);
 /// Wide enough for the longest compact download label, "Failed, retry".
 const DOWNLOAD_CELL_W: f32 = 96.;
 /// Upper bound for the software-rendered video frame; larger frames cost
@@ -1713,7 +1717,15 @@ impl AppView {
     }
 
     fn render_header(&self, item: &Item, client: &Client, cx: &mut Context<Self>) -> Div {
-        let square = item.is_square();
+        // Covers are square and posters upright; an episode's picture is
+        // a still from it, in the shape of the screen.
+        let (width, height) = if item.kind == "Episode" {
+            (320., 180.)
+        } else if item.is_square() {
+            (180., 180.)
+        } else {
+            (180., 270.)
+        };
         let mut facts = Vec::new();
         if let Some(year) = item.production_year {
             facts.push(year.to_string());
@@ -1737,7 +1749,7 @@ impl AppView {
             .flex()
             .gap_5()
             .child(
-                poster(item, client, 180., if square { 180. } else { 270. }, cx)
+                poster(item, client, width, height, cx)
                     // Always visible here: there is no card to hover.
                     .children(watched_badge(item, None, cx)),
             )
@@ -1889,6 +1901,11 @@ impl AppView {
             for mut season in seasons {
                 season.series_name.get_or_insert_with(|| item.name.clone());
                 season.series_id.get_or_insert_with(|| item.id.clone());
+                // A season without art of its own shows the show's.
+                if season.series_primary_image_tag.is_none() {
+                    season.series_primary_image_tag = item.image_tags.get("Primary").cloned();
+                }
+                let art = poster(&season, &client, SEASON_ART.0, SEASON_ART.1, cx);
                 let episodes: Vec<&Item> = items
                     .iter()
                     .filter(|episode| episode.season_id.as_deref() == Some(season.id.as_str()))
@@ -1943,6 +1960,7 @@ impl AppView {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.open_item(&season, window, cx)
                         }))
+                        .child(art)
                         .child(div().flex_1().min_w(px(0.)).truncate().child(name))
                         .when(watched, |row| {
                             row.child(div().text_color(rgb(ACCENT)).child("✓"))
@@ -1978,6 +1996,10 @@ impl AppView {
             };
             let toggle_id = child.id.clone();
             let can_toggle = child.is_video();
+            // Episodes show their still; tracks share the album's cover
+            // above and get none.
+            let art = (child.kind == "Episode")
+                .then(|| poster(child, &client, EPISODE_ART.0, EPISODE_ART.1, cx));
             list = list.child(
                 div()
                     .id(SharedString::from(format!("row-{}", child.id)))
@@ -2000,6 +2022,7 @@ impl AppView {
                                 .unwrap_or_default(),
                         ),
                     )
+                    .children(art)
                     .child(
                         div()
                             .flex_1()
