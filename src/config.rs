@@ -22,6 +22,52 @@ pub struct Config {
     pub download_quality: Quality,
     /// Preferred audio language, as a code from `api::LANGUAGES`.
     pub audio_language: Option<String>,
+    /// How text subtitles are drawn.
+    #[serde(skip)]
+    pub subtitle_style: SubtitleStyle,
+}
+
+/// The look of text subtitles. Picture-based subtitles (Blu-ray, DVD) are
+/// images and keep the look they were made with.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SubtitleStyle {
+    /// Font family; `None` for the player's default sans-serif.
+    pub font: Option<String>,
+    /// Text size, in the player's units (relative to a 720-line picture).
+    pub size: f64,
+    /// Colour of the box behind the text, as 0xRRGGBB.
+    pub background: u32,
+    /// 0 hides the box; 100 is solid.
+    pub background_opacity: u8,
+    /// Colour of the line around each letter, as 0xRRGGBB.
+    pub outline: u32,
+    pub outline_size: f64,
+    pub outline_opacity: u8,
+}
+
+impl Default for SubtitleStyle {
+    fn default() -> Self {
+        Self {
+            font: None,
+            size: 38.0,
+            background: 0x000000,
+            background_opacity: 0,
+            outline: 0x000000,
+            outline_size: 1.5,
+            outline_opacity: 100,
+        }
+    }
+}
+
+impl SubtitleStyle {
+    /// Keeps every value inside the range the settings offer.
+    pub fn clamp(&mut self) {
+        self.size = self.size.clamp(12.0, 120.0);
+        self.background_opacity = self.background_opacity.min(100);
+        self.outline_size = self.outline_size.clamp(0.0, 10.0);
+        self.outline_opacity = self.outline_opacity.min(100);
+    }
 }
 
 /// Where the session, settings and download index live.
@@ -72,6 +118,9 @@ impl Config {
                 max_bitrate: store::setting("download_max_bitrate").and_then(|v| v.parse().ok()),
             },
             audio_language: store::setting("audio_language"),
+            subtitle_style: store::setting("subtitle_style")
+                .and_then(|json| serde_json::from_str(&json).ok())
+                .unwrap_or_default(),
         };
         if config.device_id.is_empty() {
             config.device_id = uuid::Uuid::new_v4().to_string();
@@ -93,6 +142,11 @@ impl Config {
     pub fn save_volume(&self) {
         let volume = self.volume.map(|v| v.to_string());
         store::set_setting("volume", volume.as_deref());
+    }
+
+    pub fn save_subtitle_style(&self) {
+        let json = serde_json::to_string(&self.subtitle_style).ok();
+        store::set_setting("subtitle_style", json.as_deref());
     }
 
     pub fn save_audio_language(&self) {

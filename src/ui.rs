@@ -3,7 +3,7 @@
 
 use crate::api::{self, Client, Item, Quality, Unauthorized};
 use crate::assets;
-use crate::config::{self, Config};
+use crate::config::{self, Config, SubtitleStyle};
 use crate::downloads::{Downloads, State};
 use crate::images;
 use crate::input::{FieldEvent, TextField};
@@ -46,6 +46,11 @@ static AUDIO_LANGUAGES: LazyLock<Vec<(&'static str, Option<&'static str>)>> = La
         .chain(languages)
         .collect()
 });
+
+/// Colours offered for the subtitle background and outline.
+const SWATCHES: [u32; 9] = [
+    0x000000, 0xffffff, 0x808080, 0xffe000, 0xff3b30, 0x34c759, 0x0a84ff, 0x00d5ff, 0xff2d92,
+];
 
 /// Choices offered for downloaded video in Settings.
 const RESOLUTIONS: [(&str, Option<u32>); 8] = [
@@ -90,6 +95,8 @@ const TOGGLE_PAD: f32 = 3.;
 /// the video controls.
 const TRACK_MENU_BOTTOM: f32 = 84.;
 const DROPDOWN_W: f32 = 150.;
+/// Font names are longer than the other choices.
+const FONT_DROPDOWN_W: f32 = 230.;
 const DROPDOWN_MAX_H: f32 = 320.;
 /// A click this soon after its own press closed the menu is the same click.
 const MENU_REOPEN_GUARD: Duration = Duration::from_millis(400);
@@ -149,6 +156,8 @@ pub struct AppView {
     stats: Option<Stats>,
     /// A manual connection check (the Retry button) is running.
     checking_connection: bool,
+    /// The fonts offered for subtitles: "Default", then the system's.
+    subtitle_fonts: &'static [(&'static str, Option<&'static str>)],
     /// Which track menu is open in the video player: "sub" or "audio".
     track_menu: Option<&'static str>,
     /// Which dropdown menu is open, by its id.
@@ -408,7 +417,27 @@ impl AppView {
         let player =
             cx.new(|cx| Player::new(config.volume.unwrap_or(100.0), downloads.clone(), cx));
         let audio_language = config.audio_language();
-        player.update(cx, |player, _| player.set_audio_language(audio_language));
+        player.update(cx, |player, _| {
+            player.set_audio_language(audio_language);
+            player.set_subtitle_style(&config.subtitle_style);
+        });
+        // The system's fonts, for the subtitle font setting. Built once
+        // and kept for the life of the app, as the dropdown wants.
+        let subtitle_fonts: &'static [(&'static str, Option<&'static str>)] = {
+            let mut names = cx.text_system().all_font_names();
+            // Names starting with a dot are the system's internal fonts.
+            names.retain(|name| !name.starts_with('.'));
+            names.sort_by_key(|name| name.to_lowercase());
+            names.dedup();
+            let fonts = names.into_iter().map(|name| {
+                let name: &'static str = name.leak();
+                (name, Some(name))
+            });
+            std::iter::once(("Default", None))
+                .chain(fonts)
+                .collect::<Vec<_>>()
+                .leak()
+        };
         downloads.update(cx, |downloads, _| {
             downloads.set_audio_language(audio_language)
         });
@@ -496,6 +525,7 @@ impl AppView {
             stats: None,
             checking_connection: false,
             track_menu: None,
+            subtitle_fonts,
             open_menu: None,
             menu_closed: None,
             body_scroll: ScrollHandle::new(),
@@ -972,6 +1002,77 @@ impl AppView {
         self.downloads
             .update(cx, |downloads, _| downloads.set_audio_language(language));
         cx.notify();
+    }
+
+    /// Changes the subtitle look, keeps it in range, saves it and applies
+    /// it to the player straight away.
+    fn update_subtitle_style(
+        &mut self,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut SubtitleStyle),
+    ) {
+        let style = &mut self.config.subtitle_style;
+        change(style);
+        style.clamp();
+        let style = style.clone();
+        self.config.save_subtitle_style();
+        self.player
+            .update(cx, |player, _| player.set_subtitle_style(&style));
+        cx.notify();
+    }
+
+    /// A value with a button on each side to lower and raise it.
+    fn stepper(
+        &self,
+        id: &'static str,
+        value: String,
+        lower: fn(&mut SubtitleStyle),
+        raise: fn(&mut SubtitleStyle),
+        cx: &mut Context<Self>,
+    ) -> Div {
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .child(
+                button(format!("{id}-lower"), "−").on_click(
+                    cx.listener(move |this, _, _, cx| this.update_subtitle_style(cx, lower)),
+                ),
+            )
+            .child(div().w(px(48.)).flex().justify_center().child(value))
+            .child(
+                button(format!("{id}-raise"), "+").on_click(
+                    cx.listener(move |this, _, _, cx| this.update_subtitle_style(cx, raise)),
+                ),
+            )
+    }
+
+    /// A row of colour dots to choose from; the current one has a ring.
+    fn swatches(
+        &self,
+        id: &'static str,
+        current: u32,
+        pick: fn(&mut SubtitleStyle, u32),
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut row = div().flex().flex_none().items_center().gap_2();
+        for colour in SWATCHES {
+            row = row.child(
+                div()
+                    .id(SharedString::from(format!("{id}-{colour:06x}")))
+                    .size(px(22.))
+                    .rounded_full()
+                    .bg(rgb(colour))
+                    .border_2()
+                    .border_color(rgb(if colour == current { ACCENT } else { 0x3a4050 }))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.update_subtitle_style(cx, |style| pick(style, colour))
+                    })),
+            );
+        }
+        row
     }
 
     fn set_download_quality(&mut self, quality: Quality, cx: &mut Context<Self>) {
@@ -1884,6 +1985,7 @@ impl AppView {
         options: &'static [(&'static str, T)],
         current: T,
         on_pick: fn(&mut Self, T, &mut Context<Self>),
+        width: f32,
         cx: &mut Context<Self>,
     ) -> Div {
         let label = options
@@ -1894,7 +1996,7 @@ impl AppView {
 
         // `button` already adds the label; the arrow goes at the far end.
         let trigger = button(id, label)
-            .w(px(DROPDOWN_W))
+            .w(px(width))
             .flex()
             .justify_between()
             .child(div().text_color(rgb(MUTED)).child("▾"))
@@ -1915,7 +2017,7 @@ impl AppView {
         }
         let mut menu = div()
             .id(SharedString::from(format!("{id}-menu")))
-            .w(px(DROPDOWN_W))
+            .w(px(width))
             // Long lists scroll inside the menu instead of running off
             // the window.
             .max_h(px(DROPDOWN_MAX_H))
@@ -2005,11 +2107,82 @@ impl AppView {
         let custom_dir = self.config.download_dir.is_some();
         let sequential = self.config.sequential_downloads;
         let quality = self.config.download_quality;
+        let style = self.config.subtitle_style.clone();
+        // The dropdown compares against its own static names.
+        let current_font = style.font.as_deref().and_then(|font| {
+            self.subtitle_fonts
+                .iter()
+                .find_map(|(name, _)| (*name == font).then_some(*name))
+        });
+        let fonts = self.dropdown(
+            "subtitle-font",
+            self.subtitle_fonts,
+            current_font,
+            |this, font, cx| {
+                this.update_subtitle_style(cx, |style| style.font = font.map(String::from))
+            },
+            FONT_DROPDOWN_W,
+            cx,
+        );
+        let subtitles = section("Subtitles")
+            .child(row("Font", String::new()).child(fonts))
+            .child(row("Size", String::new()).child(self.stepper(
+                "subtitle-size",
+                format!("{:.0}", style.size),
+                |style| style.size -= 2.0,
+                |style| style.size += 2.0,
+                cx,
+            )))
+            .child(row("Background", String::new()).child(self.swatches(
+                "subtitle-background",
+                style.background,
+                |style, colour| style.background = colour,
+                cx,
+            )))
+            .child(row("Background opacity", String::new()).child(self.stepper(
+                "subtitle-background-opacity",
+                format!("{}%", style.background_opacity),
+                |style| style.background_opacity = style.background_opacity.saturating_sub(10),
+                |style| style.background_opacity += 10,
+                cx,
+            )))
+            .child(row("Outline", String::new()).child(self.swatches(
+                "subtitle-outline",
+                style.outline,
+                |style, colour| style.outline = colour,
+                cx,
+            )))
+            .child(row("Outline thickness", String::new()).child(self.stepper(
+                "subtitle-outline-size",
+                format!("{:.1}", style.outline_size),
+                |style| style.outline_size -= 0.5,
+                |style| style.outline_size += 0.5,
+                cx,
+            )))
+            .child(row("Outline opacity", String::new()).child(self.stepper(
+                "subtitle-outline-opacity",
+                format!("{}%", style.outline_opacity),
+                |style| style.outline_opacity = style.outline_opacity.saturating_sub(10),
+                |style| style.outline_opacity += 10,
+                cx,
+            )))
+            .when(style != SubtitleStyle::default(), |section| {
+                section.child(div().flex().justify_end().child(
+                    button("subtitle-reset", "Reset to defaults").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.update_subtitle_style(cx, |style| {
+                                *style = SubtitleStyle::default()
+                            })
+                        },
+                    )),
+                ))
+            });
         let audio_languages = self.dropdown(
             "audio-language",
             &AUDIO_LANGUAGES,
             self.config.audio_language().map(|language| language.code),
             |this, code, cx| this.set_audio_language(code, cx),
+            DROPDOWN_W,
             cx,
         );
         let resolutions = self.dropdown(
@@ -2023,6 +2196,7 @@ impl AppView {
                 };
                 this.set_download_quality(quality, cx)
             },
+            DROPDOWN_W,
             cx,
         );
         let bitrates = self.dropdown(
@@ -2036,6 +2210,7 @@ impl AppView {
                 };
                 this.set_download_quality(quality, cx)
             },
+            DROPDOWN_W,
             cx,
         );
         let download_dir = self.config.download_dir().to_string_lossy().into_owned();
@@ -2101,6 +2276,7 @@ impl AppView {
                                 ))),
                         ),
                     )
+                    .child(subtitles)
                     .child(
                         section("Downloads")
                             .child(

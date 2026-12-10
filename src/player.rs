@@ -3,6 +3,7 @@
 //! UI paints as ordinary gpui images.
 
 use crate::api::{self, Client, Item, Language};
+use crate::config::SubtitleStyle;
 use crate::downloads::Downloads;
 use crate::languages;
 use crate::library;
@@ -19,6 +20,39 @@ pub struct Track {
     pub item: Item,
     /// Where to stream the item from when there is no downloaded copy.
     pub stream: String,
+}
+
+/// Sets the look of text subtitles on a player instance.
+fn apply_subtitle_style(mpv: &Mpv, style: &SubtitleStyle) {
+    mpv.set("sub-font", style.font.as_deref().unwrap_or("sans-serif"));
+    mpv.set("sub-font-size", &style.size.to_string());
+    mpv.set("sub-outline-size", &style.outline_size.to_string());
+    mpv.set(
+        "sub-outline-color",
+        &argb(style.outline, style.outline_opacity),
+    );
+    // The player only draws a box behind the text in its
+    // "background-box" mode; otherwise that colour would be a shadow.
+    if style.background_opacity > 0 {
+        mpv.set("sub-border-style", "background-box");
+        mpv.set(
+            "sub-back-color",
+            &argb(style.background, style.background_opacity),
+        );
+    } else {
+        mpv.set("sub-border-style", "outline-and-shadow");
+        mpv.set("sub-back-color", "#00000000");
+    }
+    mpv.set("sub-shadow-offset", "0");
+}
+
+/// A colour in the player's "#AARRGGBB" form, from 0xRRGGBB and an
+/// opacity in percent.
+fn argb(rgb: u32, opacity: u8) -> String {
+    // Whole-number rounding: 50% is 128, not 127 from a float that falls
+    // just short of a half.
+    let alpha = (u32::from(opacity.min(100)) * 255 + 50) / 100;
+    format!("#{alpha:02X}{:06X}", rgb & 0xFF_FFFF)
 }
 
 /// What the player reports about one track, as far as labelling goes.
@@ -442,6 +476,14 @@ impl Player {
         }
     }
 
+    /// Applies the look of text subtitles. Takes effect at once, also on
+    /// a subtitle that is on screen.
+    pub fn set_subtitle_style(&mut self, style: &SubtitleStyle) {
+        if let Some(mpv) = &self.mpv {
+            apply_subtitle_style(mpv, style);
+        }
+    }
+
     /// Which audio track to pick when a file has several. `None` leaves
     /// the choice to the file's own default.
     pub fn set_audio_language(&mut self, language: Option<&Language>) {
@@ -699,6 +741,14 @@ mod tests {
             channels: Some(channels),
             ..RawTrack::default()
         }
+    }
+
+    #[test]
+    fn colours_in_the_players_format() {
+        assert_eq!(argb(0x000000, 100), "#FF000000");
+        assert_eq!(argb(0xffe000, 50), "#80FFE000");
+        assert_eq!(argb(0x0a84ff, 0), "#000A84FF");
+        assert_eq!(argb(0xffffff, 200), "#FFFFFFFF");
     }
 
     #[test]
