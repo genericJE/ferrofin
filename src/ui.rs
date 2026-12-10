@@ -32,6 +32,8 @@ const CARD_W: f32 = 150.;
 const CARD_GAP: f32 = 18.;
 const PAGE_PAD: f32 = 24.;
 const SEEK_PAD: f32 = 16.;
+/// Wide enough for the longest compact download label, "Failed, retry".
+const DOWNLOAD_CELL_W: f32 = 96.;
 /// Upper bound for the software-rendered video frame; larger frames cost
 /// CPU time for scaling and upload without looking much better.
 const MAX_VIDEO: (f32, f32) = (1920., 1200.);
@@ -967,6 +969,17 @@ impl AppView {
             .into_any_element()
     }
 
+    /// The compact download button in a fixed-width, right-aligned cell
+    /// that fits its widest label.
+    fn download_cell(&self, item: &Item, cx: &mut Context<Self>) -> Div {
+        div()
+            .w(px(DOWNLOAD_CELL_W))
+            .flex_none()
+            .flex()
+            .justify_end()
+            .child(self.download_button(item, true, cx))
+    }
+
     fn render_login(&mut self, cx: &mut Context<Self>) -> AnyElement {
         div()
             .size_full()
@@ -1376,14 +1389,28 @@ impl AppView {
                             .truncate()
                             .child(child.name.clone()),
                     )
-                    .child(div().text_color(rgb(ACCENT)).child(state))
+                    // The columns right of the name have fixed widths, so the
+                    // runtime stays put when the watched mark or the download
+                    // button's label changes.
+                    .child(
+                        div()
+                            .w(px(44.))
+                            .flex_none()
+                            .flex()
+                            .justify_end()
+                            .text_color(rgb(ACCENT))
+                            .child(state),
+                    )
                     .child(
                         div()
                             .w(px(56.))
+                            .flex_none()
+                            .flex()
+                            .justify_end()
                             .text_color(rgb(MUTED))
                             .child(child.runtime_secs().map(clock).unwrap_or_default()),
                     )
-                    .child(self.download_button(child, true, cx)),
+                    .child(self.download_cell(child, cx)),
             );
         }
         column.child(list).into_any_element()
@@ -1474,14 +1501,21 @@ impl AppView {
                                 ),
                         )
                     })
+                    // Same idea as on the episode rows: a minimum width that
+                    // fits "Queued", so the progress bar does not jump as
+                    // the status changes. Only an error message is wider.
                     .child(
                         div()
+                            .min_w(px(56.))
                             .max_w(px(260.))
+                            .flex_none()
+                            .flex()
+                            .justify_end()
                             .truncate()
                             .text_color(rgb(if done { ACCENT } else { MUTED }))
                             .child(status),
                     )
-                    .child(self.download_button(&item, true, cx)),
+                    .child(self.download_cell(&item, cx)),
             );
         }
         column.into_any_element()
