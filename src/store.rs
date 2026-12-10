@@ -50,6 +50,9 @@ struct Download {
     added: u64,
     item: String,
     path: String,
+    /// Files saved next to the media file, such as subtitles.
+    #[serde(default)]
+    extras: Vec<String>,
 }
 
 /// An item as saved for offline browsing, with what the store needs to
@@ -165,8 +168,8 @@ pub fn set_session(session: &Session) {
     }
 }
 
-/// Finished downloads as (item JSON, file path), oldest first.
-pub fn downloads() -> Vec<(String, String)> {
+/// Finished downloads as (item JSON, file path, extra files), oldest first.
+pub fn downloads() -> Vec<(String, String, Vec<String>)> {
     let mut downloads: Vec<Download> = read(|txn| {
         let table = txn.open_table(DOWNLOADS)?;
         let mut out = Vec::new();
@@ -180,11 +183,11 @@ pub fn downloads() -> Vec<(String, String)> {
     downloads.sort_by_key(|download| download.added);
     downloads
         .into_iter()
-        .map(|download| (download.item, download.path))
+        .map(|download| (download.item, download.path, download.extras))
         .collect()
 }
 
-pub fn put_download(item_id: &str, item_json: &str, path: &str) {
+pub fn put_download(item_id: &str, item_json: &str, path: &str, extras: &[String]) {
     let download = Download {
         added: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -192,6 +195,7 @@ pub fn put_download(item_id: &str, item_json: &str, path: &str) {
             .unwrap_or(0),
         item: item_json.to_string(),
         path: path.to_string(),
+        extras: extras.to_vec(),
     };
     if let Ok(json) = serde_json::to_string(&download) {
         put(DOWNLOADS, item_id, Some(&json));

@@ -160,7 +160,7 @@ fn migrate_json_files() {
         if let Ok(saved) = serde_json::from_slice::<Vec<Saved>>(&bytes) {
             for entry in saved {
                 if let Ok(json) = serde_json::to_string(&entry.item) {
-                    store::put_download(&entry.item.id, &json, &entry.path.to_string_lossy());
+                    store::put_download(&entry.item.id, &json, &entry.path.to_string_lossy(), &[]);
                 }
             }
         }

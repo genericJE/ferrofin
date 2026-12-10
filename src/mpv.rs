@@ -49,6 +49,9 @@ impl Mpv {
                 ("audio-display", "no"),
                 ("keep-open", "no"),
                 ("cache", "yes"),
+                // Pick up subtitle files saved next to a downloaded video,
+                // including several per language (`Film.eng.2.srt`).
+                ("sub-auto", "fuzzy"),
                 // Give up on an unreachable stream quickly instead of
                 // mpv's default of a minute.
                 ("network-timeout", "15"),

@@ -146,6 +146,30 @@ impl Item {
     }
 }
 
+/// One track inside a media file: video, audio or subtitle.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct MediaStream {
+    pub index: i32,
+    /// "Video", "Audio", "Subtitle", ...
+    #[serde(rename = "Type")]
+    pub kind: String,
+    pub language: Option<String>,
+    pub codec: Option<String>,
+    pub is_forced: bool,
+    /// Stored as its own file on the server, not inside the media file.
+    pub is_external: bool,
+    /// Text-based, so it can be delivered as SRT or ASS. Picture-based
+    /// subtitles (PGS, VobSub) cannot.
+    pub is_text_subtitle_stream: bool,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "PascalCase")]
+struct StreamsResponse {
+    media_streams: Vec<MediaStream>,
+}
+
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "PascalCase")]
 struct ItemsResponse {
@@ -565,6 +589,36 @@ impl Client {
             "{}/Items/{id}/Images/Primary?fillWidth={width}&quality=90&tag={tag}",
             self.base
         ))
+    }
+
+    /// The tracks inside an item's media file.
+    pub fn media_streams(&self, item_id: &str) -> Result<Vec<MediaStream>> {
+        let fields = ("Fields", "MediaStreams");
+        let legacy: Result<StreamsResponse> = self.get(
+            &format!("/Users/{}/Items/{item_id}", self.user_id),
+            &[fields],
+        );
+        let response = match legacy {
+            Ok(response) => response,
+            Err(error) if error.is::<Unreachable>() || error.is::<Unauthorized>() => {
+                return Err(error);
+            }
+            // Newer servers serve single items from this path instead.
+            Err(_) => self.get(
+                &format!("/Items/{item_id}"),
+                &[("userId", &self.user_id), fields],
+            )?,
+        };
+        Ok(response.media_streams)
+    }
+
+    /// A request for one subtitle track of a video, converted by the
+    /// server to `format` ("srt" or "ass").
+    pub fn subtitle_request(&self, item_id: &str, index: i32, format: &str) -> ureq::Request {
+        self.request(
+            "GET",
+            &format!("/Videos/{item_id}/{item_id}/Subtitles/{index}/Stream.{format}"),
+        )
     }
 
     /// A request for a server-side transcode of a video to H.264 and AAC in

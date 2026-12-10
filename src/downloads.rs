@@ -4,6 +4,7 @@ use crate::api::{Client, Item, Quality};
 use crate::store;
 use anyhow::{Result, anyhow, bail};
 use gpui::{AppContext, Context};
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -33,6 +34,8 @@ pub enum State {
 pub struct Download {
     pub item: Item,
     pub path: Option<PathBuf>,
+    /// Subtitle files saved next to the media file.
+    pub extras: Vec<PathBuf>,
     pub state: State,
     pub progress: Arc<Progress>,
 }
@@ -153,13 +156,92 @@ fn extension(disposition: Option<&str>, item: &Item) -> String {
         .unwrap_or_else(|| "bin".into())
 }
 
+/// What a finished download left on disk.
+struct Fetched {
+    path: PathBuf,
+    extras: Vec<PathBuf>,
+}
+
+/// Saves a video's subtitle tracks as files next to it, named so that the
+/// player picks them up (`Film.eng.srt`). A converted download contains no
+/// subtitles, so `all` fetches every text track; an original file already
+/// has its embedded ones, so only tracks the server keeps as separate
+/// files are fetched. Failures are skipped: subtitles are a bonus and
+/// must not fail the download.
+fn fetch_subtitles(
+    client: &Client,
+    item: &Item,
+    video: &Path,
+    all: bool,
+    progress: &Progress,
+) -> Vec<PathBuf> {
+    let Ok(streams) = client.media_streams(&item.id) else {
+        return Vec::new();
+    };
+    let stem = video.with_extension("").to_string_lossy().into_owned();
+    let mut saved = Vec::new();
+    let mut used = HashSet::new();
+    for stream in streams {
+        if progress.cancel.load(Relaxed) {
+            break;
+        }
+        let wanted = stream.kind == "Subtitle"
+            && stream.is_text_subtitle_stream
+            && (all || stream.is_external);
+        if !wanted {
+            continue;
+        }
+        // Keep styled subtitles styled; everything else becomes SRT.
+        let format = match stream.codec.as_deref() {
+            Some("ass" | "ssa") => "ass",
+            _ => "srt",
+        };
+        let language: String = stream
+            .language
+            .as_deref()
+            .unwrap_or("und")
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .collect();
+        let mut label = if language.is_empty() {
+            "und".to_string()
+        } else {
+            language
+        };
+        if stream.is_forced {
+            label.push_str(".forced");
+        }
+        // Two tracks in the same language must not overwrite each other.
+        if !used.insert(label.clone()) {
+            label = format!("{label}.{}", stream.index);
+        }
+        let path = PathBuf::from(format!("{stem}.{label}.{format}"));
+
+        let Ok(response) = client
+            .subtitle_request(&item.id, stream.index, format)
+            .call()
+        else {
+            continue;
+        };
+        let mut text = Vec::new();
+        let read = response
+            .into_reader()
+            .take(32 * 1024 * 1024)
+            .read_to_end(&mut text);
+        if read.is_ok() && !text.is_empty() && std::fs::write(&path, text).is_ok() {
+            saved.push(path);
+        }
+    }
+    saved
+}
+
 fn fetch(
     client: &Client,
     item: &Item,
     dir: &Path,
     progress: &Progress,
     quality: Quality,
-) -> Result<PathBuf> {
+) -> Result<Fetched> {
     // Video with a quality limit is transcoded by the server; everything
     // else, music included, is the original file.
     let transcode = item.is_video() && !quality.is_original();
@@ -226,7 +308,12 @@ fn fetch(
     match result {
         Ok(()) => {
             std::fs::rename(&partial, &path)?;
-            Ok(path)
+            let extras = if item.is_video() {
+                fetch_subtitles(client, item, &path, transcode, progress)
+            } else {
+                Vec::new()
+            };
+            Ok(Fetched { path, extras })
         }
         Err(error) => {
             let _ = std::fs::remove_file(&partial);
@@ -239,7 +326,7 @@ impl Downloads {
     pub fn new(dir: PathBuf, sequential: bool, quality: Quality) -> Self {
         let list = store::downloads()
             .into_iter()
-            .filter_map(|(item, path)| {
+            .filter_map(|(item, path, extras)| {
                 let item: Item = serde_json::from_str(&item).ok()?;
                 let path = PathBuf::from(path);
                 // Files deleted outside the app drop out of the list.
@@ -249,6 +336,7 @@ impl Downloads {
                 }
                 Some(Download {
                     item,
+                    extras: extras.into_iter().map(PathBuf::from).collect(),
                     path: Some(path),
                     state: State::Done,
                     progress: Arc::default(),
@@ -343,6 +431,7 @@ impl Downloads {
             }
             self.list.push(Download {
                 item,
+                extras: Vec::new(),
                 path: None,
                 state: State::Queued,
                 progress: Arc::default(),
@@ -361,6 +450,9 @@ impl Downloads {
                 && let Some(path) = download.path
             {
                 let _ = std::fs::remove_file(path);
+                for extra in download.extras {
+                    let _ = std::fs::remove_file(extra);
+                }
             }
             store::delete_download(item_id);
             self.pump(cx);
@@ -402,10 +494,20 @@ impl Downloads {
                 let _ = this.update(cx, |this, cx| {
                     if let Some(download) = this.list.iter_mut().find(|d| d.item.id == id) {
                         match result {
-                            Ok(path) => {
+                            Ok(Fetched { path, extras }) => {
                                 if let Ok(json) = serde_json::to_string(&download.item) {
-                                    store::put_download(&id, &json, &path.to_string_lossy());
+                                    let extras: Vec<String> = extras
+                                        .iter()
+                                        .map(|extra| extra.to_string_lossy().into_owned())
+                                        .collect();
+                                    store::put_download(
+                                        &id,
+                                        &json,
+                                        &path.to_string_lossy(),
+                                        &extras,
+                                    );
                                 }
+                                download.extras = extras;
                                 download.path = Some(path);
                                 download.state = State::Done;
                             }
