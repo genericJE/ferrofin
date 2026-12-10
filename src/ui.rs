@@ -729,7 +729,7 @@ impl AppView {
             library::flush_pending(&client);
             if force || library::sync_due() {
                 if let Err(error) = library::sync(&client) {
-                    eprintln!("slap-lipper: library sync stopped: {error}");
+                    eprintln!("ferrofin: library sync stopped: {error}");
                 }
             }
         });
@@ -3015,10 +3015,9 @@ impl AppView {
                     .take()
                     .is_some_and(|(menu, at)| menu == kind && at.elapsed() < MENU_REOPEN_GUARD);
                 this.track_menu = (!just_closed).then_some(kind);
-                // SLAP_LIPPER_DEBUG_TRACKS=1 prints what the player knows
+                // FERROFIN_DEBUG_TRACKS=1 prints what the player knows
                 // about the tracks whenever a menu is opened.
-                if this.track_menu.is_some()
-                    && std::env::var_os("SLAP_LIPPER_DEBUG_TRACKS").is_some()
+                if this.track_menu.is_some() && std::env::var_os("FERROFIN_DEBUG_TRACKS").is_some()
                 {
                     this.player.read(cx).log_tracks(kind);
                 }

@@ -73,8 +73,8 @@ impl SubtitleStyle {
 
 /// Where the session, settings and download index live.
 pub fn data_dir() -> PathBuf {
-    // SLAP_LIPPER_CONFIG_DIR overrides the location, e.g. for a second profile.
-    let dir = std::env::var_os("SLAP_LIPPER_CONFIG_DIR")
+    // FERROFIN_CONFIG_DIR overrides the location, e.g. for a second profile.
+    let dir = std::env::var_os("FERROFIN_CONFIG_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             dirs::config_dir()
@@ -93,7 +93,7 @@ pub fn data_dir() -> PathBuf {
 
 /// Where re-downloadable files such as posters are kept.
 pub fn cache_dir() -> PathBuf {
-    if std::env::var_os("SLAP_LIPPER_CONFIG_DIR").is_some() {
+    if std::env::var_os("FERROFIN_CONFIG_DIR").is_some() {
         return data_dir().join("cache");
     }
     dirs::cache_dir()

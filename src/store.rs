@@ -101,7 +101,7 @@ fn db() -> Option<&'static Database> {
     STORE
         .get_or_init(|| {
             open()
-                .map_err(|error| eprintln!("slap-lipper: cannot open the database: {error}"))
+                .map_err(|error| eprintln!("ferrofin: cannot open the database: {error}"))
                 .ok()
         })
         .as_ref()
@@ -117,7 +117,7 @@ fn write(work: impl FnOnce(&WriteTransaction) -> Result<(), redb::Error>) {
         Ok::<(), redb::Error>(())
     })();
     if let Err(error) = result {
-        eprintln!("slap-lipper: database write failed: {error}");
+        eprintln!("ferrofin: database write failed: {error}");
     }
 }
 
@@ -127,7 +127,7 @@ fn read<T: Default>(work: impl FnOnce(&redb::ReadTransaction) -> Result<T, redb:
     };
     let result = (|| work(&db.begin_read()?))();
     result.unwrap_or_else(|error| {
-        eprintln!("slap-lipper: database read failed: {error}");
+        eprintln!("ferrofin: database read failed: {error}");
         T::default()
     })
 }
@@ -530,9 +530,9 @@ mod tests {
 
     #[test]
     fn items_round_trip() {
-        let dir = std::env::temp_dir().join(format!("slap-lipper-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ferrofin-test-{}", std::process::id()));
         // SAFETY: set before the store is first opened; this is the only test.
-        unsafe { std::env::set_var("SLAP_LIPPER_CONFIG_DIR", &dir) };
+        unsafe { std::env::set_var("FERROFIN_CONFIG_DIR", &dir) };
 
         let movies = [item("m1", "Movie", "Alpha"), item("m2", "Movie", "Beta")];
         put_items(

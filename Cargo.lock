@@ -1314,6 +1314,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrofin"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "dirs 7.0.0",
+ "gpui",
+ "gpui_platform",
+ "image",
+ "libmpv2-sys",
+ "redb",
+ "serde",
+ "serde_json",
+ "smallvec",
+ "ureq",
+ "uuid",
+]
+
+[[package]]
 name = "filedescriptor"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4461,24 +4479,6 @@ name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
-
-[[package]]
-name = "slap-lipper"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "dirs 7.0.0",
- "gpui",
- "gpui_platform",
- "image",
- "libmpv2-sys",
- "redb",
- "serde",
- "serde_json",
- "smallvec",
- "ureq",
- "uuid",
-]
 
 [[package]]
 name = "slotmap"

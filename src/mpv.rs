@@ -56,7 +56,7 @@ impl Mpv {
                 // mpv's default of a minute.
                 ("network-timeout", "15"),
                 ("demuxer-max-bytes", "200MiB"),
-                ("audio-client-name", "slap-lipper"),
+                ("audio-client-name", "Ferrofin"),
             ] {
                 mpv_set_option_string(handle, cstring(name).as_ptr(), cstring(value).as_ptr());
             }

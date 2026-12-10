@@ -495,7 +495,7 @@ impl Client {
     pub fn auth_header(&self) -> String {
         let device = std::env::consts::OS;
         let mut header = format!(
-            "MediaBrowser Client=\"slap-lipper\", Device=\"{device}\", DeviceId=\"{}\", Version=\"{}\"",
+            "MediaBrowser Client=\"Ferrofin\", Device=\"{device}\", DeviceId=\"{}\", Version=\"{}\"",
             self.device_id,
             env!("CARGO_PKG_VERSION")
         );

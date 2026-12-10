@@ -590,7 +590,7 @@ impl Player {
             .get_string("track-list/count")
             .and_then(|count| count.parse::<usize>().ok())
             .unwrap_or(0);
-        eprintln!("slap-lipper: {kind} tracks as reported by the player:");
+        eprintln!("ferrofin: {kind} tracks as reported by the player:");
         for index in 0..count {
             let field = |name: &str| mpv.get_string(&format!("track-list/{index}/{name}"));
             if field("type").as_deref() != Some(kind) {
