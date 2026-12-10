@@ -1,5 +1,5 @@
 //! Local persistence in an embedded redb key-value store
-//! (`slap-lipper.redb`): the Jellyfin session, settings, the index of
+//! (`ferrofin.redb`): the Jellyfin session, settings, the index of
 //! finished downloads and the library metadata saved for offline browsing.
 //!
 //! redb keeps keys sorted, so "all episodes of a series, in order" is a
@@ -71,7 +71,12 @@ static STORE: OnceLock<Option<Database>> = OnceLock::new();
 
 fn open() -> Result<Database, redb::Error> {
     let dir = data_dir();
-    let path = dir.join("slap-lipper.redb");
+    let path = dir.join("ferrofin.redb");
+    // The file's name from before the project was renamed.
+    let old = dir.join("slap-lipper.redb");
+    if !path.exists() && old.exists() {
+        let _ = std::fs::rename(&old, &path);
+    }
     let fresh = !path.exists();
     let db = Database::create(&path)?;
     // The file holds the access token: owner-only.

@@ -71,16 +71,26 @@ impl SubtitleStyle {
     }
 }
 
+const NAME: &str = "ferrofin";
+/// What the project was called before; its folders are taken over.
+const OLD_NAME: &str = "slap-lipper";
+
+/// `base/ferrofin`, which is the old name's folder renamed if only that exists.
+fn named(base: PathBuf) -> PathBuf {
+    let dir = base.join(NAME);
+    let old = base.join(OLD_NAME);
+    if !dir.exists() && old.exists() {
+        let _ = std::fs::rename(&old, &dir);
+    }
+    dir
+}
+
 /// Where the session, settings and download index live.
 pub fn data_dir() -> PathBuf {
     // FERROFIN_CONFIG_DIR overrides the location, e.g. for a second profile.
     let dir = std::env::var_os("FERROFIN_CONFIG_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            dirs::config_dir()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join("slap-lipper")
-        });
+        .unwrap_or_else(|| named(dirs::config_dir().unwrap_or_else(|| PathBuf::from("."))));
     let _ = std::fs::create_dir_all(&dir);
     // The database and its write-ahead log hold the access token.
     #[cfg(unix)]
@@ -96,9 +106,7 @@ pub fn cache_dir() -> PathBuf {
     if std::env::var_os("FERROFIN_CONFIG_DIR").is_some() {
         return data_dir().join("cache");
     }
-    dirs::cache_dir()
-        .unwrap_or_else(data_dir)
-        .join("slap-lipper")
+    named(dirs::cache_dir().unwrap_or_else(data_dir))
 }
 
 impl Config {
@@ -176,10 +184,18 @@ impl Config {
 
     pub fn download_dir(&self) -> PathBuf {
         self.download_dir.clone().unwrap_or_else(|| {
-            dirs::download_dir()
+            let base = dirs::download_dir()
                 .or_else(dirs::home_dir)
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join("slap-lipper")
+                .unwrap_or_else(|| PathBuf::from("."));
+            // Saved files are recorded by their full path, so a folder
+            // from before the rename stays where it is.
+            let old = base.join(OLD_NAME);
+            let dir = base.join(NAME);
+            if old.exists() && !dir.exists() {
+                old
+            } else {
+                dir
+            }
         })
     }
 
@@ -226,5 +242,29 @@ fn migrate_json_files() {
             }
         }
         let _ = std::fs::remove_file(&downloads_path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_of_the_old_name_is_taken_over() {
+        let base = std::env::temp_dir().join(format!("ferrofin-named-{}", std::process::id()));
+        let old = base.join(OLD_NAME);
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("kept"), "x").unwrap();
+
+        let dir = named(base.clone());
+        assert_eq!(dir, base.join(NAME));
+        assert!(dir.join("kept").exists());
+        assert!(!old.exists());
+
+        // A folder of the new name is never replaced by an old one.
+        std::fs::create_dir_all(&old).unwrap();
+        assert_eq!(named(base.clone()), dir);
+        assert!(dir.join("kept").exists());
+        let _ = std::fs::remove_dir_all(base);
     }
 }
