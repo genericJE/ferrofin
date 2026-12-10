@@ -1227,6 +1227,21 @@ impl AppView {
         cx.notify();
     }
 
+    /// How much of a set of episodes or tracks is downloaded.
+    fn saved<'a>(&self, items: impl Iterator<Item = &'a Item>, cx: &App) -> Saved {
+        let downloads = self.downloads.read(cx);
+        let mut have = Saved::default();
+        for item in items {
+            have.total += 1;
+            match downloads.get(&item.id).map(|download| &download.state) {
+                Some(State::Done) => have.saved += 1,
+                Some(State::Active | State::Queued) => have.waiting += 1,
+                _ => {}
+            }
+        }
+        have
+    }
+
     /// Goes up from an episode to its season, or from either to the show.
     /// If that page is already open further down, returns to it instead
     /// of opening it a second time.
@@ -1827,16 +1842,30 @@ impl AppView {
                 move |this, _, window, cx| this.play(all.clone(), start, false, window, cx),
             )))
             .child(
-                button(
-                    "download-all",
-                    if is_series {
-                        "⬇  Download series"
+                button("download-all", {
+                    let what = if is_series {
+                        "series"
                     } else if is_season {
-                        "⬇  Download season"
+                        "season"
                     } else {
-                        "⬇  Download album"
-                    },
-                )
+                        "album"
+                    };
+                    // What the button would still fetch: nothing, the
+                    // rest, or all of it.
+                    let have = self.saved(items.iter(), cx);
+                    match have {
+                        Saved { saved, total, .. } if total > 0 && saved == total => {
+                            "✓  Saved".to_string()
+                        }
+                        Saved { waiting, .. } if waiting > 0 => {
+                            format!("Downloading  ·  {}", have.label())
+                        }
+                        Saved { saved, .. } if saved > 0 => {
+                            format!("⬇  Download the rest  ·  {} saved", have.label())
+                        }
+                        _ => format!("⬇  Download {what}"),
+                    }
+                })
                 .on_click(move |_, _, cx| {
                     downloads.update(cx, |downloads, cx| downloads.enqueue(&whole, cx))
                 }),
@@ -1872,31 +1901,32 @@ impl AppView {
                 let name = season.name.clone();
                 // The season's download button: an arrow until its episodes
                 // are queued, then how many are saved, then "Saved".
-                let (mut saved, mut waiting) = (0, 0);
-                for episode in &episodes {
-                    match self.downloads.read(cx).get(&episode.id).map(|d| &d.state) {
-                        Some(State::Done) => saved += 1,
-                        Some(State::Active | State::Queued) => waiting += 1,
-                        _ => {}
-                    }
-                }
-                let download = if !episodes.is_empty() && saved == episodes.len() {
+                let have = self.saved(episodes.iter().copied(), cx);
+                let download = if have.total > 0 && have.saved == have.total {
                     div().text_color(rgb(ACCENT)).child("✓ Saved")
-                } else if waiting > 0 {
-                    div()
-                        .text_color(rgb(MUTED))
-                        .child(format!("{saved} of {}", episodes.len()))
+                } else if have.waiting > 0 {
+                    div().text_color(rgb(MUTED)).child(have.label())
                 } else {
+                    // A season saved in part says so on its button, which
+                    // then fetches only what is missing.
+                    let label = if have.saved > 0 {
+                        format!("⬇ {}", have.label())
+                    } else {
+                        "⬇".to_string()
+                    };
                     let downloads = self.downloads.clone();
                     let whole = season.clone();
                     div().child(
-                        button(SharedString::from(format!("season-dl-{}", season.id)), "⬇")
-                            .on_click(move |_, _, cx| {
-                                // Not also a click on the row, which opens
-                                // the season.
-                                cx.stop_propagation();
-                                downloads.update(cx, |downloads, cx| downloads.enqueue(&whole, cx))
-                            }),
+                        button(
+                            SharedString::from(format!("season-dl-{}", season.id)),
+                            label,
+                        )
+                        .on_click(move |_, _, cx| {
+                            // Not also a click on the row, which opens
+                            // the season.
+                            cx.stop_propagation();
+                            downloads.update(cx, |downloads, cx| downloads.enqueue(&whole, cx))
+                        }),
                     )
                 };
                 list = list.child(
@@ -3250,6 +3280,23 @@ fn progress_label(activity: &downloads::Activity) -> String {
         )
     } else {
         format!("{:.0} MB", megabytes(activity.done))
+    }
+}
+
+/// How much of a season, a show or an album is downloaded.
+#[derive(Clone, Copy, Default)]
+struct Saved {
+    /// Files on disk.
+    saved: usize,
+    /// Running or queued.
+    waiting: usize,
+    total: usize,
+}
+
+impl Saved {
+    /// "2 of 6".
+    fn label(&self) -> String {
+        format!("{} of {}", self.saved, self.total)
     }
 }
 
