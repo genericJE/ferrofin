@@ -122,6 +122,46 @@ struct ItemsResponse {
     total_record_count: usize,
 }
 
+/// Limits for downloaded video. With neither set, the original file is
+/// downloaded untouched; with either set, the server transcodes.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Quality {
+    /// Maximum picture height in pixels, e.g. 720.
+    pub max_height: Option<u32>,
+    /// Maximum video bitrate in bits per second.
+    pub max_bitrate: Option<u32>,
+}
+
+impl Quality {
+    pub fn is_original(&self) -> bool {
+        self.max_height.is_none() && self.max_bitrate.is_none()
+    }
+
+    /// The video bitrate to ask for: the chosen one, or a sensible default
+    /// for the chosen height when only a resolution was picked.
+    pub fn video_bitrate(&self) -> u32 {
+        self.max_bitrate.unwrap_or(match self.max_height {
+            Some(height) if height <= 360 => 1_000_000,
+            Some(height) if height <= 480 => 1_500_000,
+            Some(height) if height <= 576 => 2_500_000,
+            Some(height) if height <= 720 => 4_000_000,
+            Some(height) if height <= 1080 => 8_000_000,
+            Some(height) if height <= 1440 => 16_000_000,
+            _ => 40_000_000,
+        })
+    }
+
+    pub fn audio_bitrate(&self) -> u32 {
+        // More audio bits where the video budget is generous, since such
+        // sources often carry surround sound.
+        match self.video_bitrate() {
+            15_000_000.. => 384_000,
+            4_000_000.. => 192_000,
+            _ => 128_000,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Client {
     pub base: String,
@@ -429,6 +469,29 @@ impl Client {
         ))
     }
 
+    /// A request for a server-side transcode of a video to H.264 and AAC in
+    /// an MKV container, limited to `quality`. Parameter names follow the
+    /// Jellyfin API's `/Videos/{itemId}/stream.{container}` endpoint.
+    pub fn transcode_request(&self, item: &Item, quality: Quality) -> ureq::Request {
+        let mut request = self
+            .request("GET", &format!("/Videos/{}/stream.mkv", item.id))
+            .query("static", "false")
+            .query("mediaSourceId", &item.id)
+            .query("deviceId", &self.device_id)
+            .query("videoCodec", "h264")
+            .query("audioCodec", "aac")
+            .query("videoBitRate", &quality.video_bitrate().to_string())
+            .query("audioBitRate", &quality.audio_bitrate().to_string());
+        if let Some(height) = quality.max_height {
+            // Bound the width as well, for 16:9 at that height.
+            let width = (height * 16 / 9 + 1) & !1;
+            request = request
+                .query("maxHeight", &height.to_string())
+                .query("maxWidth", &width.to_string());
+        }
+        request
+    }
+
     /// Direct stream of the original file; mpv decodes every format itself,
     /// so the server never has to transcode.
     pub fn stream_url(&self, item: &Item) -> String {
@@ -459,5 +522,67 @@ impl Client {
 
     pub fn report_stop(&self, item_id: &str, secs: f64) {
         self.report("/Sessions/Playing/Stopped", item_id, secs, false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quality_picks_bitrates() {
+        assert!(Quality::default().is_original());
+
+        // Only a resolution chosen: a default bitrate for that height.
+        let res_only = |height| Quality {
+            max_height: Some(height),
+            max_bitrate: None,
+        };
+        assert_eq!(res_only(480).video_bitrate(), 1_500_000);
+        assert_eq!(res_only(720).video_bitrate(), 4_000_000);
+        assert_eq!(res_only(1080).video_bitrate(), 8_000_000);
+        assert_eq!(res_only(360).video_bitrate(), 1_000_000);
+        assert_eq!(res_only(576).video_bitrate(), 2_500_000);
+        assert_eq!(res_only(1440).video_bitrate(), 16_000_000);
+        assert_eq!(res_only(2160).video_bitrate(), 40_000_000);
+        assert_eq!(res_only(2160).audio_bitrate(), 384_000);
+        assert!(!res_only(720).is_original());
+
+        // A chosen bitrate always wins, and low bitrates get lighter audio.
+        let low = Quality {
+            max_height: Some(1080),
+            max_bitrate: Some(2_000_000),
+        };
+        assert_eq!(low.video_bitrate(), 2_000_000);
+        assert_eq!(low.audio_bitrate(), 128_000);
+        assert_eq!(res_only(1080).audio_bitrate(), 192_000);
+    }
+
+    #[test]
+    fn transcode_request_carries_the_limits() {
+        let client = Client::new("http://server", "token", "user", "device");
+        let item = Item {
+            id: "abc".into(),
+            kind: "Movie".into(),
+            ..Item::default()
+        };
+        let quality = Quality {
+            max_height: Some(720),
+            max_bitrate: Some(4_000_000),
+        };
+        let url = client.transcode_request(&item, quality).url().to_string();
+        assert!(url.starts_with("http://server/Videos/abc/stream.mkv?"));
+        for part in [
+            "static=false",
+            "mediaSourceId=abc",
+            "videoCodec=h264",
+            "audioCodec=aac",
+            "videoBitRate=4000000",
+            "audioBitRate=192000",
+            "maxHeight=720",
+            "maxWidth=1280",
+        ] {
+            assert!(url.contains(part), "{part} missing from {url}");
+        }
     }
 }

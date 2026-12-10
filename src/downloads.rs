@@ -1,6 +1,6 @@
 //! Download manager: saves the original media files for offline playback.
 
-use crate::api::{Client, Item};
+use crate::api::{Client, Item, Quality};
 use crate::store;
 use anyhow::{Result, anyhow, bail};
 use gpui::{AppContext, Context};
@@ -17,6 +17,8 @@ const MAX_PARALLEL: usize = 2;
 pub struct Progress {
     pub done: AtomicU64,
     pub total: AtomicU64,
+    /// `total` is a guess (transcodes have no known size up front).
+    estimated: AtomicBool,
     cancel: AtomicBool,
 }
 
@@ -41,7 +43,14 @@ impl Download {
         if total == 0 {
             0.0
         } else {
-            self.progress.done.load(Relaxed) as f32 / total as f32
+            let fraction = self.progress.done.load(Relaxed) as f32 / total as f32;
+            // An estimated total can be overshot; never show a full bar
+            // for something still running.
+            if self.progress.estimated.load(Relaxed) {
+                fraction.min(0.99)
+            } else {
+                fraction
+            }
         }
     }
 }
@@ -54,6 +63,8 @@ pub struct Downloads {
     /// Run one download at a time, so a single item gets the whole
     /// connection to the server.
     sequential: bool,
+    /// Resolution and bitrate limits applied to new video downloads.
+    quality: Quality,
 }
 
 /// Sort key that puts episodes in season then episode order, and tracks in
@@ -142,18 +153,43 @@ fn extension(disposition: Option<&str>, item: &Item) -> String {
         .unwrap_or_else(|| "bin".into())
 }
 
-fn fetch(client: &Client, item: &Item, dir: &Path, progress: &Progress) -> Result<PathBuf> {
-    let response = client
-        .request("GET", &format!("/Items/{}/Download", item.id))
-        .call()
-        .map_err(|e| anyhow!("{e}"))?;
-    if let Some(length) = response
-        .header("Content-Length")
-        .and_then(|l| l.parse().ok())
-    {
-        progress.total.store(length, Relaxed);
+fn fetch(
+    client: &Client,
+    item: &Item,
+    dir: &Path,
+    progress: &Progress,
+    quality: Quality,
+) -> Result<PathBuf> {
+    // Video with a quality limit is transcoded by the server; everything
+    // else, music included, is the original file.
+    let transcode = item.is_video() && !quality.is_original();
+    let response = if transcode {
+        client.transcode_request(item, quality)
+    } else {
+        client.request("GET", &format!("/Items/{}/Download", item.id))
     }
-    let extension = extension(response.header("Content-Disposition"), item);
+    .call()
+    .map_err(|e| anyhow!("{e}"))?;
+
+    let length = response
+        .header("Content-Length")
+        .and_then(|l| l.parse::<u64>().ok());
+    match length {
+        Some(length) => progress.total.store(length, Relaxed),
+        None => {
+            // A transcode is produced on the fly, so its size is unknown.
+            // Estimate it from the bitrate and runtime for the progress bar.
+            let bits = (quality.video_bitrate() + quality.audio_bitrate()) as f64;
+            let estimate = bits / 8.0 * item.runtime_secs().unwrap_or(0.0);
+            progress.total.store(estimate as u64, Relaxed);
+            progress.estimated.store(true, Relaxed);
+        }
+    }
+    let extension = if transcode {
+        "mkv".to_string()
+    } else {
+        extension(response.header("Content-Disposition"), item)
+    };
     let path = dir.join(relative_path(item, &extension));
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -177,8 +213,12 @@ fn fetch(client: &Client, item: &Item, dir: &Path, progress: &Progress) -> Resul
         }
         file.flush()?;
         let total = progress.total.load(Relaxed);
-        if total > 0 && progress.done.load(Relaxed) < total {
+        let exact = !progress.estimated.load(Relaxed);
+        if exact && total > 0 && progress.done.load(Relaxed) < total {
             bail!("Connection closed early");
+        }
+        if progress.done.load(Relaxed) == 0 {
+            bail!("The server sent no data");
         }
         Ok(())
     })();
@@ -196,7 +236,7 @@ fn fetch(client: &Client, item: &Item, dir: &Path, progress: &Progress) -> Resul
 }
 
 impl Downloads {
-    pub fn new(dir: PathBuf, sequential: bool) -> Self {
+    pub fn new(dir: PathBuf, sequential: bool, quality: Quality) -> Self {
         let list = store::downloads()
             .into_iter()
             .filter_map(|(item, path)| {
@@ -221,7 +261,13 @@ impl Downloads {
             client: None,
             polling: false,
             sequential,
+            quality,
         }
+    }
+
+    /// Applies to downloads started from now on.
+    pub fn set_quality(&mut self, quality: Quality) {
+        self.quality = quality;
     }
 
     /// Switches between one download at a time and several in parallel.
@@ -348,7 +394,8 @@ impl Downloads {
                 let item = download.item.clone();
                 let dir = self.dir.clone();
                 let progress = download.progress.clone();
-                async move { fetch(&client, &item, &dir, &progress) }
+                let quality = self.quality;
+                async move { fetch(&client, &item, &dir, &progress, quality) }
             });
             cx.spawn(async move |this, cx| {
                 let result = work.await;

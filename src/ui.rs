@@ -1,7 +1,7 @@
 //! The single root view: login, library browsing, detail pages, downloads,
 //! the now-playing bar and the embedded video player.
 
-use crate::api::{Client, Item, Unauthorized};
+use crate::api::{Client, Item, Quality, Unauthorized};
 use crate::config::{self, Config};
 use crate::downloads::{Downloads, State};
 use crate::images;
@@ -11,10 +11,10 @@ use crate::player::{Player, Track};
 use crate::store;
 use anyhow::Result;
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Div, Entity, FocusHandle, KeyDownEvent, MouseButton,
-    MouseDownEvent, ObjectFit, PathPromptOptions, ScrollEvent, ScrollHandle, SharedString,
-    Stateful, Subscription, UniformListScrollHandle, Window, div, img, prelude::*, px, relative,
-    rgb, rgba, uniform_list,
+    Anchor, AnyElement, App, ClickEvent, Context, Div, Entity, FocusHandle, KeyDownEvent,
+    MouseButton, MouseDownEvent, ObjectFit, PathPromptOptions, ScrollEvent, ScrollHandle,
+    SharedString, Stateful, Subscription, UniformListScrollHandle, Window, anchored, deferred, div,
+    img, prelude::*, px, relative, rgb, rgba, uniform_list,
 };
 use std::ops::Range;
 use std::path::PathBuf;
@@ -32,6 +32,42 @@ const CARD_W: f32 = 150.;
 const CARD_GAP: f32 = 18.;
 const PAGE_PAD: f32 = 24.;
 const SEEK_PAD: f32 = 16.;
+/// Choices offered for downloaded video in Settings.
+const RESOLUTIONS: [(&str, Option<u32>); 8] = [
+    ("Original", None),
+    ("2160p (4K)", Some(2160)),
+    ("1440p", Some(1440)),
+    ("1080p", Some(1080)),
+    ("720p", Some(720)),
+    ("576p", Some(576)),
+    ("480p", Some(480)),
+    ("360p", Some(360)),
+];
+const BITRATES: [(&str, Option<u32>); 19] = [
+    ("Original", None),
+    ("120 Mbps", Some(120_000_000)),
+    ("100 Mbps", Some(100_000_000)),
+    ("80 Mbps", Some(80_000_000)),
+    ("60 Mbps", Some(60_000_000)),
+    ("40 Mbps", Some(40_000_000)),
+    ("30 Mbps", Some(30_000_000)),
+    ("20 Mbps", Some(20_000_000)),
+    ("15 Mbps", Some(15_000_000)),
+    ("10 Mbps", Some(10_000_000)),
+    ("8 Mbps", Some(8_000_000)),
+    ("6 Mbps", Some(6_000_000)),
+    ("4 Mbps", Some(4_000_000)),
+    ("3 Mbps", Some(3_000_000)),
+    ("2 Mbps", Some(2_000_000)),
+    ("1.5 Mbps", Some(1_500_000)),
+    ("1 Mbps", Some(1_000_000)),
+    ("720 kbps", Some(720_000)),
+    ("420 kbps", Some(420_000)),
+];
+const DROPDOWN_W: f32 = 150.;
+const DROPDOWN_MAX_H: f32 = 320.;
+/// A click this soon after its own press closed the menu is the same click.
+const MENU_REOPEN_GUARD: Duration = Duration::from_millis(400);
 /// Wide enough for the longest compact download label, "Failed, retry".
 const DOWNLOAD_CELL_W: f32 = 96.;
 /// Upper bound for the software-rendered video frame; larger frames cost
@@ -86,6 +122,10 @@ pub struct AppView {
     syncing: bool,
     /// Figures shown on the settings page, gathered off the main thread.
     stats: Option<Stats>,
+    /// Which dropdown menu is open, by its id.
+    open_menu: Option<&'static str>,
+    /// The menu a press outside just closed, and when.
+    menu_closed: Option<(&'static str, Instant)>,
     /// The current page's body scroll handle, refreshed on every render.
     body_scroll: ScrollHandle,
     focus: FocusHandle,
@@ -233,8 +273,13 @@ fn card(item: &Item, client: &Client, square: bool, cx: &mut Context<AppView>) -
 impl AppView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let config = Config::load();
-        let downloads =
-            cx.new(|_| Downloads::new(config.download_dir(), config.sequential_downloads));
+        let downloads = cx.new(|_| {
+            Downloads::new(
+                config.download_dir(),
+                config.sequential_downloads,
+                config.download_quality,
+            )
+        });
         let player =
             cx.new(|cx| Player::new(config.volume.unwrap_or(100.0), downloads.clone(), cx));
         let server =
@@ -291,6 +336,8 @@ impl AppView {
             cols: 4,
             syncing: false,
             stats: None,
+            open_menu: None,
+            menu_closed: None,
             body_scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             show_video: false,
@@ -643,6 +690,14 @@ impl AppView {
             downloads.set_dir(dir);
             cx.notify();
         });
+        cx.notify();
+    }
+
+    fn set_download_quality(&mut self, quality: Quality, cx: &mut Context<Self>) {
+        self.config.download_quality = quality;
+        self.config.save_download_quality();
+        self.downloads
+            .update(cx, |downloads, _| downloads.set_quality(quality));
         cx.notify();
     }
 
@@ -1521,6 +1576,104 @@ impl AppView {
         column.into_any_element()
     }
 
+    /// A button showing the current choice that opens a menu of `options`
+    /// below it. Only one menu is open at a time; clicking outside closes it.
+    fn dropdown<T: Copy + PartialEq + 'static>(
+        &self,
+        id: &'static str,
+        options: &'static [(&'static str, T)],
+        current: T,
+        on_pick: fn(&mut Self, T, &mut Context<Self>),
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let label = options
+            .iter()
+            .find(|(_, value)| *value == current)
+            .map_or("", |(label, _)| label);
+        let open = self.open_menu == Some(id);
+
+        // `button` already adds the label; the arrow goes at the far end.
+        let trigger = button(id, label)
+            .w(px(DROPDOWN_W))
+            .flex()
+            .justify_between()
+            .child(div().text_color(rgb(MUTED)).child("▾"))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                // The press that closes an open menu (see below) is followed
+                // by this click on the same button; do not reopen it then.
+                let just_closed = this
+                    .menu_closed
+                    .take()
+                    .is_some_and(|(menu, at)| menu == id && at.elapsed() < MENU_REOPEN_GUARD);
+                this.open_menu = (!just_closed).then_some(id);
+                cx.notify();
+            }));
+
+        let wrapper = div().relative().flex_none().child(trigger);
+        if !open {
+            return wrapper;
+        }
+        let mut menu = div()
+            .id(SharedString::from(format!("{id}-menu")))
+            .w(px(DROPDOWN_W))
+            // Long lists scroll inside the menu instead of running off
+            // the window.
+            .max_h(px(DROPDOWN_MAX_H))
+            .overflow_y_scroll()
+            .restrict_scroll_to_axis()
+            .p_1()
+            .flex()
+            .flex_col()
+            .rounded_md()
+            .bg(rgb(0x1d212b))
+            .border_1()
+            .border_color(rgb(0x323848))
+            .shadow_lg()
+            // Clicks on the menu must not reach whatever lies underneath.
+            .occlude()
+            .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
+                this.open_menu = None;
+                this.menu_closed = Some((id, Instant::now()));
+                cx.notify();
+            }));
+        for (index, (label, value)) in options.iter().enumerate() {
+            let value = *value;
+            menu = menu.child(
+                div()
+                    .id(SharedString::from(format!("{id}-option-{index}")))
+                    .px_2()
+                    .py_1p5()
+                    .rounded_md()
+                    .flex()
+                    .justify_between()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(HOVER)))
+                    .child(*label)
+                    .when(value == current, |option| {
+                        option.child(div().text_color(rgb(ACCENT)).child("✓"))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_menu = None;
+                        on_pick(this, value, cx);
+                        cx.notify();
+                    })),
+            );
+        }
+        // `deferred` paints the menu above everything else on the page, and
+        // `anchored` keeps it inside the window if the button is near an edge.
+        wrapper.child(
+            div().absolute().left_0().top_full().mt_1().child(
+                deferred(
+                    anchored()
+                        .anchor(Anchor::TopLeft)
+                        .snap_to_window_with_margin(px(8.))
+                        .child(menu),
+                )
+                .with_priority(1),
+            ),
+        )
+    }
+
     fn render_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let section = |title: &'static str| {
             div()
@@ -1551,6 +1704,33 @@ impl AppView {
         let volume = self.player.read(cx).volume;
         let custom_dir = self.config.download_dir.is_some();
         let sequential = self.config.sequential_downloads;
+        let quality = self.config.download_quality;
+        let resolutions = self.dropdown(
+            "resolution",
+            &RESOLUTIONS,
+            quality.max_height,
+            |this, max_height, cx| {
+                let quality = Quality {
+                    max_height,
+                    ..this.config.download_quality
+                };
+                this.set_download_quality(quality, cx)
+            },
+            cx,
+        );
+        let bitrates = self.dropdown(
+            "bitrate",
+            &BITRATES,
+            quality.max_bitrate,
+            |this, max_bitrate, cx| {
+                let quality = Quality {
+                    max_bitrate,
+                    ..this.config.download_quality
+                };
+                this.set_download_quality(quality, cx)
+            },
+            cx,
+        );
         let download_dir = self.config.download_dir().to_string_lossy().into_owned();
         let (saved, synced, posters) = match &self.stats {
             Some(stats) => (
@@ -1632,6 +1812,13 @@ impl AppView {
                                     "Applies to new downloads. Finished downloads stay where they are.",
                                 ),
                             )
+                            .child(row("Resolution", String::new()).child(resolutions))
+                            .child(row("Bitrate", String::new()).child(bitrates))
+                            .child(div().text_xs().text_color(rgb(MUTED)).child(if quality.is_original() {
+                                "Original: files are downloaded exactly as they are on the server."
+                            } else {
+                                "Video is converted by the server to H.264 before download: slower to start, needs transcoding to be allowed for your user, and keeps one audio track and no subtitles. Music is always the original file."
+                            }))
                             .child(
                                 row(
                                     "One at a time",
