@@ -270,8 +270,6 @@ fn icon_button(id: impl Into<SharedString>, icon: &'static str) -> Stateful<Div>
 /// An on/off switch: a pill-shaped track with a knob that sits on the
 /// right and turns the track accent-coloured when `on`. It only draws the
 /// state it is given; the caller adds `on_click` and flips the value.
-/// Kept for the next on/off setting; none uses it at the moment.
-#[allow(dead_code)]
 fn toggle(id: impl Into<SharedString>, on: bool) -> Stateful<Div> {
     div()
         .id(id.into())
@@ -487,7 +485,13 @@ fn card(item: &Item, client: &Client, square: bool, cx: &mut Context<AppView>) -
 impl AppView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let config = Config::load();
-        let downloads = cx.new(|_| Downloads::new(config.download_dir(), config.download_quality));
+        let downloads = cx.new(|_| {
+            Downloads::new(
+                config.download_dir(),
+                config.download_quality,
+                config.launch_paused,
+            )
+        });
         let player =
             cx.new(|cx| Player::new(config.volume.unwrap_or(100.0), downloads.clone(), cx));
         let audio_language = config.audio_language();
@@ -2698,7 +2702,16 @@ impl AppView {
                             )
                             .child(row("Resolution", String::new()).child(resolutions))
                             .child(row("Bitrate", String::new()).child(bitrates))
-                            .child(row("Speed unit", String::new()).child(speed_units)),
+                            .child(row("Speed unit", String::new()).child(speed_units))
+                            .child(row("Resume on launch", String::new()).child(
+                                toggle("resume-on-launch", !self.config.launch_paused).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.config.launch_paused = !this.config.launch_paused;
+                                        this.config.save_launch_paused();
+                                        cx.notify();
+                                    }),
+                                ),
+                            )),
                     )
                     .child(
                         section("Offline library")

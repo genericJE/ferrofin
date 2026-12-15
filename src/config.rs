@@ -26,6 +26,9 @@ pub struct Config {
     /// How download speeds are shown.
     #[serde(skip)]
     pub speed_unit: SpeedUnit,
+    /// Start paused instead of going on with unfinished downloads.
+    #[serde(skip)]
+    pub launch_paused: bool,
 }
 
 /// The unit download speeds are shown in.
@@ -146,6 +149,7 @@ impl Config {
                 Some("bytes") => SpeedUnit::Bytes,
                 _ => SpeedUnit::Bits,
             },
+            launch_paused: store::setting("launch_paused").is_some(),
         };
         if config.device_id.is_empty() {
             config.device_id = uuid::Uuid::new_v4().to_string();
@@ -180,6 +184,10 @@ impl Config {
             SpeedUnit::Bytes => "bytes",
         };
         store::set_setting("speed_unit", Some(unit));
+    }
+
+    pub fn save_launch_paused(&self) {
+        store::set_setting("launch_paused", self.launch_paused.then_some("1"));
     }
 
     pub fn save_audio_language(&self) {

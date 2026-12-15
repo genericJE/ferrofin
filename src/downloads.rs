@@ -45,10 +45,8 @@ const PAUSE_POLL: Duration = Duration::from_millis(200);
 const KEEP_INTERVAL: Duration = Duration::from_secs(5);
 /// How often to look whether the server is back after losing it.
 const RETRY_INTERVAL: Duration = Duration::from_secs(5);
-/// Setting names: the items still to be downloaded, in order, and whether
-/// downloading is paused.
+/// Setting name: the items still to be downloaded, in order.
 const QUEUE: &str = "download_queue";
-const PAUSED_SETTING: &str = "downloads_paused";
 
 /// How often in a row a part may fail without getting any further.
 const PART_RETRIES: u32 = 3;
@@ -880,7 +878,9 @@ fn restore_queue(finished: &[Download]) -> Vec<Download> {
 }
 
 impl Downloads {
-    pub fn new(dir: PathBuf, quality: Quality) -> Self {
+    /// `paused` waits for the user to go on with what was left unfinished;
+    /// otherwise that starts as soon as there is a client.
+    pub fn new(dir: PathBuf, quality: Quality, paused: bool) -> Self {
         let mut list: Vec<Download> = store::downloads()
             .into_iter()
             .filter_map(|(item, path, extras)| {
@@ -908,9 +908,9 @@ impl Downloads {
                 discard(&id);
             }
         }
-        // With nothing left to resume, a pause has served its purpose.
-        let paused = !waiting.is_empty() && store::setting(PAUSED_SETTING).is_some();
-        PAUSED.store(paused, Relaxed);
+        // With nothing to go on with there is nothing to hold back, and
+        // new downloads should start right away.
+        PAUSED.store(paused && !waiting.is_empty(), Relaxed);
         list.extend(waiting);
         Self {
             dir,
@@ -985,7 +985,6 @@ impl Downloads {
     /// where it is and nothing waiting starts.
     pub fn set_paused(&mut self, paused: bool, cx: &mut Context<Self>) {
         PAUSED.store(paused, Relaxed);
-        store::set_setting(PAUSED_SETTING, paused.then_some("1"));
         self.pump(cx);
         cx.notify();
     }
