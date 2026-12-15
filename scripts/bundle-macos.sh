@@ -6,9 +6,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-# The shaders are compiled when the app starts. Doing it here would need
-# Apple's Metal Toolchain, a large extra download for Xcode.
-cargo build --release --features gpui_platform/runtime_shaders
+cargo build --release
 program=target/release/ferrofin
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 
