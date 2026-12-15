@@ -2471,21 +2471,31 @@ impl AppView {
                         .text_color(rgb(MUTED))
                         .child(status)
                 }))
-                .when(state == State::Queued, |row| {
-                    let id = item.id.clone();
-                    row.child(
-                        icon_button(format!("dlnow-{id}"), assets::ARROW_UP)
-                            .opacity(0.)
-                            .group_hover("dlrow", |style| style.opacity(1.))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.downloads
-                                    .update(cx, |downloads, cx| downloads.start_now(&id, cx))
-                            })),
-                    )
-                })
                 .child(runtime_cell(&item))
-                .child(self.download_cell(&item, cx));
+                .child(
+                    div()
+                        .w(px(DOWNLOAD_CELL_W + ICON_BUTTON + 8.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap_2()
+                        .when(state == State::Queued, |cell| {
+                            let id = item.id.clone();
+                            cell.child(
+                                icon_button(format!("dlnow-{id}"), assets::ARROW_UP)
+                                    .opacity(0.)
+                                    .group_hover("dlrow", |style| style.opacity(1.))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.downloads.update(cx, |downloads, cx| {
+                                            downloads.start_now(&id, cx)
+                                        })
+                                    })),
+                            )
+                        })
+                        .child(self.download_button(&item, true, cx)),
+                );
             if state != State::Queued {
                 done_rows.push(row.into_any_element());
                 continue;
