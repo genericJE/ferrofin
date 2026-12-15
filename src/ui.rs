@@ -148,8 +148,10 @@ const DROPDOWN_MAX_H: f32 = 320.;
 const MENU_REOPEN_GUARD: Duration = Duration::from_millis(400);
 /// Size of an episode's still in the list of a season's episodes.
 const EPISODE_ART: (f32, f32) = (112., 63.);
-/// Wide enough for the longest compact download label, "Failed, retry".
-const DOWNLOAD_CELL_W: f32 = 96.;
+/// Below this window width the download rows leave out the runtime.
+const NARROW_W: f32 = 900.;
+/// Wide enough for "Queued", and for the button to try again.
+const DOWNLOAD_STATUS_W: f32 = 56.;
 /// Height of a row in the download queue, the same for all: its picture
 /// and the space above and below. Dragging relies on it.
 const QUEUE_ROW_H: f32 = EPISODE_ART.1 + 16.;
@@ -2093,25 +2095,23 @@ impl AppView {
             )
     }
 
-    fn download_button(&self, item: &Item, compact: bool, cx: &mut Context<Self>) -> AnyElement {
+    /// The download button of an item's own page.
+    fn download_button(&self, item: &Item, cx: &mut Context<Self>) -> AnyElement {
         let status = self
             .downloads
             .read(cx)
             .get(&item.id)
             .map(|d| (d.state.clone(), d.fraction()));
         let (label, remove): (String, bool) = match &status {
-            None if compact => ("⬇".into(), false),
             None => ("⬇  Download".into(), false),
             Some((State::Queued, _)) => ("Queued ✕".into(), true),
             Some((State::Active, fraction)) => (format!("{:.0}% ✕", fraction * 100.), true),
-            Some((State::Done, _)) if compact => ("✓ Saved".into(), true),
             Some((State::Done, _)) => ("✓ Downloaded (remove)".into(), true),
             Some((State::Failed(_), _)) => ("Failed, retry".into(), false),
         };
         let downloads = self.downloads.clone();
         let item = item.clone();
         button(SharedString::from(format!("dl-{}", item.id)), label)
-            .when(compact, |b| b.text_xs().px_2().py_1())
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
                 downloads.update(cx, |downloads, cx| {
@@ -2125,15 +2125,65 @@ impl AppView {
             .into_any_element()
     }
 
-    /// The compact download button in a fixed-width, right-aligned cell
-    /// that fits its widest label.
-    fn download_cell(&self, item: &Item, cx: &mut Context<Self>) -> Div {
-        div()
-            .w(px(DOWNLOAD_CELL_W))
+    /// How an item's download stands, for a row: empty if there is none,
+    /// and a button to try again if it failed.
+    fn download_status(&self, item: &Item, cx: &mut Context<Self>) -> Div {
+        let status = self
+            .downloads
+            .read(cx)
+            .get(&item.id)
+            .map(|d| (d.state.clone(), d.fraction()));
+        let cell = div()
+            .w(px(DOWNLOAD_STATUS_W))
             .flex_none()
             .flex()
             .justify_end()
-            .child(self.download_button(item, true, cx))
+            .text_xs()
+            .text_color(rgb(MUTED));
+        match status {
+            None => cell,
+            Some((State::Queued, _)) => cell.child("Queued"),
+            Some((State::Active, fraction)) => cell
+                .text_color(rgb(ACCENT))
+                .child(format!("{:.0}%", fraction * 100.)),
+            Some((State::Done, _)) => cell.child("Saved"),
+            Some((State::Failed(_), _)) => {
+                let item = item.clone();
+                cell.child(
+                    button(format!("dl-retry-{}", item.id), "Retry")
+                        .px_2()
+                        .py_1()
+                        .text_color(rgb(TEXT))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.downloads
+                                .update(cx, |downloads, cx| downloads.enqueue(&item, cx))
+                        })),
+                )
+            }
+        }
+    }
+
+    /// The button at the end of a row: downloads the item or, once that
+    /// is under way or done, takes it off again.
+    fn download_action(&self, item: &Item, cx: &mut Context<Self>) -> Stateful<Div> {
+        let remove = self.downloads.read(cx).get(&item.id).is_some();
+        let icon = if remove {
+            assets::CLOSE
+        } else {
+            assets::DOWNLOAD
+        };
+        let item = item.clone();
+        icon_button(format!("dl-{}", item.id), icon).on_click(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            this.downloads.update(cx, |downloads, cx| {
+                if remove {
+                    downloads.remove(&item.id, cx)
+                } else {
+                    downloads.enqueue(&item, cx)
+                }
+            })
+        }))
     }
 
     fn render_login(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -2715,7 +2765,7 @@ impl AppView {
             .child(play.on_click(cx.listener(move |this, _, window, cx| {
                 this.play(vec![target.clone()], 0, false, window, cx)
             })))
-            .child(self.download_button(&item, false, cx));
+            .child(self.download_button(&item, cx));
         div()
             .id("detail")
             .size_full()
@@ -2962,14 +3012,16 @@ impl AppView {
                             }),
                     )
                     .child(runtime_cell(child))
-                    .child(self.download_cell(child, cx)),
+                    .child(self.download_status(child, cx))
+                    .child(self.download_action(child, cx)),
             );
         }
         column.child(list).into_any_element()
     }
 
     fn render_downloads(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let _ = window;
+        // Names matter more than runtimes when there is little room.
+        let narrow = window.viewport_size().width < px(NARROW_W);
         let Some(client) = self.client.clone() else {
             return div().into_any_element();
         };
@@ -3039,12 +3091,18 @@ impl AppView {
                 .items_center()
                 .gap_3()
                 .child(progress_bar(activity.fraction).flex_1())
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(rgb(MUTED))
+                        .child(format!("{:.0}%", activity.fraction * 100.)),
+                )
                 .child(div().flex_none().text_color(rgb(MUTED)).child(if paused {
                     format!("Paused  ·  {progress}")
                 } else {
                     progress
                 }))
-                .child(self.download_button(item, true, cx))
+                .child(self.download_action(item, cx))
                 .child(icon_button("downloads-pause", icon).on_click(cx.listener(
                     move |this, _, _, cx| {
                         this.downloads
@@ -3124,7 +3182,7 @@ impl AppView {
             let target = item.clone();
             // Set aside for another download; what it has is kept.
             let begun = state == State::Queued && fraction > 0.0;
-            // The download button says the rest: queued or saved.
+            // `download_status` says the rest: queued or saved.
             let status = match &state {
                 State::Queued if begun => Some(format!("{:.0}%", fraction * 100.)),
                 State::Failed(error) => Some(format!("Failed: {error}")),
@@ -3165,30 +3223,30 @@ impl AppView {
                         .text_color(rgb(MUTED))
                         .child(status)
                 }))
-                .child(runtime_cell(&item))
+                .when(!narrow, |row| row.child(runtime_cell(&item)))
+                .child(self.download_status(&item, cx))
                 .child(
                     div()
-                        .w(px(DOWNLOAD_CELL_W + ICON_BUTTON + 8.))
                         .flex_none()
                         .flex()
-                        .items_center()
-                        .justify_end()
                         .gap_2()
-                        .when(state == State::Queued, |cell| {
+                        // Other rows leave its space empty, so that the
+                        // columns line up.
+                        .child(if state == State::Queued {
                             let id = item.id.clone();
-                            cell.child(
-                                icon_button(format!("dlnow-{id}"), assets::ARROW_UP)
-                                    .opacity(0.)
-                                    .group_hover("dlrow", |style| style.opacity(1.))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.downloads.update(cx, |downloads, cx| {
-                                            downloads.start_now(&id, cx)
-                                        })
-                                    })),
-                            )
+                            icon_button(format!("dlnow-{id}"), assets::ARROW_UP)
+                                .opacity(0.)
+                                .group_hover("dlrow", |style| style.opacity(1.))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.downloads
+                                        .update(cx, |downloads, cx| downloads.start_now(&id, cx))
+                                }))
+                                .into_any_element()
+                        } else {
+                            div().size(px(ICON_BUTTON)).into_any_element()
                         })
-                        .child(self.download_button(&item, true, cx)),
+                        .child(self.download_action(&item, cx)),
                 );
             if state != State::Queued {
                 done_rows.push(row.into_any_element());
