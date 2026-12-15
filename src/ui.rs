@@ -679,8 +679,8 @@ impl AppView {
     fn enter(&mut self, client: Client, cx: &mut Context<Self>) {
         self.player
             .update(cx, |player, _| player.set_client(Some(client.clone())));
-        self.downloads.update(cx, |downloads, _| {
-            downloads.set_client(Some(client.clone()))
+        self.downloads.update(cx, |downloads, cx| {
+            downloads.set_client(Some(client.clone()), cx)
         });
         self.client = Some(client.clone());
 
@@ -828,7 +828,7 @@ impl AppView {
             player.set_client(None);
         });
         self.downloads
-            .update(cx, |downloads, _| downloads.set_client(None));
+            .update(cx, |downloads, cx| downloads.set_client(None, cx));
         self.config.token.clear();
         self.config.save_session();
         self.client = None;

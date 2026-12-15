@@ -32,7 +32,12 @@ const CACHE: Table = TableDefinition::new("cache");
 /// server could not be told.
 const PENDING: Table = TableDefinition::new("pending_stops");
 
-const ALL_TABLES: [Table; 7] = [SETTINGS, SESSION, DOWNLOADS, ITEMS, INDEX, CACHE, PENDING];
+/// Item id to how far its download had come (JSON, see `downloads::Kept`).
+const UNFINISHED: Table = TableDefinition::new("unfinished_downloads");
+
+const ALL_TABLES: [Table; 8] = [
+    SETTINGS, SESSION, DOWNLOADS, ITEMS, INDEX, CACHE, PENDING, UNFINISHED,
+];
 const CURRENT: &str = "current";
 /// Separates the parts of an index key; never occurs in ids.
 const SEP: char = '\0';
@@ -209,6 +214,27 @@ pub fn put_download(item_id: &str, item_json: &str, path: &str, extras: &[String
 
 pub fn delete_download(item_id: &str) {
     put(DOWNLOADS, item_id, None);
+}
+
+/// How far the download of this item had come, if it was begun.
+pub fn unfinished(item_id: &str) -> Option<String> {
+    get(UNFINISHED, item_id)
+}
+
+pub fn set_unfinished(item_id: &str, json: Option<&str>) {
+    put(UNFINISHED, item_id, json);
+}
+
+/// Ids of all items with a download that was begun but not finished.
+pub fn unfinished_ids() -> Vec<String> {
+    read(|txn| {
+        let table = txn.open_table(UNFINISHED)?;
+        let mut out = Vec::new();
+        for entry in table.iter()? {
+            out.push(entry?.0.value().to_string());
+        }
+        Ok(out)
+    })
 }
 
 /// How a batch of items relates to the listing it came from.

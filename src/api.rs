@@ -444,7 +444,7 @@ fn offline_error() -> anyhow::Error {
     anyhow::Error::new(Unreachable("no connection".to_string()))
 }
 
-fn describe(err: ureq::Error) -> anyhow::Error {
+pub fn describe(err: ureq::Error) -> anyhow::Error {
     match err {
         ureq::Error::Status(401, _) => anyhow::Error::new(Unauthorized),
         ureq::Error::Status(code, resp) => anyhow!("Server answered {code} {}", resp.status_text()),
