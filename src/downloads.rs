@@ -98,8 +98,8 @@ pub struct Downloads {
 
 /// What is downloading right now, for the banner at the bottom.
 pub struct Activity {
-    /// Name of the first running download.
-    pub name: String,
+    /// The first running download.
+    pub item: Item,
     /// Downloads running or waiting besides that one.
     pub others: usize,
     /// Bytes received and expected for the running downloads.
@@ -599,7 +599,7 @@ impl Downloads {
         let recent = self.speeds.iter().rev().take(2);
         let count = recent.len().max(1) as f64;
         Some(Activity {
-            name: first.item.name.clone(),
+            item: first.item.clone(),
             others: waiting - 1,
             done,
             total,

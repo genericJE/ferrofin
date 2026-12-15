@@ -107,6 +107,8 @@ const MENU_REOPEN_GUARD: Duration = Duration::from_millis(400);
 const EPISODE_ART: (f32, f32) = (112., 63.);
 /// Wide enough for the longest compact download label, "Failed, retry".
 const DOWNLOAD_CELL_W: f32 = 96.;
+/// Height of the picture next to the large speed graph.
+const GRAPH_ART_H: f32 = 192.;
 /// Upper bound for the software-rendered video frame; larger frames cost
 /// CPU time for scaling and upload without looking much better.
 const MAX_VIDEO: (f32, f32) = (1920., 1200.);
@@ -294,7 +296,10 @@ fn poster(item: &Item, client: &Client, width: f32, height: f32, cx: &mut App) -
     let image = client
         .image_url(item, images::POSTER_WIDTH)
         .and_then(|url| images::get(&url, cx));
-    let fit = if item.is_square() && height > width {
+    // Cropping to fill is fine for small differences in shape, not for an
+    // upright poster or a square cover in a wide frame, or the reverse.
+    let fit = if (item.is_square() && height > width) || (item.kind != "Episode" && width > height)
+    {
         ObjectFit::Contain
     } else {
         ObjectFit::Cover
@@ -389,6 +394,57 @@ fn watched_badge(
             }))
             .into_any_element(),
     )
+}
+
+/// A row in a list of things to play: the episodes of a season, the tracks
+/// of an album, the downloads. Its cells are the ones below, then the name.
+fn list_row(id: String) -> Stateful<Div> {
+    div()
+        .id(SharedString::from(id))
+        .flex()
+        .items_center()
+        .gap_3()
+        .px_3()
+        .py_2()
+        .rounded_md()
+        .hover(|s| s.bg(rgb(HOVER)))
+}
+
+/// The narrow first cell of a row: a number, or the grip to drag it by.
+fn lead_cell(label: impl Into<SharedString>) -> Div {
+    div()
+        .w(px(28.))
+        .flex_none()
+        .text_color(rgb(MUTED))
+        .child(label.into())
+}
+
+/// The picture in a row. Always as wide as an episode's still, so the
+/// names line up; posters and covers are shown whole within that.
+fn row_art(item: &Item, client: &Client, cx: &mut App) -> Div {
+    poster(item, client, EPISODE_ART.0, EPISODE_ART.1, cx)
+}
+
+fn runtime_cell(item: &Item) -> Div {
+    div()
+        .w(px(56.))
+        .flex_none()
+        .flex()
+        .justify_end()
+        .text_color(rgb(MUTED))
+        .child(item.runtime_secs().map(clock).unwrap_or_default())
+}
+
+/// Width of an item's picture at the given height: an episode's is a still
+/// in the shape of the screen, covers are square and posters upright.
+fn art_width(item: &Item, height: f32) -> f32 {
+    if item.kind == "Episode" {
+        height * 16. / 9.
+    } else if item.is_square() {
+        height
+    } else {
+        height * 2. / 3.
+    }
 }
 
 fn card(item: &Item, client: &Client, square: bool, cx: &mut Context<AppView>) -> AnyElement {
@@ -1715,15 +1771,12 @@ impl AppView {
     }
 
     fn render_header(&self, item: &Item, client: &Client, cx: &mut Context<Self>) -> Div {
-        // Covers are square and posters upright; an episode's picture is
-        // a still from it, in the shape of the screen.
-        let (width, height) = if item.kind == "Episode" {
-            (320., 180.)
-        } else if item.is_square() {
-            (180., 180.)
+        let height = if item.kind == "Episode" || item.is_square() {
+            180.
         } else {
-            (180., 270.)
+            270.
         };
+        let width = art_width(item, height);
         let mut facts = Vec::new();
         if let Some(year) = item.production_year {
             facts.push(year.to_string());
@@ -2006,30 +2059,19 @@ impl AppView {
             let can_toggle = child.is_video();
             // Episodes show their still; tracks share the album's cover
             // above and get none.
-            let art = (child.kind == "Episode")
-                .then(|| poster(child, &client, EPISODE_ART.0, EPISODE_ART.1, cx));
+            let art = (child.kind == "Episode").then(|| row_art(child, &client, cx));
             list = list.child(
-                div()
-                    .id(SharedString::from(format!("row-{}", child.id)))
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
+                list_row(format!("row-{}", child.id))
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(HOVER)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.play(queue.clone(), index, resume, window, cx)
                     }))
-                    .child(
-                        div().w(px(28.)).text_color(rgb(MUTED)).child(
-                            child
-                                .index_number
-                                .map(|n| n.to_string())
-                                .unwrap_or_default(),
-                        ),
-                    )
+                    .child(lead_cell(
+                        child
+                            .index_number
+                            .map(|n| n.to_string())
+                            .unwrap_or_default(),
+                    ))
                     .children(art)
                     .child(
                         div()
@@ -2061,15 +2103,7 @@ impl AppView {
                                 ))
                             }),
                     )
-                    .child(
-                        div()
-                            .w(px(56.))
-                            .flex_none()
-                            .flex()
-                            .justify_end()
-                            .text_color(rgb(MUTED))
-                            .child(child.runtime_secs().map(clock).unwrap_or_default()),
-                    )
+                    .child(runtime_cell(child))
                     .child(self.download_cell(child, cx)),
             );
         }
@@ -2078,6 +2112,9 @@ impl AppView {
 
     fn render_downloads(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let _ = window;
+        let Some(client) = self.client.clone() else {
+            return div().into_any_element();
+        };
         let downloads = self.downloads.read(cx);
         let paused = downloads.paused();
         let rows: Vec<(Item, State, f32)> = downloads
@@ -2085,31 +2122,46 @@ impl AppView {
             .iter()
             .map(|d| (d.item.clone(), d.state.clone(), d.fraction()))
             .collect();
-        // While something is downloading: the speed, large, with its graph.
-        let graph = downloads.activity().map(|activity| {
-            div()
-                .mb_3()
-                .p_4()
-                .rounded_lg()
-                .bg(rgb(PANEL))
+        let activity = downloads.activity();
+        let bars = speed_bars(downloads.speeds());
+        // While something is downloading: its picture, and the speed,
+        // large, with its graph.
+        let graph = activity.map(|activity| {
+            let item = &activity.item;
+            let art = poster(item, &client, art_width(item, GRAPH_ART_H), GRAPH_ART_H, cx)
+                // In a narrow window the picture gives way to the graph.
+                .flex_shrink_1();
+            let speed = div()
+                .flex_1()
+                .min_w(px(310.))
                 .flex()
                 .flex_col()
-                .gap_3()
+                .justify_between()
                 .child(
                     div()
                         .flex()
                         .items_end()
                         .gap_3()
-                        .child(div().text_2xl().child(speed_label(activity.speed)))
                         .child(
                             div()
+                                .flex_none()
+                                .text_2xl()
+                                .child(speed_label(activity.speed)),
+                        )
+                        // Takes the free space, and is the one to be cut
+                        // short when there is too little.
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
                                 .pb_1()
                                 .text_color(rgb(MUTED))
                                 .child(format!("Peak {}", speed_label(activity.peak))),
                         )
-                        .child(div().flex_1())
                         .child(
                             div()
+                                .flex_none()
                                 .pb_1()
                                 .text_color(rgb(MUTED))
                                 .child(progress_label(&activity)),
@@ -2123,8 +2175,18 @@ impl AppView {
                         .gap(px(2.))
                         .border_b_1()
                         .border_color(rgb(HOVER))
-                        .children(speed_bars(downloads.speeds())),
-                )
+                        .children(bars),
+                );
+            div()
+                .flex_none()
+                .mb_3()
+                .p_4()
+                .rounded_lg()
+                .bg(rgb(PANEL))
+                .flex()
+                .gap_4()
+                .child(art)
+                .child(speed)
         });
         let mut column = div()
             .id("downloads")
@@ -2134,7 +2196,6 @@ impl AppView {
             .track_scroll(&self.body_scroll)
             .flex()
             .flex_col()
-            .gap_1()
             .children(graph);
         // What is running or waiting comes first, in the order it will
         // run; waiting rows can be dragged onto each other to change it.
@@ -2174,23 +2235,17 @@ impl AppView {
             }
             let done = state == State::Done;
             let target = item.clone();
+            // The download button says the rest: queued, how far, or saved.
             let status = match &state {
-                State::Queued => "Queued".to_string(),
-                State::Active if paused => "Paused".to_string(),
-                State::Active => format!("{:.0}%", fraction * 100.),
-                State::Done => "Play".to_string(),
-                State::Failed(error) => format!("Failed: {error}"),
+                State::Active if paused => Some("Paused".to_string()),
+                State::Failed(error) => Some(format!("Failed: {error}")),
+                _ => None,
             };
+            let grip = if state == State::Queued { "≡" } else { "" };
+            let art = row_art(&item, &client, cx);
             column = column.child(
-                div()
-                    .id(SharedString::from(format!("dlrow-{}", item.id)))
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .hover(|s| s.bg(rgb(HOVER)))
+                list_row(format!("dlrow-{}", item.id))
+                    .flex_none()
                     .when(done, |row| {
                         row.cursor_pointer()
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -2210,16 +2265,15 @@ impl AppView {
                                     downloads.move_queued(&drag.id, &onto, cx)
                                 })
                             }))
-                            .child(div().text_color(rgb(MUTED)).child("≡"))
                     })
-                    // The running row keeps the grip's space, so the names
-                    // in the queue line up.
-                    .when(state == State::Active, |row| {
-                        row.child(div().invisible().child("≡"))
-                    })
+                    .child(lead_cell(grip))
+                    .child(art)
                     .child(
                         div()
                             .flex_1()
+                            // The name gets most of the room it shares with
+                            // the progress bar.
+                            .flex_grow(3.)
                             .min_w(px(0.))
                             .flex()
                             .flex_col()
@@ -2235,7 +2289,8 @@ impl AppView {
                     .when(state == State::Active, |row| {
                         row.child(
                             div()
-                                .w(px(160.))
+                                .flex_1()
+                                .max_w(px(160.))
                                 .h(px(4.))
                                 .rounded_full()
                                 .bg(rgb(HOVER))
@@ -2248,20 +2303,15 @@ impl AppView {
                                 ),
                         )
                     })
-                    // Same idea as on the episode rows: a minimum width that
-                    // fits "Queued", so the progress bar does not jump as
-                    // the status changes. Only an error message is wider.
-                    .child(
+                    .children(status.map(|status| {
                         div()
-                            .min_w(px(56.))
                             .max_w(px(260.))
                             .flex_none()
-                            .flex()
-                            .justify_end()
                             .truncate()
-                            .text_color(rgb(if done { ACCENT } else { MUTED }))
-                            .child(status),
-                    )
+                            .text_color(rgb(MUTED))
+                            .child(status)
+                    }))
+                    .child(runtime_cell(&item))
                     .child(self.download_cell(&item, cx)),
             );
         }
@@ -2700,7 +2750,7 @@ impl AppView {
                                 others => format!("{state}, {others} more to go"),
                             },
                         ))
-                        .child(div().truncate().child(activity.name))
+                        .child(div().truncate().child(activity.item.name))
                         .child(div().text_xs().text_color(rgb(MUTED)).child(progress)),
                 )
                 .child(
