@@ -2920,13 +2920,9 @@ impl AppView {
                         .items_center()
                         .gap_3()
                         .bg(rgba(0x00000090))
-                        .child(
-                            button("video-close", "←  Stop")
-                                .bg(rgba(0xffffff18))
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.close_video(window, cx)),
-                                ),
-                        )
+                        .child(button("video-close", "←").bg(rgba(0xffffff18)).on_click(
+                            cx.listener(|this, _, window, cx| this.close_video(window, cx)),
+                        ))
                         .child(
                             div()
                                 .flex_1()
