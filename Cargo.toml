@@ -2,6 +2,8 @@
 name = "ferrofin"
 version = "0.1.0"
 edition = "2024"
+description = "A desktop client for Jellyfin"
+license = "GPL-3.0-or-later"
 
 [features]
 default = ["mpv"]

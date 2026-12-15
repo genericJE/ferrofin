@@ -1,3 +1,13 @@
+//! Ferrofin, a desktop client for Jellyfin.
+//!
+//! Copyright (C) 2026 John Eric
+//!
+//! This program is free software: you can redistribute it and/or modify it
+//! under the terms of the GNU General Public License as published by the
+//! Free Software Foundation, either version 3 of the License, or (at your
+//! option) any later version. It comes without any warranty. See LICENSE.
+//! The app icon has a license of its own, see assets/app-icon/LICENSE.md.
+
 mod api;
 mod assets;
 mod config;
