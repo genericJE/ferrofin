@@ -5,21 +5,28 @@
 //! rather than raw key events, so dead keys, IME composition and tools that
 //! inject text, such as a password manager's auto-type, all work.
 
+use crate::assets;
 use gpui::{
     Bounds, Context, ElementInputHandler, EntityInputHandler, EventEmitter, FocusHandle,
     KeyDownEvent, Pixels, SharedString, UTF16Selection, Window, canvas, div, prelude::*, px, rgb,
+    svg,
 };
 use std::ops::Range;
 
 pub enum FieldEvent {
     Submit,
     Tab,
+    /// The text is different now, by typing or otherwise.
+    Changed,
 }
 
 pub struct TextField {
     pub text: String,
     placeholder: SharedString,
     masked: bool,
+    /// Shows a button that empties the field. Escape does the same, and
+    /// leaves the field if it is empty already.
+    clearable: bool,
     /// Byte range of text still being composed (dead key or IME).
     marked: Option<Range<usize>>,
     pub focus: FocusHandle,
@@ -33,28 +40,49 @@ impl TextField {
             text: String::new(),
             placeholder: placeholder.to_string().into(),
             masked,
+            clearable: false,
             marked: None,
             focus: cx.focus_handle(),
         }
     }
 
-    fn key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    pub fn clearable(mut self) -> Self {
+        self.clearable = true;
+        self
+    }
+
+    /// Empties the field without reporting a change, for when its text no
+    /// longer means anything.
+    pub fn reset(&mut self, cx: &mut Context<Self>) {
+        self.text.clear();
+        self.marked = None;
+        cx.notify();
+    }
+
+    fn clear(&mut self, cx: &mut Context<Self>) {
+        self.reset(cx);
+        cx.emit(FieldEvent::Changed);
+    }
+
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         let command = keystroke.modifiers.platform || keystroke.modifiers.control;
         match keystroke.key.as_str() {
             "enter" => cx.emit(FieldEvent::Submit),
             "tab" => cx.emit(FieldEvent::Tab),
-            "backspace" if command || keystroke.modifiers.alt => {
-                self.text.clear();
-                self.marked = None;
-            }
+            "escape" if self.clearable && self.text.is_empty() => window.blur(cx),
+            "escape" if self.clearable => self.clear(cx),
+            "backspace" if self.text.is_empty() => {}
+            "backspace" if command || keystroke.modifiers.alt => self.clear(cx),
             "backspace" => {
                 self.text.pop();
                 self.marked = None;
+                cx.emit(FieldEvent::Changed);
             }
             "v" if command => {
                 if let Some(pasted) = cx.read_from_clipboard().and_then(|item| item.text()) {
                     self.text.extend(pasted.chars().filter(|c| !c.is_control()));
+                    cx.emit(FieldEvent::Changed);
                 }
             }
             // Everything else is left alone, so the platform turns it into
@@ -153,6 +181,7 @@ impl EntityInputHandler for TextField {
     ) {
         self.replace(range_utf16, new_text);
         self.marked = None;
+        cx.emit(FieldEvent::Changed);
         cx.notify();
     }
 
@@ -172,6 +201,7 @@ impl EntityInputHandler for TextField {
                 .map(char::len_utf8)
                 .sum::<usize>();
         self.marked = (start < end).then_some(start..end);
+        cx.emit(FieldEvent::Changed);
         cx.notify();
     }
 
@@ -210,6 +240,14 @@ impl Render for TextField {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
             .on_click(cx.listener(|this, _, window, cx| window.focus(&this.focus, cx)))
+            // gpui keeps the focus where it is when something that takes
+            // none is pressed, which would leave the cursor here.
+            .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                if this.focus.is_focused(window) {
+                    window.blur(cx);
+                    cx.notify();
+                }
+            }))
             .h(px(34.))
             .px_3()
             .flex()
@@ -220,16 +258,35 @@ impl Render for TextField {
             .border_color(rgb(if focused { 0x00a4dc } else { 0x2a2f3b }))
             .overflow_hidden()
             .cursor_text()
-            .child(if empty && !focused {
+            // As wide as the text, up to the field's width; beyond that the
+            // end stays in view, where typing happens.
+            .child(
                 div()
-                    .text_color(rgb(0x6b7180))
-                    .child(self.placeholder.clone())
-            } else {
-                div().child(shown)
-            })
-            .when(focused, |field| {
-                field.child(div().w(px(1.5)).h(px(16.)).ml(px(1.)).bg(rgb(0xe6e8ee)))
-            })
+                    .min_w(px(0.))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(if empty && !focused {
+                        div()
+                            .flex_none()
+                            .text_color(rgb(0x6b7180))
+                            .child(self.placeholder.clone())
+                    } else {
+                        div().flex_none().child(shown)
+                    })
+                    .when(focused, |text| {
+                        text.child(
+                            div()
+                                .flex_none()
+                                .w(px(1.5))
+                                .h(px(16.))
+                                .ml(px(1.))
+                                .bg(rgb(0xe6e8ee)),
+                        )
+                    }),
+            )
             // Registers this field with the platform's text input system
             // for as long as it is painted and focused.
             .child({
@@ -243,6 +300,36 @@ impl Render for TextField {
                 )
                 .absolute()
                 .size_full()
+            })
+            .when(self.clearable && !empty, |field| {
+                field.child(div().flex_1()).child(
+                    div()
+                        .id("field-clear")
+                        .group("field-clear")
+                        .flex_none()
+                        .size(px(20.))
+                        .ml_1()
+                        .mr(px(-6.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .cursor_pointer()
+                        .hover(|button| button.bg(rgb(0x252a36)))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.clear(cx);
+                            // Ready for new text.
+                            window.focus(&this.focus, cx);
+                        }))
+                        .child(
+                            svg()
+                                .path(assets::CLOSE)
+                                .size(px(14.))
+                                .text_color(rgb(0x8b91a1))
+                                .group_hover("field-clear", |icon| icon.text_color(rgb(0xe6e8ee))),
+                        ),
+                )
             })
     }
 }

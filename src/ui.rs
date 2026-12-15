@@ -15,8 +15,9 @@ use anyhow::Result;
 use gpui::{
     Anchor, Animation, AnimationExt, AnyElement, App, ClickEvent, Context, Div, DragMoveEvent,
     Entity, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, PathPromptOptions,
-    ScrollEvent, ScrollHandle, SharedString, Stateful, Subscription, UniformListScrollHandle,
-    Window, anchored, deferred, div, img, prelude::*, px, relative, rgb, rgba, svg, uniform_list,
+    ScrollEvent, ScrollHandle, ScrollStrategy, SharedString, Stateful, Subscription,
+    UniformListScrollHandle, Window, anchored, deferred, div, img, prelude::*, px, relative, rgb,
+    rgba, svg, uniform_list,
 };
 use std::ops::Range;
 use std::path::PathBuf;
@@ -92,6 +93,8 @@ const SPEED_UNITS: [(&str, SpeedUnit); 2] =
     [("Mbit/s", SpeedUnit::Bits), ("MB/s", SpeedUnit::Bytes)];
 /// How often to check whether an unreachable server is back.
 const PROBE_INTERVAL: Duration = Duration::from_secs(15);
+/// How long to wait for more typing before searching.
+const SEARCH_DELAY: Duration = Duration::from_millis(250);
 /// Side length of an icon button; matches the height of a text button.
 const ICON_BUTTON: f32 = 32.;
 const TOGGLE_W: f32 = 40.;
@@ -178,6 +181,11 @@ pub struct AppView {
     busy: bool,
     views: Vec<Item>,
     pages: Vec<Page>,
+    /// What was searched for, if the first of `pages` shows its results.
+    searching: Option<String>,
+    /// Counts changes to the search field, so that only the last of
+    /// several in quick succession is acted on.
+    search_edits: usize,
     next_page: u64,
     cols: usize,
     /// A background copy of the library into the database is running.
@@ -551,7 +559,7 @@ impl AppView {
             cx.new(|cx| TextField::new("Server, e.g. http://192.168.1.10:8096", false, cx));
         let username = cx.new(|cx| TextField::new("User name", false, cx));
         let password = cx.new(|cx| TextField::new("Password", true, cx));
-        let search = cx.new(|cx| TextField::new("Search", false, cx));
+        let search = cx.new(|cx| TextField::new("Search", false, cx).clearable());
         server.update(cx, |field, _| field.text = config.server.clone());
         username.update(cx, |field, _| field.text = config.username.clone());
 
@@ -591,10 +599,10 @@ impl AppView {
                 async {}
             }),
             cx.observe(&downloads, |_, _, cx| cx.notify()),
-            cx.subscribe_in(&search, window, |this, _, event, _, cx| {
-                if matches!(event, FieldEvent::Submit) {
-                    this.open_search(cx);
-                }
+            cx.subscribe_in(&search, window, |this, _, event, _, cx| match event {
+                FieldEvent::Changed => this.search_changed(cx),
+                FieldEvent::Submit => this.search_now(cx),
+                FieldEvent::Tab => {}
             }),
         ];
         let fields = [server.clone(), username.clone(), password.clone()];
@@ -604,6 +612,7 @@ impl AppView {
                 field,
                 window,
                 move |this, _, event, window, cx| match event {
+                    FieldEvent::Changed => {}
                     FieldEvent::Submit => this.login(cx),
                     FieldEvent::Tab => {
                         let focus = next.read(cx).focus.clone();
@@ -625,6 +634,8 @@ impl AppView {
             busy: false,
             views: Vec::new(),
             pages: Vec::new(),
+            searching: None,
+            search_edits: 0,
             next_page: 0,
             cols: 4,
             syncing: false,
@@ -867,7 +878,7 @@ impl AppView {
         self.client = None;
         self.login_error = None;
         self.views.clear();
-        self.pages.clear();
+        self.close_pages(cx);
         self.show_video = false;
         cx.notify();
     }
@@ -905,6 +916,15 @@ impl AppView {
             body: ScrollHandle::new(),
         });
         self.next_page
+    }
+
+    /// Closes everything, the search included, before opening another part
+    /// of the app.
+    fn close_pages(&mut self, cx: &mut Context<Self>) {
+        self.pages.clear();
+        self.searching = None;
+        self.search_edits += 1;
+        self.search.update(cx, |field, cx| field.reset(cx));
     }
 
     /// Runs `work` on a background thread and hands its result to `apply`,
@@ -992,7 +1012,7 @@ impl AppView {
     }
 
     fn open_home(&mut self, cx: &mut Context<Self>) {
-        self.pages.clear();
+        self.close_pages(cx);
         let id = self.page(cx, Kind::Home, "Home", None);
         self.load(
             id,
@@ -1008,7 +1028,7 @@ impl AppView {
             return;
         };
         if root {
-            self.pages.clear();
+            self.close_pages(cx);
         }
         let id = self.page(cx, Kind::Grid, &view.name, Some(view.clone()));
         let view = view.clone();
@@ -1052,30 +1072,89 @@ impl AppView {
         cx.notify();
     }
 
-    fn open_search(&mut self, cx: &mut Context<Self>) {
+    /// Searches shortly after the last change to the field. Emptying it
+    /// leaves the page as it is.
+    fn search_changed(&mut self, cx: &mut Context<Self>) {
+        self.search_edits += 1;
+        let edit = self.search_edits;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SEARCH_DELAY).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.search_edits == edit {
+                    this.search_now(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Searches for what is in the field. The results before stay on
+    /// screen until the new ones are there.
+    fn search_now(&mut self, cx: &mut Context<Self>) {
+        self.search_edits += 1;
         let term = self.search.read(cx).text.trim().to_string();
         if term.is_empty() {
             return;
         }
-        self.pages.clear();
-        let id = self.page(cx, Kind::Grid, &format!("Results for \"{term}\""), None);
-        self.load(
-            id,
-            cx,
-            move |client| library::search(&client, &term),
-            |page, items| page.items = items,
-        );
+        let id = if let Some(shown) = &mut self.searching {
+            // Back from anything opened from the results.
+            self.pages.truncate(1);
+            cx.notify();
+            if *shown == term && self.pages[0].error.is_none() {
+                return;
+            }
+            *shown = term.clone();
+            self.pages[0].loading = true;
+            self.pages[0].id
+        } else {
+            self.pages.clear();
+            self.searching = Some(term.clone());
+            self.page(cx, Kind::Grid, "Search", None)
+        };
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let work = cx.background_spawn({
+            let term = term.clone();
+            async move { library::search(&client, &term) }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                // Another search has taken over.
+                if this.searching.as_ref() != Some(&term) {
+                    return;
+                }
+                let Some(page) = this.pages.iter_mut().find(|p| p.id == id) else {
+                    return;
+                };
+                page.title = format!("Results for \"{term}\"");
+                page.loading = false;
+                page.error = None;
+                page.items.clear();
+                page.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                match result {
+                    Ok(loaded) => {
+                        page.offline = loaded.offline;
+                        page.items = loaded.data;
+                    }
+                    Err(error) => this.fail(id, error, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
     fn open_downloads(&mut self, cx: &mut Context<Self>) {
-        self.pages.clear();
+        self.close_pages(cx);
         self.page(cx, Kind::Downloads, "Downloads", None);
         cx.notify();
     }
 
     fn open_settings(&mut self, cx: &mut Context<Self>) {
-        self.pages.clear();
+        self.close_pages(cx);
         self.page(cx, Kind::Settings, "Settings", None);
         // The subtitle preview runs a small player of its own, so it only
         // exists while this page is open.
