@@ -11,6 +11,7 @@ use crate::input::{FieldEvent, TextField};
 use crate::library::{self, Loaded};
 use crate::player::{Player, PlayerEvent, Track};
 use crate::preview::{self, Preview};
+use crate::sort::{Sort, SortBy};
 use crate::store;
 use anyhow::Result;
 use gpui::{
@@ -97,6 +98,8 @@ const SPEED_UNITS: [(&str, SpeedUnit); 2] =
 const PROBE_INTERVAL: Duration = Duration::from_secs(15);
 /// How long to wait for more typing before searching.
 const SEARCH_DELAY: Duration = Duration::from_millis(250);
+/// Name of the setting that keeps how the libraries are sorted.
+const SORTS_SETTING: &str = "library_sorts";
 /// Choices for the watched state of a film, and of a show, for which the
 /// server does not say whether it was started.
 const WATCHED: [(&str, Watched); 3] = [
@@ -105,6 +108,14 @@ const WATCHED: [(&str, Watched); 3] = [
     ("Watched", Watched::Yes),
 ];
 const WATCHED_SHOWS: [(&str, Watched); 2] = [WATCHED[0], WATCHED[2]];
+/// Ways to sort films; shows have no length of their own.
+const SORTS: [(&str, SortBy); 5] = [
+    ("Name", SortBy::Name),
+    ("Date added", SortBy::Added),
+    ("Release date", SortBy::Released),
+    ("Rating", SortBy::Rating),
+    ("Length", SortBy::Length),
+];
 /// Choices for the lowest rating.
 const RATINGS: [u8; 5] = [9, 8, 7, 6, 5];
 /// Side length of an icon button; matches the height of a text button.
@@ -119,6 +130,7 @@ const DROPDOWN_W: f32 = 150.;
 /// Width of the menu that lists the filters, and of the list of choices
 /// for one of them that opens to its left.
 const FILTER_MENU_W: f32 = 230.;
+const SORT_MENU_W: f32 = 170.;
 const FILTER_LIST_W: f32 = 200.;
 const FILTER_LIST_MAX_H: f32 = 480.;
 /// Height of a row in either, the space around the rows, and between the
@@ -210,6 +222,8 @@ pub struct AppView {
     /// What each library is narrowed down to, by its id; kept until the
     /// app is closed.
     filters: HashMap<String, Filter>,
+    /// How each library is sorted, by its id; kept for good.
+    sorts: HashMap<String, Sort>,
     next_page: u64,
     cols: usize,
     /// A background copy of the library into the database is running.
@@ -405,7 +419,7 @@ fn menu_box(id: String, width: f32, max_height: f32) -> Stateful<Div> {
         .occlude()
 }
 
-/// A row in the filter menu or in one of its lists.
+/// A row in the filter menu, in one of its lists or in the sort menu.
 fn filter_row(id: String, label: impl Into<SharedString>) -> Stateful<Div> {
     div()
         .id(SharedString::from(id))
@@ -757,6 +771,9 @@ impl AppView {
             searching: None,
             search_edits: 0,
             filters: HashMap::new(),
+            sorts: store::setting(SORTS_SETTING)
+                .and_then(|json| serde_json::from_str(&json).ok())
+                .unwrap_or_default(),
             next_page: 0,
             cols: 4,
             syncing: false,
@@ -2060,7 +2077,8 @@ impl AppView {
             )
     }
 
-    /// The library of films or shows on screen, which can be filtered.
+    /// The library of films or shows on screen, which can be filtered and
+    /// sorted.
     fn filterable(&self) -> Option<&Item> {
         let page = self.pages.last().filter(|page| page.kind == Kind::Grid)?;
         page.item
@@ -2068,8 +2086,18 @@ impl AppView {
             .filter(|view| matches!(view.collection_type.as_deref(), Some("movies" | "tvshows")))
     }
 
-    /// Which of a page's items to list, by their place in it.
+    /// Which of a page's items to list, by their place in it, sorted.
     fn shown(&self, page: &Page, cx: &App) -> Vec<usize> {
+        let mut places = self.filtered(page, cx);
+        let sort = page.item.as_ref().and_then(|v| self.sorts.get(&v.id));
+        if let Some(sort) = sort {
+            sort.apply(&page.items, &mut places);
+        }
+        places
+    }
+
+    /// Which of a page's items the filter leaves, by their place in it.
+    fn filtered(&self, page: &Page, cx: &App) -> Vec<usize> {
         let filter = page.item.as_ref().and_then(|v| self.filters.get(&v.id));
         let Some(filter) = filter.filter(|filter| !filter.is_empty()) else {
             return (0..page.items.len()).collect();
@@ -2100,6 +2128,21 @@ impl AppView {
         cx.notify();
     }
 
+    fn change_sort(&mut self, by: SortBy, cx: &mut Context<Self>) {
+        let Some(id) = self.filterable().map(|view| view.id.clone()) else {
+            return;
+        };
+        let sort = self.sorts.entry(id).or_default();
+        *sort = sort.pick(by);
+        if let Ok(json) = serde_json::to_string(&self.sorts) {
+            store::set_setting(SORTS_SETTING, Some(&json));
+        }
+        if let Some(page) = self.pages.last() {
+            page.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        }
+        cx.notify();
+    }
+
     /// Lists the choices for one filter, with the one made, at `place`,
     /// in view.
     fn open_filter(&mut self, title: &'static str, place: Option<usize>, cx: &mut Context<Self>) {
@@ -2113,32 +2156,104 @@ impl AppView {
         }
     }
 
-    /// The button at the top of a library of films or shows that opens
-    /// the menu to filter it. It lights up while a filter is set.
-    fn render_filters(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
-        const ID: &str = "filters";
-        let view = self.filterable()?;
-        let filter = self.filters.get(&view.id).cloned().unwrap_or_default();
-        let trigger = div()
-            .id(ID)
+    /// A button at the top of a library that opens the menu `id`.
+    fn library_button(
+        &self,
+        id: &'static str,
+        icon: &'static str,
+        lit: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let button = div()
+            .id(id)
             .size(px(ICON_BUTTON))
             .flex()
             .items_center()
             .justify_center()
             .rounded_md()
             .hover(|button| button.bg(rgb(HOVER)))
-            .when(self.open_menu == Some(ID), |button| button.bg(rgb(HOVER)))
+            .when(self.open_menu == Some(id), |button| button.bg(rgb(HOVER)))
             .cursor_pointer()
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(ID, cx)))
-            .child(
-                svg()
-                    .path(assets::FILTER)
-                    .size(px(18.))
-                    .text_color(rgb(if filter.is_empty() { MUTED } else { ACCENT })),
-            );
-        let wrapper = div().relative().flex_none().child(trigger);
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_menu(id, cx)))
+            .child(svg().path(icon).size(px(18.)).text_color(rgb(if lit {
+                ACCENT
+            } else {
+                MUTED
+            })));
+        div().relative().flex_none().child(button)
+    }
+
+    /// Puts an open menu below its button.
+    fn with_menu(
+        &self,
+        button: Div,
+        id: &'static str,
+        menu: impl IntoElement,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        // Covers the window, so that a press outside the menu only closes it
+        // and does not also open the film underneath.
+        let window_size = window.viewport_size();
+        let backdrop = anchored().position(gpui::point(px(0.), px(0.))).child(
+            div()
+                .w(window_size.width)
+                .h(window_size.height)
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| this.close_menu(id, cx)),
+                ),
+        );
+        let menu = anchored().anchor(Anchor::TopRight).child(menu);
+        button.child(deferred(backdrop).with_priority(1)).child(
+            div()
+                .absolute()
+                .right_0()
+                .top_full()
+                .mt_1()
+                .child(deferred(menu).with_priority(2)),
+        )
+    }
+
+    /// The button to sort a library of films or shows, with its menu. An
+    /// arrow shows which way round the current order goes.
+    fn render_sort(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
+        const ID: &str = "sort";
+        let view = self.filterable()?;
+        let sort = self.sorts.get(&view.id).copied().unwrap_or_default();
+        let shows = view.collection_type.as_deref() == Some("tvshows");
+        let button = self.library_button(ID, assets::SORT, false, cx);
         if self.open_menu != Some(ID) {
-            return Some(wrapper);
+            return Some(button);
+        }
+        let room = f32::from(window.viewport_size().height) - 100.;
+        let mut menu = menu_box("sort-menu".into(), SORT_MENU_W, room).p(px(FILTER_PAD));
+        for (label, by) in SORTS {
+            if shows && by == SortBy::Length {
+                continue;
+            }
+            let arrow = if sort.ascending() { "↑" } else { "↓" };
+            menu = menu.child(
+                filter_row(format!("sort-{label}"), label)
+                    .when(by == sort.by, |row| {
+                        row.child(div().flex_none().text_color(rgb(ACCENT)).child(arrow))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| this.change_sort(by, cx))),
+            );
+        }
+        Some(self.with_menu(button, ID, menu, window, cx))
+    }
+
+    /// The button at the top of a library of films or shows that opens
+    /// the menu to filter it. It lights up while a filter is set.
+    fn render_filters(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
+        const ID: &str = "filters";
+        let view = self.filterable()?;
+        let filter = self.filters.get(&view.id).cloned().unwrap_or_default();
+        let button = self.library_button(ID, assets::FILTER, !filter.is_empty(), cx);
+        if self.open_menu != Some(ID) {
+            return Some(button);
         }
 
         // Offer what there is, and always the current choice, which may
@@ -2229,37 +2344,13 @@ impl AppView {
             menu = menu.child(no_list(clear, cx));
         }
 
-        // Covers the window, so that a press outside the menu only closes it
-        // and does not also open the film underneath.
-        let window_size = window.viewport_size();
-        let backdrop = anchored().position(gpui::point(px(0.), px(0.))).child(
-            div()
-                .w(window_size.width)
-                .h(window_size.height)
-                .occlude()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| this.close_menu(ID, cx)),
-                ),
-        );
-        let menus = anchored().anchor(Anchor::TopRight).child(
-            div()
-                .flex()
-                .items_start()
-                .gap(px(FILTER_PAD))
-                .children(open)
-                .child(menu),
-        );
-        Some(
-            wrapper.child(deferred(backdrop).with_priority(1)).child(
-                div()
-                    .absolute()
-                    .right_0()
-                    .top_full()
-                    .mt_1()
-                    .child(deferred(menus).with_priority(2)),
-            ),
-        )
+        let menus = div()
+            .flex()
+            .items_start()
+            .gap(px(FILTER_PAD))
+            .children(open)
+            .child(menu);
+        Some(self.with_menu(button, ID, menus, window, cx))
     }
 
     fn render_grid(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -3809,7 +3900,7 @@ impl AppView {
                 page.title.clone(),
                 page.loading,
                 page.error.clone(),
-                self.shown(page, cx).len() + page.sections.len(),
+                self.filtered(page, cx).len() + page.sections.len(),
                 Some(&page.kind),
             ),
             None => (String::new(), false, None, 0, None),
@@ -3867,7 +3958,14 @@ impl AppView {
                         )
                     })
                     .child(div().flex_1())
-                    .children(self.render_filters(window, cx)),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .gap_1()
+                            .children(self.render_sort(window, cx))
+                            .children(self.render_filters(window, cx)),
+                    ),
             )
             .when(api::is_offline(), |content| {
                 content.child(

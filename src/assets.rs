@@ -12,8 +12,10 @@ pub const PLAY: &str = "icons/play.svg";
 pub const ARROW_UP: &str = "icons/arrow-up.svg";
 pub const CLOSE: &str = "icons/close.svg";
 pub const FILTER: &str = "icons/filter.svg";
+pub const SORT: &str = "icons/sort.svg";
 
-const ICONS: [(&str, &[u8]); 7] = [
+const ICONS: [(&str, &[u8]); 8] = [
+    (SORT, include_bytes!("../assets/icons/sort.svg")),
     (FILTER, include_bytes!("../assets/icons/filter.svg")),
     (CLOSE, include_bytes!("../assets/icons/close.svg")),
     (ARROW_UP, include_bytes!("../assets/icons/arrow-up.svg")),

@@ -14,6 +14,7 @@ mod mpv;
 mod mpv;
 mod player;
 mod preview;
+mod sort;
 mod store;
 mod ui;
 

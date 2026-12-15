@@ -56,6 +56,9 @@ pub struct Item {
     pub official_rating: Option<String>,
     pub child_count: Option<i32>,
     pub genres: Vec<String>,
+    /// When it was added to the library, and when it came out.
+    pub date_created: Option<String>,
+    pub premiere_date: Option<String>,
 }
 
 impl Item {
@@ -372,7 +375,7 @@ pub struct Client {
     agent: ureq::Agent,
 }
 
-const FIELDS: &str = "Overview,PrimaryImageAspectRatio,ChildCount,Genres";
+const FIELDS: &str = "Overview,PrimaryImageAspectRatio,ChildCount,Genres,DateCreated";
 
 /// Set when a request could not reach the server at all, cleared by the
 /// next one that does. While set, requests fail at once instead of each
