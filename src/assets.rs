@@ -9,8 +9,10 @@ pub const FULLSCREEN: &str = "icons/fullscreen.svg";
 pub const FULLSCREEN_EXIT: &str = "icons/fullscreen-exit.svg";
 pub const PAUSE: &str = "icons/pause.svg";
 pub const PLAY: &str = "icons/play.svg";
+pub const ARROW_UP: &str = "icons/arrow-up.svg";
 
-const ICONS: [(&str, &[u8]); 4] = [
+const ICONS: [(&str, &[u8]); 5] = [
+    (ARROW_UP, include_bytes!("../assets/icons/arrow-up.svg")),
     (PAUSE, include_bytes!("../assets/icons/pause.svg")),
     (PLAY, include_bytes!("../assets/icons/play.svg")),
     (FULLSCREEN, include_bytes!("../assets/icons/fullscreen.svg")),

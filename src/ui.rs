@@ -2129,11 +2129,11 @@ impl AppView {
         let activity = downloads.activity();
         // What is at the top of the page is not listed again below.
         let current = activity.as_ref().map(|activity| activity.item.id.clone());
-        let rows: Vec<(Item, State)> = downloads
+        let rows: Vec<(Item, State, f32)> = downloads
             .list
             .iter()
             .filter(|d| Some(&d.item.id) != current.as_ref())
-            .map(|d| (d.item.clone(), d.state.clone()))
+            .map(|d| (d.item.clone(), d.state.clone(), d.fraction()))
             .collect();
         let unit = self.config.speed_unit;
         let bars = speed_bars(downloads.speeds());
@@ -2189,20 +2189,7 @@ impl AppView {
                 .flex()
                 .items_center()
                 .gap_3()
-                .child(
-                    div()
-                        .flex_1()
-                        .h(px(4.))
-                        .rounded_full()
-                        .bg(rgb(HOVER))
-                        .child(
-                            div()
-                                .h_full()
-                                .rounded_full()
-                                .w(relative(activity.fraction))
-                                .bg(rgb(ACCENT)),
-                        ),
-                )
+                .child(progress_bar(activity.fraction).flex_1())
                 .child(div().flex_none().text_color(rgb(MUTED)).child(if paused {
                     format!("Paused  ·  {progress}")
                 } else {
@@ -2221,6 +2208,12 @@ impl AppView {
                 .p_4()
                 .rounded_lg()
                 .bg(rgb(PANEL))
+                // A waiting row dropped here is downloaded now.
+                .drag_over::<QueueDrag>(|style, _, _, _| style.bg(rgb(DROP_TARGET)))
+                .on_drop(cx.listener(|this, drag: &QueueDrag, _, cx| {
+                    this.downloads
+                        .update(cx, |downloads, cx| downloads.start_now(&drag.id, cx))
+                }))
                 .flex()
                 .gap_4()
                 .child(art)
@@ -2249,7 +2242,7 @@ impl AppView {
         // can be dragged onto each other to change it.
         let (queue, rest): (Vec<_>, Vec<_>) = rows
             .into_iter()
-            .partition(|(_, state)| *state == State::Queued);
+            .partition(|(_, state, _)| *state == State::Queued);
         let queued = queue.len();
         let heading = |label: String| {
             div()
@@ -2259,7 +2252,7 @@ impl AppView {
                 .text_color(rgb(MUTED))
                 .child(label)
         };
-        for (index, (item, state)) in queue.into_iter().chain(rest).enumerate() {
+        for (index, (item, state, fraction)) in queue.into_iter().chain(rest).enumerate() {
             if queued > 0 && index == 0 {
                 column = column.child(heading(format!("Queue ({queued})")));
             }
@@ -2268,8 +2261,11 @@ impl AppView {
             }
             let done = state == State::Done;
             let target = item.clone();
+            // Set aside for another download; what it has is kept.
+            let begun = state == State::Queued && fraction > 0.0;
             // The download button says the rest: queued or saved.
             let status = match &state {
+                State::Queued if begun => Some(format!("{:.0}%", fraction * 100.)),
                 State::Failed(error) => Some(format!("Failed: {error}")),
                 _ => None,
             };
@@ -2277,6 +2273,7 @@ impl AppView {
             let art = row_art(&item, &client, cx);
             column = column.child(
                 list_row(format!("dlrow-{}", item.id))
+                    .group("dlrow")
                     .flex_none()
                     .when(done, |row| {
                         row.cursor_pointer()
@@ -2303,6 +2300,9 @@ impl AppView {
                     .child(
                         div()
                             .flex_1()
+                            // The name gets most of the room it shares with
+                            // a progress bar.
+                            .flex_grow(3.)
                             .min_w(px(0.))
                             .flex()
                             .flex_col()
@@ -2315,6 +2315,9 @@ impl AppView {
                                     .child(item.subtitle()),
                             ),
                     )
+                    .when(begun, |row| {
+                        row.child(progress_bar(fraction).flex_1().max_w(px(160.)))
+                    })
                     .children(status.map(|status| {
                         div()
                             .max_w(px(260.))
@@ -2323,6 +2326,19 @@ impl AppView {
                             .text_color(rgb(MUTED))
                             .child(status)
                     }))
+                    .when(state == State::Queued, |row| {
+                        let id = item.id.clone();
+                        row.child(
+                            icon_button(format!("dlnow-{id}"), assets::ARROW_UP)
+                                .opacity(0.)
+                                .group_hover("dlrow", |style| style.opacity(1.))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.downloads
+                                        .update(cx, |downloads, cx| downloads.start_now(&id, cx))
+                                })),
+                        )
+                    })
                     .child(runtime_cell(&item))
                     .child(self.download_cell(&item, cx)),
             );
@@ -3353,6 +3369,18 @@ fn speed_bars(speeds: &std::collections::VecDeque<f64>) -> Vec<Div> {
             div().flex_1().h(relative(height)).bg(rgb(ACCENT))
         })
         .collect()
+}
+
+/// How far something is, as a thin bar that also shows on a hovered row.
+/// The caller gives the width.
+fn progress_bar(fraction: f32) -> Div {
+    div().h(px(4.)).rounded_full().bg(rgb(0x323848)).child(
+        div()
+            .h_full()
+            .rounded_full()
+            .w(relative(fraction))
+            .bg(rgb(ACCENT)),
+    )
 }
 
 /// How much of the running downloads has arrived, as "85 of 160 MB".

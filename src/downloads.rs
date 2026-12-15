@@ -60,7 +60,23 @@ pub struct Progress {
     /// `total` is a guess (transcodes have no known size up front).
     estimated: AtomicBool,
     cancel: AtomicBool,
+    /// Another download goes first. One in parts stops, keeping its file;
+    /// one that cannot be gone on with later holds its connection and
+    /// waits, as it does for a pause.
+    aside: AtomicBool,
 }
+
+/// Why a download stopped that was set aside: not a failure.
+#[derive(Debug)]
+struct SetAside;
+
+impl std::fmt::Display for SetAside {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Set aside")
+    }
+}
+
+impl std::error::Error for SetAside {}
 
 #[derive(Clone, PartialEq)]
 pub enum State {
@@ -149,6 +165,29 @@ fn reorder(list: &mut Vec<Download>, id: &str, onto: &str) -> bool {
         }
         _ => false,
     }
+}
+
+/// Puts the waiting download `id` in the place of the active one, which
+/// becomes the first of those waiting. Says whether that was possible.
+fn promote(list: &mut Vec<Download>, id: &str) -> bool {
+    let Some(from) = list
+        .iter()
+        .position(|d| d.item.id == id && d.state == State::Queued)
+    else {
+        return false;
+    };
+    let mut chosen = list.remove(from);
+    chosen.state = State::Active;
+    let front = list
+        .iter()
+        .position(|d| matches!(d.state, State::Active | State::Queued))
+        .unwrap_or(list.len());
+    for download in list.iter_mut().filter(|d| d.state == State::Active) {
+        download.state = State::Queued;
+        download.progress.aside.store(true, Relaxed);
+    }
+    list.insert(front, chosen);
+    true
 }
 
 /// Sort key that puts episodes in season then episode order, and tracks in
@@ -452,6 +491,9 @@ fn fetch_part(
                 if progress.cancel.load(Relaxed) || stop.load(Relaxed) {
                     bail!("Cancelled");
                 }
+                if progress.aside.load(Relaxed) {
+                    bail!(SetAside);
+                }
                 // Paused: let go of the connection. The rest is asked for
                 // afresh on resuming.
                 if PAUSED.load(Relaxed) {
@@ -474,12 +516,19 @@ fn fetch_part(
             break;
         }
         let mut waited = false;
-        while PAUSED.load(Relaxed) && !progress.cancel.load(Relaxed) && !stop.load(Relaxed) {
+        while PAUSED.load(Relaxed)
+            && !progress.cancel.load(Relaxed)
+            && !progress.aside.load(Relaxed)
+            && !stop.load(Relaxed)
+        {
             std::thread::sleep(PAUSE_POLL);
             waited = true;
         }
         if progress.cancel.load(Relaxed) || stop.load(Relaxed) {
             bail!("Cancelled");
+        }
+        if progress.aside.load(Relaxed) {
+            bail!(SetAside);
         }
         if waited {
             // Stopping for a pause is not a failure.
@@ -764,9 +813,11 @@ fn fetch_new(
         let mut file = std::io::BufWriter::new(std::fs::File::create(&kept.partial)?);
         let mut buffer = vec![0u8; 256 * 1024];
         loop {
-            // This connection cannot be reopened part-way, so a pause
-            // holds it open and waits.
-            while PAUSED.load(Relaxed) && !progress.cancel.load(Relaxed) {
+            // This connection cannot be reopened part-way, so a pause, or
+            // another download going first, holds it open and waits.
+            while (PAUSED.load(Relaxed) || progress.aside.load(Relaxed))
+                && !progress.cancel.load(Relaxed)
+            {
                 std::thread::sleep(PAUSE_POLL);
             }
             if progress.cancel.load(Relaxed) {
@@ -798,20 +849,20 @@ fn restore_queue(finished: &[Download]) -> Vec<Download> {
     let items: Vec<Item> = store::setting(QUEUE)
         .and_then(|json| serde_json::from_str(&json).ok())
         .unwrap_or_default();
-    let mut interrupted = false;
     items
         .into_iter()
         .filter(|item| !finished.iter().any(|d| d.item.id == item.id))
-        .map(|item| {
+        .enumerate()
+        .map(|(index, item)| {
             let progress = Progress::default();
             let kept = Kept::load(&item.id);
             if let Some(kept) = kept.as_ref().filter(|kept| kept.usable()) {
                 progress.total.store(kept.total, Relaxed);
                 progress.done.store(kept.done(), Relaxed);
             }
-            // The one that was under way shows as such again.
-            let state = if kept.is_some() && !interrupted {
-                interrupted = true;
+            // The one that was under way shows as such again. Others that
+            // were begun had been set aside for it.
+            let state = if index == 0 && kept.is_some() {
                 State::Active
             } else {
                 State::Queued
@@ -944,6 +995,16 @@ impl Downloads {
     pub fn move_queued(&mut self, id: &str, onto: &str, cx: &mut Context<Self>) {
         if reorder(&mut self.list, id, onto) {
             self.save_queue();
+            cx.notify();
+        }
+    }
+
+    /// Downloads a waiting item now. The one that was running waits its
+    /// turn again, first in the queue, and keeps what it has.
+    pub fn start_now(&mut self, id: &str, cx: &mut Context<Self>) {
+        if promote(&mut self.list, id) {
+            self.save_queue();
+            self.pump(cx);
             cx.notify();
         }
     }
@@ -1117,6 +1178,9 @@ impl Downloads {
             // Not this download's fault, and the rest of the queue would
             // fail the same way: it stays active and goes on later.
             Err(_) if lost => self.hold(cx),
+            // Stopped to let another go first: it waits in the queue, or
+            // is active again already and gets a new thread.
+            Err(error) if error.is::<SetAside>() => {}
             Err(error) => download.state = State::Failed(error.to_string()),
         }
         self.save_queue();
@@ -1148,7 +1212,10 @@ impl Downloads {
         // One download at a time, so that it gets the whole line to the
         // server and the queue runs in the order shown. One that was
         // interrupted goes first.
-        let mut active = self.list.iter().any(|d| d.running);
+        let mut active = self
+            .list
+            .iter()
+            .any(|d| d.running && !d.progress.aside.load(Relaxed));
         let next = [State::Active, State::Queued]
             .iter()
             .find_map(|state| self.list.iter().position(|d| d.state == *state));
@@ -1160,31 +1227,37 @@ impl Downloads {
             active = true;
             let download = &mut self.list[index];
             download.state = State::Active;
-            download.running = true;
-            let progress = download.progress.clone();
-            let work = cx.background_spawn({
-                let client = client.clone();
-                let item = download.item.clone();
-                let dir = self.dir.clone();
-                let progress = progress.clone();
-                let quality = self.quality;
-                let audio_language = self.audio_language;
-                async move {
-                    let result = fetch(&client, &item, &dir, &progress, quality, audio_language);
-                    let lost = matches!(&result, Err(error) if error.is::<Unreachable>())
-                        && !client.probe();
-                    (result, lost)
-                }
-            });
-            cx.spawn(async move |this, cx| {
-                let (result, lost) = work.await;
-                let _ = this.update(cx, |this, cx| {
-                    this.fetched(&progress, result, lost, cx);
-                    this.pump(cx);
-                    cx.notify();
+            download.progress.aside.store(false, Relaxed);
+            // One that was set aside may still have its thread, which then
+            // goes on by itself.
+            if !download.running {
+                download.running = true;
+                let progress = download.progress.clone();
+                let work = cx.background_spawn({
+                    let client = client.clone();
+                    let item = download.item.clone();
+                    let dir = self.dir.clone();
+                    let progress = progress.clone();
+                    let quality = self.quality;
+                    let audio_language = self.audio_language;
+                    async move {
+                        let result =
+                            fetch(&client, &item, &dir, &progress, quality, audio_language);
+                        let lost = matches!(&result, Err(error) if error.is::<Unreachable>())
+                            && !client.probe();
+                        (result, lost)
+                    }
                 });
-            })
-            .detach();
+                cx.spawn(async move |this, cx| {
+                    let (result, lost) = work.await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.fetched(&progress, result, lost, cx);
+                        this.pump(cx);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
         }
 
         // Repaint progress bars and measure the speed while anything is
@@ -1286,6 +1359,37 @@ mod tests {
         assert!(!reorder(&mut list, "done", "a"));
         assert!(!reorder(&mut list, "a", "a"));
         assert_eq!(order(&list), ["done", "active", "a", "b", "c"]);
+    }
+
+    #[test]
+    fn waiting_download_can_go_first() {
+        let download = |id: &str, state: State| Download {
+            item: Item {
+                id: id.to_string(),
+                ..Item::default()
+            },
+            path: None,
+            extras: Vec::new(),
+            state,
+            progress: Arc::default(),
+            running: false,
+        };
+        let mut list = vec![
+            download("done", State::Done),
+            download("active", State::Active),
+            download("a", State::Queued),
+            download("b", State::Queued),
+        ];
+        list[1].progress.done.store(7, Relaxed);
+        let order =
+            |list: &[Download]| -> Vec<String> { list.iter().map(|d| d.item.id.clone()).collect() };
+        assert!(promote(&mut list, "b"));
+        assert_eq!(order(&list), ["done", "b", "active", "a"]);
+        assert!(list[1].state == State::Active && list[2].state == State::Queued);
+        assert!(list[2].progress.aside.load(Relaxed));
+        assert_eq!(list[2].progress.done.load(Relaxed), 7);
+        assert!(!promote(&mut list, "b"));
+        assert!(!promote(&mut list, "done"));
     }
 
     #[test]
