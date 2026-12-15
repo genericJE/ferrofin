@@ -13,8 +13,8 @@
 Ferrofin runs on macOS. Windows and Linux are not supported yet, but coming soon.
 
 ```sh
-brew install mpv
-cargo run --release
+brew install genericje/tools/ferrofin
+ferrofin
 ```
 
 Licensed under [GPL-3.0-or-later](LICENSE), the [logo](assets/app-icon/LICENSE.md) under CC BY-SA 4.0.
