@@ -2,6 +2,7 @@ mod api;
 mod assets;
 mod config;
 mod downloads;
+mod filter;
 mod images;
 mod input;
 mod languages;

@@ -55,6 +55,7 @@ pub struct Item {
     pub community_rating: Option<f64>,
     pub official_rating: Option<String>,
     pub child_count: Option<i32>,
+    pub genres: Vec<String>,
 }
 
 impl Item {
@@ -371,7 +372,7 @@ pub struct Client {
     agent: ureq::Agent,
 }
 
-const FIELDS: &str = "Overview,PrimaryImageAspectRatio,ChildCount";
+const FIELDS: &str = "Overview,PrimaryImageAspectRatio,ChildCount,Genres";
 
 /// Set when a request could not reach the server at all, cleared by the
 /// next one that does. While set, requests fail at once instead of each

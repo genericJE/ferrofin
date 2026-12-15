@@ -5,6 +5,7 @@ use crate::api::{self, Client, Item, Quality, Unauthorized};
 use crate::assets;
 use crate::config::{self, Config, SpeedUnit, SubtitleStyle};
 use crate::downloads::{self, Downloads, State};
+use crate::filter::{self, Filter, Watched};
 use crate::images;
 use crate::input::{FieldEvent, TextField};
 use crate::library::{self, Loaded};
@@ -19,6 +20,7 @@ use gpui::{
     UniformListScrollHandle, Window, anchored, deferred, div, img, prelude::*, px, relative, rgb,
     rgba, svg, uniform_list,
 };
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::LazyLock;
@@ -95,6 +97,16 @@ const SPEED_UNITS: [(&str, SpeedUnit); 2] =
 const PROBE_INTERVAL: Duration = Duration::from_secs(15);
 /// How long to wait for more typing before searching.
 const SEARCH_DELAY: Duration = Duration::from_millis(250);
+/// Choices for the watched state of a film, and of a show, for which the
+/// server does not say whether it was started.
+const WATCHED: [(&str, Watched); 3] = [
+    ("Unwatched", Watched::No),
+    ("In progress", Watched::Started),
+    ("Watched", Watched::Yes),
+];
+const WATCHED_SHOWS: [(&str, Watched); 2] = [WATCHED[0], WATCHED[2]];
+/// Choices for the lowest rating.
+const RATINGS: [u8; 5] = [9, 8, 7, 6, 5];
 /// Side length of an icon button; matches the height of a text button.
 const ICON_BUTTON: f32 = 32.;
 const TOGGLE_W: f32 = 40.;
@@ -104,6 +116,15 @@ const TOGGLE_PAD: f32 = 3.;
 /// the video controls.
 const TRACK_MENU_BOTTOM: f32 = 84.;
 const DROPDOWN_W: f32 = 150.;
+/// Width of the menu that lists the filters, and of the list of choices
+/// for one of them that opens to its left.
+const FILTER_MENU_W: f32 = 230.;
+const FILTER_LIST_W: f32 = 200.;
+const FILTER_LIST_MAX_H: f32 = 480.;
+/// Height of a row in either, the space around the rows, and between the
+/// two. The list is placed by these.
+const FILTER_ROW_H: f32 = 32.;
+const FILTER_PAD: f32 = 5.;
 /// Font names are longer than the other choices.
 const FONT_DROPDOWN_W: f32 = 230.;
 const DROPDOWN_MAX_H: f32 = 320.;
@@ -186,6 +207,9 @@ pub struct AppView {
     /// Counts changes to the search field, so that only the last of
     /// several in quick succession is acted on.
     search_edits: usize,
+    /// What each library is narrowed down to, by its id; kept until the
+    /// app is closed.
+    filters: HashMap<String, Filter>,
     next_page: u64,
     cols: usize,
     /// A background copy of the library into the database is running.
@@ -203,6 +227,9 @@ pub struct AppView {
     track_menu: Option<&'static str>,
     /// Which dropdown menu is open, by its id.
     open_menu: Option<&'static str>,
+    /// Which filter's choices are listed next to the filter menu.
+    open_filter: Option<&'static str>,
+    filter_scroll: ScrollHandle,
     /// The menu a press outside just closed, and when.
     menu_closed: Option<(&'static str, Instant)>,
     /// The queue row being dragged, once it has moved.
@@ -355,6 +382,99 @@ fn poster(item: &Item, client: &Client, width: f32, height: f32, cx: &mut App) -
                 .bg(rgb(ACCENT)),
         )
     })
+}
+
+/// The box that a menu's entries go in. Long menus scroll inside it
+/// instead of running off the window.
+fn menu_box(id: String, width: f32, max_height: f32) -> Stateful<Div> {
+    div()
+        .id(SharedString::from(id))
+        .w(px(width))
+        .max_h(px(max_height))
+        .overflow_y_scroll()
+        .restrict_scroll_to_axis()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .rounded_md()
+        .bg(rgb(0x1d212b))
+        .border_1()
+        .border_color(rgb(0x323848))
+        .shadow_lg()
+        // Clicks on the menu must not reach whatever lies underneath.
+        .occlude()
+}
+
+/// A row in the filter menu or in one of its lists.
+fn filter_row(id: String, label: impl Into<SharedString>) -> Stateful<Div> {
+    div()
+        .id(SharedString::from(id))
+        .h(px(FILTER_ROW_H))
+        .flex_none()
+        .px_2()
+        .flex()
+        .items_center()
+        .gap_2()
+        .rounded_md()
+        .cursor_pointer()
+        .hover(|row| row.bg(rgb(HOVER)))
+        .child(div().flex_1().min_w(px(0.)).truncate().child(label.into()))
+}
+
+fn check_mark() -> Div {
+    div().flex_none().text_color(rgb(ACCENT)).child("✓")
+}
+
+/// One filter in the menu: its name, what is chosen, and the choices.
+struct FilterList {
+    title: &'static str,
+    /// The choice made, and its place among the rows.
+    chosen: Option<(usize, String)>,
+    rows: Vec<Stateful<Div>>,
+}
+
+impl FilterList {
+    /// `property` is the part of the filter this is about. Clicking the
+    /// choice already made lifts it again.
+    fn new<T: Clone + PartialEq + 'static>(
+        title: &'static str,
+        choices: impl Iterator<Item = (String, T)>,
+        chosen: &Option<T>,
+        property: fn(&mut Filter) -> &mut Option<T>,
+        cx: &mut Context<AppView>,
+    ) -> Self {
+        let mut list = Self {
+            title,
+            chosen: None,
+            rows: Vec::new(),
+        };
+        for (label, value) in choices {
+            let on = chosen.as_ref() == Some(&value);
+            if on {
+                list.chosen = Some((list.rows.len(), label.clone()));
+            }
+            let row = filter_row(format!("filter-{title}-{label}"), label)
+                .when(on, |row| row.child(check_mark()))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let choice = (!on).then(|| value.clone());
+                    this.change_filter(|filter| *property(filter) = choice, cx)
+                }));
+            list.rows.push(row);
+        }
+        list
+    }
+
+    /// Height of the list of choices when nothing limits it.
+    fn height(&self) -> f32 {
+        // The border is one pixel on each side.
+        self.rows.len() as f32 * FILTER_ROW_H + 2. * (FILTER_PAD + 1.)
+    }
+}
+
+/// Where a list of this height begins, next to the row at `row` of the
+/// menu: level with it if there is room below, otherwise higher up.
+fn list_top(row: usize, height: f32, room: f32) -> f32 {
+    (row as f32 * FILTER_ROW_H).min(room - height).max(0.)
 }
 
 /// The round mark in a poster's corner that shows, and for films and
@@ -636,6 +756,7 @@ impl AppView {
             pages: Vec::new(),
             searching: None,
             search_edits: 0,
+            filters: HashMap::new(),
             next_page: 0,
             cols: 4,
             syncing: false,
@@ -645,6 +766,8 @@ impl AppView {
             preview: None,
             subtitle_fonts,
             open_menu: None,
+            open_filter: None,
+            filter_scroll: ScrollHandle::new(),
             menu_closed: None,
             dragging: None,
             body_scroll: ScrollHandle::new(),
@@ -1937,12 +2060,215 @@ impl AppView {
             )
     }
 
+    /// The library of films or shows on screen, which can be filtered.
+    fn filterable(&self) -> Option<&Item> {
+        let page = self.pages.last().filter(|page| page.kind == Kind::Grid)?;
+        page.item
+            .as_ref()
+            .filter(|view| matches!(view.collection_type.as_deref(), Some("movies" | "tvshows")))
+    }
+
+    /// Which of a page's items to list, by their place in it.
+    fn shown(&self, page: &Page, cx: &App) -> Vec<usize> {
+        let filter = page.item.as_ref().and_then(|v| self.filters.get(&v.id));
+        let Some(filter) = filter.filter(|filter| !filter.is_empty()) else {
+            return (0..page.items.len()).collect();
+        };
+        // A show counts as downloaded if any of its episodes is.
+        let downloads = self.downloads.read(cx);
+        let saved: HashSet<&String> = downloads
+            .list
+            .iter()
+            .filter(|d| filter.downloaded && d.state == State::Done)
+            .flat_map(|d| [Some(&d.item.id), d.item.series_id.as_ref()])
+            .flatten()
+            .collect();
+        let matches = |item: &Item| filter.matches(item, saved.contains(&item.id));
+        (0..page.items.len())
+            .filter(|index| matches(&page.items[*index]))
+            .collect()
+    }
+
+    fn change_filter(&mut self, change: impl FnOnce(&mut Filter), cx: &mut Context<Self>) {
+        let Some(id) = self.filterable().map(|view| view.id.clone()) else {
+            return;
+        };
+        change(self.filters.entry(id).or_default());
+        if let Some(page) = self.pages.last() {
+            page.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        }
+        cx.notify();
+    }
+
+    /// Lists the choices for one filter, with the one made, at `place`,
+    /// in view.
+    fn open_filter(&mut self, title: &'static str, place: Option<usize>, cx: &mut Context<Self>) {
+        if self.open_filter != Some(title) {
+            self.open_filter = Some(title);
+            self.filter_scroll = ScrollHandle::new();
+            if let Some(place) = place {
+                self.filter_scroll.scroll_to_item(place);
+            }
+            cx.notify();
+        }
+    }
+
+    /// The button at the top of a library of films or shows that opens
+    /// the menu to filter it. It lights up while a filter is set.
+    fn render_filters(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
+        const ID: &str = "filters";
+        let view = self.filterable()?;
+        let filter = self.filters.get(&view.id).cloned().unwrap_or_default();
+        let trigger = div()
+            .id(ID)
+            .size(px(ICON_BUTTON))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .hover(|button| button.bg(rgb(HOVER)))
+            .when(self.open_menu == Some(ID), |button| button.bg(rgb(HOVER)))
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(ID, cx)))
+            .child(
+                svg()
+                    .path(assets::FILTER)
+                    .size(px(18.))
+                    .text_color(rgb(if filter.is_empty() { MUTED } else { ACCENT })),
+            );
+        let wrapper = div().relative().flex_none().child(trigger);
+        if self.open_menu != Some(ID) {
+            return Some(wrapper);
+        }
+
+        // Offer what there is, and always the current choice, which may
+        // not have been loaded yet.
+        let items = &self.pages.last()?.items;
+        let mut genres = filter::genres(items);
+        genres.extend(filter.genre.clone());
+        let mut decades = filter::decades(items);
+        decades.extend(filter.decade);
+        let watched: &[_] = if view.collection_type.as_deref() == Some("tvshows") {
+            &WATCHED_SHOWS
+        } else {
+            &WATCHED
+        };
+
+        let status = watched
+            .iter()
+            .map(|(label, value)| (label.to_string(), *value));
+        let ratings = RATINGS.iter().map(|least| (format!("{least}+"), *least));
+        let decades = decades.into_iter().rev();
+        let decades = decades.map(|start| (format!("{start}s"), start));
+        let genres = genres.into_iter().map(|genre| (genre.clone(), genre));
+        let lists = [
+            FilterList::new("Status", status, &filter.watched, |f| &mut f.watched, cx),
+            FilterList::new("Rating", ratings, &filter.rating, |f| &mut f.rating, cx),
+            FilterList::new("Year", decades, &filter.decade, |f| &mut f.decade, cx),
+            FilterList::new("Genre", genres, &filter.genre, |f| &mut f.genre, cx),
+        ];
+
+        // What the window leaves below the button.
+        let room = f32::from(window.viewport_size().height) - 100.;
+        let mut menu = menu_box("filter-menu".into(), FILTER_MENU_W, room).p(px(FILTER_PAD));
+        let mut open = None;
+        for (index, list) in lists.into_iter().enumerate() {
+            let title = list.title;
+            let is_open = self.open_filter == Some(title);
+            let place = list.chosen.as_ref().map(|(place, _)| *place);
+            menu = menu.child(
+                filter_row(format!("filter-{title}"), title)
+                    .when(is_open, |row| row.bg(rgb(HOVER)))
+                    .children(list.chosen.clone().map(|(_, chosen)| {
+                        div()
+                            .max_w(px(110.))
+                            .truncate()
+                            .text_color(rgb(ACCENT))
+                            .child(chosen)
+                    }))
+                    .child(div().flex_none().text_color(rgb(MUTED)).child("›"))
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_filter(title, place, cx)))
+                    .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                        if *over {
+                            this.open_filter(title, place, cx);
+                        }
+                    })),
+            );
+            if is_open {
+                let height = list.height().min(FILTER_LIST_MAX_H).min(room);
+                open = Some(
+                    menu_box(format!("filter-list-{title}"), FILTER_LIST_W, height)
+                        .track_scroll(&self.filter_scroll)
+                        .mt(px(list_top(index, height, room)))
+                        .p(px(FILTER_PAD))
+                        .children(list.rows),
+                );
+            }
+        }
+        // These act by themselves, so pointing at them closes the list.
+        let no_list = |row: Stateful<Div>, cx: &mut Context<Self>| {
+            row.on_hover(cx.listener(|this, over: &bool, _, cx| {
+                if *over {
+                    this.open_filter = None;
+                    cx.notify();
+                }
+            }))
+        };
+        let downloaded = filter_row("filter-downloaded".into(), "Downloaded")
+            .when(filter.downloaded, |row| row.child(check_mark()))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.change_filter(|filter| filter.downloaded = !filter.downloaded, cx)
+            }));
+        menu = menu.child(no_list(downloaded, cx));
+        if !filter.is_empty() {
+            let clear = filter_row("filter-clear".into(), "Clear filters")
+                .text_color(rgb(MUTED))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.change_filter(|filter| *filter = Filter::default(), cx)
+                }));
+            menu = menu.child(no_list(clear, cx));
+        }
+
+        // Covers the window, so that a press outside the menu only closes it
+        // and does not also open the film underneath.
+        let window_size = window.viewport_size();
+        let backdrop = anchored().position(gpui::point(px(0.), px(0.))).child(
+            div()
+                .w(window_size.width)
+                .h(window_size.height)
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.close_menu(ID, cx)),
+                ),
+        );
+        let menus = anchored().anchor(Anchor::TopRight).child(
+            div()
+                .flex()
+                .items_start()
+                .gap(px(FILTER_PAD))
+                .children(open)
+                .child(menu),
+        );
+        Some(
+            wrapper.child(deferred(backdrop).with_priority(1)).child(
+                div()
+                    .absolute()
+                    .right_0()
+                    .top_full()
+                    .mt_1()
+                    .child(deferred(menus).with_priority(2)),
+            ),
+        )
+    }
+
     fn render_grid(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let Some(page) = self.pages.last() else {
             return div().into_any_element();
         };
         let cols = self.cols.max(1);
-        let rows = page.items.len().div_ceil(cols);
+        let shown = self.shown(page, cx);
+        let rows = shown.len().div_ceil(cols);
         uniform_list(
             SharedString::from(format!("grid-{}", page.id)),
             rows,
@@ -1953,8 +2279,11 @@ impl AppView {
                 let square = !page.items.is_empty() && page.items.iter().all(|i| i.is_square());
                 let rows: Vec<Vec<Item>> = range
                     .map(|row| {
-                        let end = ((row + 1) * cols).min(page.items.len());
-                        page.items[(row * cols).min(end)..end].to_vec()
+                        let end = ((row + 1) * cols).min(shown.len());
+                        shown[(row * cols).min(end)..end]
+                            .iter()
+                            .filter_map(|index| page.items.get(*index).cloned())
+                            .collect()
                     })
                     .collect();
                 rows.into_iter()
@@ -2616,6 +2945,26 @@ impl AppView {
         column.into_any_element()
     }
 
+    /// For the button of a menu: opens it, or closes it if it is open.
+    fn toggle_menu(&mut self, id: &'static str, cx: &mut Context<Self>) {
+        // The press that closes an open menu (see `close_menu`) is followed by
+        // this click on the same button; do not reopen it then.
+        let just_closed = self
+            .menu_closed
+            .take()
+            .is_some_and(|(menu, at)| menu == id && at.elapsed() < MENU_REOPEN_GUARD);
+        self.open_menu = (!just_closed).then_some(id);
+        self.open_filter = None;
+        cx.notify();
+    }
+
+    /// For a press outside the open menu.
+    fn close_menu(&mut self, id: &'static str, cx: &mut Context<Self>) {
+        self.open_menu = None;
+        self.menu_closed = Some((id, Instant::now()));
+        cx.notify();
+    }
+
     /// A button showing the current choice that opens a menu of `options`
     /// below it. Only one menu is open at a time; clicking outside closes it.
     fn dropdown<T: Copy + PartialEq + 'static>(
@@ -2639,44 +2988,15 @@ impl AppView {
             .flex()
             .justify_between()
             .child(div().text_color(rgb(MUTED)).child("▾"))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                // The press that closes an open menu (see below) is followed
-                // by this click on the same button; do not reopen it then.
-                let just_closed = this
-                    .menu_closed
-                    .take()
-                    .is_some_and(|(menu, at)| menu == id && at.elapsed() < MENU_REOPEN_GUARD);
-                this.open_menu = (!just_closed).then_some(id);
-                cx.notify();
-            }));
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_menu(id, cx)));
 
         let wrapper = div().relative().flex_none().child(trigger);
         if !open {
             return wrapper;
         }
-        let mut menu = div()
-            .id(SharedString::from(format!("{id}-menu")))
-            .w(px(width))
-            // Long lists scroll inside the menu instead of running off
-            // the window.
-            .max_h(px(DROPDOWN_MAX_H))
-            .overflow_y_scroll()
-            .restrict_scroll_to_axis()
+        let mut menu = menu_box(format!("{id}-menu"), width, DROPDOWN_MAX_H)
             .p_1()
-            .flex()
-            .flex_col()
-            .rounded_md()
-            .bg(rgb(0x1d212b))
-            .border_1()
-            .border_color(rgb(0x323848))
-            .shadow_lg()
-            // Clicks on the menu must not reach whatever lies underneath.
-            .occlude()
-            .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
-                this.open_menu = None;
-                this.menu_closed = Some((id, Instant::now()));
-                cx.notify();
-            }));
+            .on_mouse_down_out(cx.listener(move |this, _, _, cx| this.close_menu(id, cx)));
         for (index, (label, value)) in options.iter().enumerate() {
             let value = *value;
             menu = menu.child(
@@ -3489,7 +3809,7 @@ impl AppView {
                 page.title.clone(),
                 page.loading,
                 page.error.clone(),
-                page.items.len() + page.sections.len(),
+                self.shown(page, cx).len() + page.sections.len(),
                 Some(&page.kind),
             ),
             None => (String::new(), false, None, 0, None),
@@ -3545,7 +3865,9 @@ impl AppView {
                                 .text_color(rgb(0xf5c451))
                                 .child("Offline: saved copy"),
                         )
-                    }),
+                    })
+                    .child(div().flex_1())
+                    .children(self.render_filters(window, cx)),
             )
             .when(api::is_offline(), |content| {
                 content.child(
@@ -3823,6 +4145,15 @@ mod tests {
         assert_eq!(edge_speed(50., 100., 600.), -SCROLL_MAX);
         assert_eq!(edge_speed(700., 100., 600.), SCROLL_MAX);
         assert!((1. ..SCROLL_MAX).contains(&edge_speed(570., 100., 600.)));
+    }
+
+    #[test]
+    fn filter_lists_stay_in_the_window() {
+        // Room for it: level with its row.
+        assert_eq!(list_top(2, 100., 600.), 2. * FILTER_ROW_H);
+        // Not quite: as low as it fits.
+        assert_eq!(list_top(3, 550., 600.), 50.);
+        assert_eq!(list_top(3, 600., 600.), 0.);
     }
 
     #[test]
