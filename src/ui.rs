@@ -3,7 +3,7 @@
 
 use crate::api::{self, Client, Item, Quality, Unauthorized};
 use crate::assets;
-use crate::config::{self, Config, SubtitleStyle};
+use crate::config::{self, Config, SpeedUnit, SubtitleStyle};
 use crate::downloads::{self, Downloads, State};
 use crate::images;
 use crate::input::{FieldEvent, TextField};
@@ -87,6 +87,9 @@ const BITRATES: [(&str, Option<u32>); 19] = [
     ("720 kbps", Some(720_000)),
     ("420 kbps", Some(420_000)),
 ];
+/// Choices for how download speeds are shown.
+const SPEED_UNITS: [(&str, SpeedUnit); 2] =
+    [("Mbit/s", SpeedUnit::Bits), ("MB/s", SpeedUnit::Bytes)];
 /// How often to check whether an unreachable server is back.
 const PROBE_INTERVAL: Duration = Duration::from_secs(15);
 /// Side length of an icon button; matches the height of a text button.
@@ -1177,6 +1180,12 @@ impl AppView {
         cx.notify();
     }
 
+    fn set_speed_unit(&mut self, unit: SpeedUnit, cx: &mut Context<Self>) {
+        self.config.speed_unit = unit;
+        self.config.save_speed_unit();
+        cx.notify();
+    }
+
     fn choose_download_dir(&mut self, cx: &mut Context<Self>) {
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -2123,6 +2132,7 @@ impl AppView {
             .map(|d| (d.item.clone(), d.state.clone(), d.fraction()))
             .collect();
         let activity = downloads.activity();
+        let unit = self.config.speed_unit;
         let bars = speed_bars(downloads.speeds());
         // While something is downloading: its picture, and the speed,
         // large, with its graph.
@@ -2146,7 +2156,7 @@ impl AppView {
                             div()
                                 .flex_none()
                                 .text_2xl()
-                                .child(speed_label(activity.speed)),
+                                .child(speed_label(activity.speed, unit)),
                         )
                         // Takes the free space, and is the one to be cut
                         // short when there is too little.
@@ -2157,7 +2167,7 @@ impl AppView {
                                 .truncate()
                                 .pb_1()
                                 .text_color(rgb(MUTED))
-                                .child(format!("Peak {}", speed_label(activity.peak))),
+                                .child(format!("Peak {}", speed_label(activity.peak, unit))),
                         )
                         .child(
                             div()
@@ -2581,6 +2591,14 @@ impl AppView {
             DROPDOWN_W,
             cx,
         );
+        let speed_units = self.dropdown(
+            "speed-unit",
+            &SPEED_UNITS,
+            self.config.speed_unit,
+            |this, unit, cx| this.set_speed_unit(unit, cx),
+            DROPDOWN_W,
+            cx,
+        );
         let download_dir = self.config.download_dir().to_string_lossy().into_owned();
         let (saved, synced, posters) = match &self.stats {
             Some(stats) => (
@@ -2661,7 +2679,8 @@ impl AppView {
                                     }),
                             )
                             .child(row("Resolution", String::new()).child(resolutions))
-                            .child(row("Bitrate", String::new()).child(bitrates)),
+                            .child(row("Bitrate", String::new()).child(bitrates))
+                            .child(row("Speed unit", String::new()).child(speed_units)),
                     )
                     .child(
                         section("Offline library")
@@ -2715,6 +2734,7 @@ impl AppView {
         }
         let downloads = self.downloads.read(cx);
         let activity = downloads.activity()?;
+        let unit = self.config.speed_unit;
         let state = if downloads.paused() {
             "Paused"
         } else {
@@ -2768,12 +2788,12 @@ impl AppView {
                         .flex()
                         .flex_col()
                         .items_end()
-                        .child(div().text_base().child(speed_label(activity.speed)))
+                        .child(div().text_base().child(speed_label(activity.speed, unit)))
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(rgb(MUTED))
-                                .child(format!("Peak {}", speed_label(activity.peak))),
+                                .child(format!("Peak {}", speed_label(activity.peak, unit))),
                         ),
                 )
                 .into_any_element(),
@@ -3407,15 +3427,22 @@ fn full_item(client: &Client, item: &Item) -> Option<Item> {
         .map(|loaded| loaded.data)
 }
 
-/// A download speed for display, from bytes per second.
-fn speed_label(speed: f64) -> String {
-    let megabytes = speed / 1_048_576.0;
-    if megabytes >= 100.0 {
-        format!("{megabytes:.0} MB/s")
-    } else if megabytes >= 1.0 {
-        format!("{megabytes:.1} MB/s")
+/// A download speed for display, from bytes per second. Bits count in
+/// steps of 1000, as connections do; bytes in steps of 1024, as the file
+/// sizes next to them do.
+fn speed_label(speed: f64, unit: SpeedUnit) -> String {
+    let (speed, step, small, large) = match unit {
+        SpeedUnit::Bits => (speed * 8.0, 1000.0, "kbit/s", "Mbit/s"),
+        SpeedUnit::Bytes => (speed, 1024.0, "KB/s", "MB/s"),
+    };
+    let kilo = speed / step;
+    let mega = kilo / step;
+    if mega >= 100.0 {
+        format!("{mega:.0} {large}")
+    } else if mega >= 1.0 {
+        format!("{mega:.1} {large}")
     } else {
-        format!("{:.0} KB/s", speed / 1024.0)
+        format!("{kilo:.0} {small}")
     }
 }
 
@@ -3435,5 +3462,21 @@ impl Render for AppView {
             .text_color(rgb(TEXT))
             .text_sm()
             .child(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn speeds_in_both_units() {
+        let bits = |speed| speed_label(speed, SpeedUnit::Bits);
+        assert_eq!(bits(50_000.0), "400 kbit/s");
+        assert_eq!(bits(1_250_000.0), "10.0 Mbit/s");
+        assert_eq!(bits(25_000_000.0), "200 Mbit/s");
+        let bytes = |speed| speed_label(speed, SpeedUnit::Bytes);
+        assert_eq!(bytes(51_200.0), "50 KB/s");
+        assert_eq!(bytes(1_572_864.0), "1.5 MB/s");
     }
 }

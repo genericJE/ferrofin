@@ -23,6 +23,19 @@ pub struct Config {
     /// How text subtitles are drawn.
     #[serde(skip)]
     pub subtitle_style: SubtitleStyle,
+    /// How download speeds are shown.
+    #[serde(skip)]
+    pub speed_unit: SpeedUnit,
+}
+
+/// The unit download speeds are shown in.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum SpeedUnit {
+    /// Megabits, as internet connections are sold.
+    #[default]
+    Bits,
+    /// Megabytes, as file sizes are given.
+    Bytes,
 }
 
 /// The look of text subtitles. Picture-based subtitles (Blu-ray, DVD) are
@@ -129,6 +142,10 @@ impl Config {
             subtitle_style: store::setting("subtitle_style")
                 .and_then(|json| serde_json::from_str(&json).ok())
                 .unwrap_or_default(),
+            speed_unit: match store::setting("speed_unit").as_deref() {
+                Some("bytes") => SpeedUnit::Bytes,
+                _ => SpeedUnit::Bits,
+            },
         };
         if config.device_id.is_empty() {
             config.device_id = uuid::Uuid::new_v4().to_string();
@@ -155,6 +172,14 @@ impl Config {
     pub fn save_subtitle_style(&self) {
         let json = serde_json::to_string(&self.subtitle_style).ok();
         store::set_setting("subtitle_style", json.as_deref());
+    }
+
+    pub fn save_speed_unit(&self) {
+        let unit = match self.speed_unit {
+            SpeedUnit::Bits => "bits",
+            SpeedUnit::Bytes => "bytes",
+        };
+        store::set_setting("speed_unit", Some(unit));
     }
 
     pub fn save_audio_language(&self) {
