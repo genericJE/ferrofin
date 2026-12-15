@@ -118,15 +118,16 @@ pub struct Downloads {
     held: bool,
 }
 
-/// What is downloading right now, for the banner at the bottom.
+/// What is downloading right now, or would be if it were not paused: for
+/// the banner at the bottom and the top of the Downloads page.
 pub struct Activity {
-    /// The first running download.
     pub item: Item,
-    /// Downloads running or waiting besides that one.
+    /// Downloads waiting besides this one.
     pub others: usize,
-    /// Bytes received and expected for the running downloads.
+    /// Bytes received and expected.
     pub done: u64,
     pub total: u64,
+    pub fraction: f32,
     /// Bytes per second, averaged over the last second.
     pub speed: f64,
     pub peak: f64,
@@ -898,26 +899,26 @@ impl Downloads {
         &self.speeds
     }
 
-    /// `None` while nothing is downloading.
+    /// `None` when there is nothing to download.
     pub fn activity(&self) -> Option<Activity> {
-        let first = self.list.iter().find(|d| d.state == State::Active)?;
+        // Nothing is active when the running download was cancelled during
+        // a pause; the next in line then stands in for it.
+        let first = [State::Active, State::Queued]
+            .iter()
+            .find_map(|state| self.list.iter().find(|d| d.state == *state))?;
         let waiting = self
             .list
             .iter()
             .filter(|d| matches!(d.state, State::Active | State::Queued))
             .count();
-        let (mut done, mut total) = (0, 0);
-        for download in self.list.iter().filter(|d| d.state == State::Active) {
-            done += download.progress.done.load(Relaxed);
-            total += download.progress.total.load(Relaxed);
-        }
         let recent = self.speeds.iter().rev().take(2);
         let count = recent.len().max(1) as f64;
         Some(Activity {
             item: first.item.clone(),
             others: waiting - 1,
-            done,
-            total,
+            done: first.progress.done.load(Relaxed),
+            total: first.progress.total.load(Relaxed),
+            fraction: first.fraction(),
             // Not `sum`, which gives -0 for no measurements.
             speed: recent.fold(0.0, |sum, speed| sum + speed) / count,
             peak: self.speeds.iter().copied().fold(0.0, f64::max),

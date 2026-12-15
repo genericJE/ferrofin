@@ -111,7 +111,7 @@ const EPISODE_ART: (f32, f32) = (112., 63.);
 /// Wide enough for the longest compact download label, "Failed, retry".
 const DOWNLOAD_CELL_W: f32 = 96.;
 /// Height of the picture next to the large speed graph.
-const GRAPH_ART_H: f32 = 192.;
+const GRAPH_ART_H: f32 = 216.;
 /// Upper bound for the software-rendered video frame; larger frames cost
 /// CPU time for scaling and upload without looking much better.
 const MAX_VIDEO: (f32, f32) = (1920., 1200.);
@@ -2126,67 +2126,95 @@ impl AppView {
         };
         let downloads = self.downloads.read(cx);
         let paused = downloads.paused();
-        let rows: Vec<(Item, State, f32)> = downloads
+        let activity = downloads.activity();
+        // What is at the top of the page is not listed again below.
+        let current = activity.as_ref().map(|activity| activity.item.id.clone());
+        let rows: Vec<(Item, State)> = downloads
             .list
             .iter()
-            .map(|d| (d.item.clone(), d.state.clone(), d.fraction()))
+            .filter(|d| Some(&d.item.id) != current.as_ref())
+            .map(|d| (d.item.clone(), d.state.clone()))
             .collect();
-        let activity = downloads.activity();
         let unit = self.config.speed_unit;
         let bars = speed_bars(downloads.speeds());
-        // While something is downloading: its picture, and the speed,
-        // large, with its graph.
+        // The running download: its picture and name, how fast it comes
+        // in, and the buttons to cancel and to pause it.
         let graph = activity.map(|activity| {
             let item = &activity.item;
             let art = poster(item, &client, art_width(item, GRAPH_ART_H), GRAPH_ART_H, cx)
                 // In a narrow window the picture gives way to the graph.
                 .flex_shrink_1();
-            let speed = div()
-                .flex_1()
-                .min_w(px(310.))
+            let title = div()
                 .flex()
-                .flex_col()
-                .justify_between()
+                .gap_4()
                 .child(
                     div()
-                        .flex()
-                        .items_end()
-                        .gap_3()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(div().text_xl().truncate().child(item.name.clone()))
                         .child(
                             div()
-                                .flex_none()
-                                .text_2xl()
-                                .child(speed_label(activity.speed, unit)),
-                        )
-                        // Takes the free space, and is the one to be cut
-                        // short when there is too little.
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
+                                .text_color(rgb(MUTED))
                                 .truncate()
-                                .pb_1()
-                                .text_color(rgb(MUTED))
-                                .child(format!("Peak {}", speed_label(activity.peak, unit))),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .pb_1()
-                                .text_color(rgb(MUTED))
-                                .child(progress_label(&activity)),
+                                .child(item.subtitle()),
                         ),
                 )
                 .child(
                     div()
-                        .h(px(140.))
+                        .flex_none()
                         .flex()
+                        .flex_col()
                         .items_end()
-                        .gap(px(2.))
-                        .border_b_1()
-                        .border_color(rgb(HOVER))
-                        .children(bars),
+                        .child(speed_label(activity.speed, unit))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child(format!("Peak {}", speed_label(activity.peak, unit))),
+                        ),
                 );
+            let graph = div()
+                .h(px(100.))
+                .flex()
+                .items_end()
+                .gap(px(2.))
+                .border_b_1()
+                .border_color(rgb(HOVER))
+                .children(bars);
+            let progress = progress_label(&activity);
+            // The pause is for the whole queue: it stops this download
+            // where it is and keeps the rest from starting.
+            let icon = if paused { assets::PLAY } else { assets::PAUSE };
+            let controls = div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_1()
+                        .h(px(4.))
+                        .rounded_full()
+                        .bg(rgb(HOVER))
+                        .child(
+                            div()
+                                .h_full()
+                                .rounded_full()
+                                .w(relative(activity.fraction))
+                                .bg(rgb(ACCENT)),
+                        ),
+                )
+                .child(div().flex_none().text_color(rgb(MUTED)).child(if paused {
+                    format!("Paused  ·  {progress}")
+                } else {
+                    progress
+                }))
+                .child(self.download_button(item, true, cx))
+                .child(icon_button("downloads-pause", icon).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.downloads
+                            .update(cx, |downloads, cx| downloads.set_paused(!paused, cx))
+                    },
+                )));
             div()
                 .flex_none()
                 .mb_3()
@@ -2196,7 +2224,17 @@ impl AppView {
                 .flex()
                 .gap_4()
                 .child(art)
-                .child(speed)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(310.))
+                        .flex()
+                        .flex_col()
+                        .justify_between()
+                        .child(title)
+                        .child(graph)
+                        .child(controls),
+                )
         });
         let mut column = div()
             .id("downloads")
@@ -2207,11 +2245,11 @@ impl AppView {
             .flex()
             .flex_col()
             .children(graph);
-        // What is running or waiting comes first, in the order it will
-        // run; waiting rows can be dragged onto each other to change it.
+        // What is waiting comes first, in the order it will run; those rows
+        // can be dragged onto each other to change it.
         let (queue, rest): (Vec<_>, Vec<_>) = rows
             .into_iter()
-            .partition(|(_, state, _)| matches!(state, State::Active | State::Queued));
+            .partition(|(_, state)| *state == State::Queued);
         let queued = queue.len();
         let heading = |label: String| {
             div()
@@ -2221,33 +2259,17 @@ impl AppView {
                 .text_color(rgb(MUTED))
                 .child(label)
         };
-        for (index, (item, state, fraction)) in queue.into_iter().chain(rest).enumerate() {
+        for (index, (item, state)) in queue.into_iter().chain(rest).enumerate() {
             if queued > 0 && index == 0 {
-                // One button for the whole queue: it stops the running
-                // download where it is and keeps the rest from starting.
-                let toggle = button("downloads-pause", if paused { "Resume" } else { "Pause" })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.downloads
-                            .update(cx, |downloads, cx| downloads.set_paused(!paused, cx))
-                    }));
-                column = column.child(
-                    div()
-                        .flex()
-                        .items_end()
-                        .justify_between()
-                        .pr_3()
-                        .child(heading(format!("Queue ({queued})")))
-                        .child(toggle),
-                );
+                column = column.child(heading(format!("Queue ({queued})")));
             }
-            if queued > 0 && index == queued {
+            if index == queued && (queued > 0 || current.is_some()) {
                 column = column.child(heading("Downloaded".to_string()));
             }
             let done = state == State::Done;
             let target = item.clone();
-            // The download button says the rest: queued, how far, or saved.
+            // The download button says the rest: queued or saved.
             let status = match &state {
-                State::Active if paused => Some("Paused".to_string()),
                 State::Failed(error) => Some(format!("Failed: {error}")),
                 _ => None,
             };
@@ -2281,9 +2303,6 @@ impl AppView {
                     .child(
                         div()
                             .flex_1()
-                            // The name gets most of the room it shares with
-                            // the progress bar.
-                            .flex_grow(3.)
                             .min_w(px(0.))
                             .flex()
                             .flex_col()
@@ -2296,23 +2315,6 @@ impl AppView {
                                     .child(item.subtitle()),
                             ),
                     )
-                    .when(state == State::Active, |row| {
-                        row.child(
-                            div()
-                                .flex_1()
-                                .max_w(px(160.))
-                                .h(px(4.))
-                                .rounded_full()
-                                .bg(rgb(HOVER))
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .rounded_full()
-                                        .w(relative(fraction))
-                                        .bg(rgb(ACCENT)),
-                                ),
-                        )
-                    })
                     .children(status.map(|status| {
                         div()
                             .max_w(px(260.))

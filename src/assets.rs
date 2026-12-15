@@ -7,8 +7,12 @@ use std::borrow::Cow;
 
 pub const FULLSCREEN: &str = "icons/fullscreen.svg";
 pub const FULLSCREEN_EXIT: &str = "icons/fullscreen-exit.svg";
+pub const PAUSE: &str = "icons/pause.svg";
+pub const PLAY: &str = "icons/play.svg";
 
-const ICONS: [(&str, &[u8]); 2] = [
+const ICONS: [(&str, &[u8]); 4] = [
+    (PAUSE, include_bytes!("../assets/icons/pause.svg")),
+    (PLAY, include_bytes!("../assets/icons/play.svg")),
     (FULLSCREEN, include_bytes!("../assets/icons/fullscreen.svg")),
     (
         FULLSCREEN_EXIT,
