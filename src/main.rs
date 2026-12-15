@@ -3,6 +3,7 @@ mod assets;
 mod config;
 mod downloads;
 mod filter;
+mod icon;
 mod images;
 mod input;
 mod languages;
@@ -25,11 +26,13 @@ fn main() {
     gpui_platform::application()
         .with_assets(assets::Assets)
         .run(|cx: &mut App| {
+            icon::show_in_dock();
             let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(720.), px(480.))),
+                    icon: icon::window_icon(),
                     titlebar: Some(TitlebarOptions {
                         title: Some("Ferrofin".into()),
                         ..Default::default()
