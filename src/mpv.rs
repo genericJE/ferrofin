@@ -226,7 +226,7 @@ impl Mpv {
             return None;
         }
         // The padding byte of bgr0 is undefined; gpui reads it as alpha.
-        for pixel in buffer.chunks_exact_mut(4) {
+        for pixel in buffer.as_chunks_mut::<4>().0 {
             pixel[3] = 255;
         }
         Some((buffer, width, height))

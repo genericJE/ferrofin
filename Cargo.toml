@@ -38,3 +38,7 @@ features = ["font-kit", "runtime_shaders", "wayland", "x11"]
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSImage", "NSResponder"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData"] }
+
+[lints.clippy]
+# Every request returns ureq's own error type, which is large.
+result_large_err = "allow"

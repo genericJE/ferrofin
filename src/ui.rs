@@ -1118,10 +1118,10 @@ impl AppView {
         self.syncing = true;
         let work = cx.background_spawn(async move {
             library::flush_pending(&client);
-            if force || library::sync_due() {
-                if let Err(error) = library::sync(&client) {
-                    eprintln!("ferrofin: library sync stopped: {error}");
-                }
+            if (force || library::sync_due())
+                && let Err(error) = library::sync(&client)
+            {
+                eprintln!("ferrofin: library sync stopped: {error}");
             }
         });
         cx.spawn(async move |this, cx| {

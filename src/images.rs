@@ -118,7 +118,7 @@ fn fetch(url: &str) -> Option<RenderImage> {
         }
     };
     let mut rgba = image::load_from_memory(&bytes).ok()?.into_rgba8();
-    for pixel in rgba.chunks_exact_mut(4) {
+    for pixel in rgba.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
     Some(RenderImage::new(smallvec::smallvec![Frame::new(rgba)]))
