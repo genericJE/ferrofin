@@ -13,6 +13,7 @@ use crate::player::{Player, PlayerEvent, Track};
 use crate::preview::{self, Preview};
 use crate::sort::{Sort, SortBy};
 use crate::store;
+use crate::tooltip::Tip;
 use anyhow::Result;
 use gpui::{
     Anchor, Animation, AnimationExt, AnyElement, App, ClickEvent, Context, Div, DragMoveEvent,
@@ -397,10 +398,15 @@ fn action_button(
 }
 
 /// A square button showing one of the icons from `assets` instead of a
-/// label. The caller adds `on_click`.
-fn icon_button(id: impl Into<SharedString>, icon: &'static str) -> Stateful<Div> {
+/// label; `tip` says what it does. The caller adds `on_click`.
+fn icon_button(
+    id: impl Into<SharedString>,
+    icon: &'static str,
+    tip: impl Into<SharedString>,
+) -> Stateful<Div> {
     div()
         .id(id.into())
+        .tip(tip)
         .size(px(ICON_BUTTON))
         .flex_none()
         .flex()
@@ -582,6 +588,14 @@ fn list_top(row: usize, height: f32, room: f32) -> f32 {
     (row as f32 * FILTER_ROW_H).min(room - height).max(0.)
 }
 
+fn watched_tip(played: bool) -> &'static str {
+    if played {
+        "Mark as unwatched"
+    } else {
+        "Mark as watched"
+    }
+}
+
 /// The round mark in a poster's corner that shows, and for films and
 /// episodes toggles, whether the item is watched. On an unwatched item it
 /// is an outline; with `hover_group` it only appears while that group (the
@@ -630,6 +644,7 @@ fn watched_badge(
     let id = item.id.clone();
     Some(
         badge
+            .tip(watched_tip(played))
             .cursor_pointer()
             .hover(|style| style.border_color(rgb(ACCENT)))
             // Toggle without also opening the card underneath.
@@ -2220,13 +2235,13 @@ impl AppView {
 
     fn retry_button(&self, item: &Item, cx: &mut Context<Self>) -> Stateful<Div> {
         let item = item.clone();
-        icon_button(format!("dl-retry-{}", item.id), assets::RETRY).on_click(cx.listener(
-            move |this, _, _, cx| {
+        icon_button(format!("dl-retry-{}", item.id), assets::RETRY, "Try again").on_click(
+            cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 this.downloads
                     .update(cx, |downloads, cx| downloads.enqueue(&item, cx))
-            },
-        ))
+            }),
+        )
     }
 
     /// The download controls on an item's own page: a button to download
@@ -2299,23 +2314,28 @@ impl AppView {
     /// The button at the end of a row: downloads the item or, once that
     /// is under way or done, takes it off again.
     fn download_action(&self, item: &Item, cx: &mut Context<Self>) -> Stateful<Div> {
-        let remove = self.downloads.read(cx).get(&item.id).is_some();
-        let icon = if remove {
-            assets::CLOSE
-        } else {
-            assets::DOWNLOAD
+        let state = self.downloads.read(cx).get(&item.id).map(|d| &d.state);
+        let remove = state.is_some();
+        let (icon, tip) = match state {
+            None => (assets::DOWNLOAD, "Download"),
+            Some(State::Queued) => (assets::CLOSE, "Remove from the queue"),
+            Some(State::Active) => (assets::CLOSE, "Cancel the download"),
+            Some(State::Done) => (assets::CLOSE, "Delete the download"),
+            Some(State::Failed(_)) => (assets::CLOSE, "Remove"),
         };
         let item = item.clone();
-        icon_button(format!("dl-{}", item.id), icon).on_click(cx.listener(move |this, _, _, cx| {
-            cx.stop_propagation();
-            this.downloads.update(cx, |downloads, cx| {
-                if remove {
-                    downloads.remove(&item.id, cx)
-                } else {
-                    downloads.enqueue(&item, cx)
-                }
-            })
-        }))
+        icon_button(format!("dl-{}", item.id), icon, tip).on_click(cx.listener(
+            move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.downloads.update(cx, |downloads, cx| {
+                    if remove {
+                        downloads.remove(&item.id, cx)
+                    } else {
+                        downloads.enqueue(&item, cx)
+                    }
+                })
+            },
+        ))
     }
 
     fn render_login(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -2537,11 +2557,13 @@ impl AppView {
         &self,
         id: &'static str,
         icon: &'static str,
+        tip: &'static str,
         lit: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let button = div()
             .id(id)
+            .tip(tip)
             .size(px(ICON_BUTTON))
             .flex()
             .items_center()
@@ -2599,7 +2621,7 @@ impl AppView {
         let view = self.filterable()?;
         let sort = self.sorts.get(&view.id).copied().unwrap_or_default();
         let shows = view.collection_type.as_deref() == Some("tvshows");
-        let button = self.library_button(ID, assets::SORT, false, cx);
+        let button = self.library_button(ID, assets::SORT, "Sort", false, cx);
         if self.open_menu != Some(ID) {
             return Some(button);
         }
@@ -2627,7 +2649,7 @@ impl AppView {
         const ID: &str = "filters";
         let view = self.filterable()?;
         let filter = self.filters.get(&view.id).cloned().unwrap_or_default();
-        let button = self.library_button(ID, assets::FILTER, !filter.is_empty(), cx);
+        let button = self.library_button(ID, assets::FILTER, "Filter", !filter.is_empty(), cx);
         if self.open_menu != Some(ID) {
             return Some(button);
         }
@@ -3034,6 +3056,11 @@ impl AppView {
                             label,
                             false,
                         )
+                        .tip(if have.saved > 0 {
+                            "Download the rest"
+                        } else {
+                            "Download season"
+                        })
                         .px_2()
                         .py_1()
                         .on_click(move |_, _, cx| {
@@ -3156,7 +3183,8 @@ impl AppView {
                         // Clicking the mark toggles watched, without
                         // also starting playback of the row.
                         .when(can_toggle, |cell| {
-                            cell.cursor_pointer()
+                            cell.tip(watched_tip(played))
+                                .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.set_played(&toggle_id, !played, cx)
@@ -3233,7 +3261,11 @@ impl AppView {
             let progress = progress_label(&activity);
             // The pause is for the whole queue: it stops this download
             // where it is and keeps the rest from starting.
-            let icon = if paused { assets::PLAY } else { assets::PAUSE };
+            let (icon, tip) = if paused {
+                (assets::PLAY, "Resume")
+            } else {
+                (assets::PAUSE, "Pause")
+            };
             let controls = div()
                 .flex()
                 .items_center()
@@ -3251,12 +3283,14 @@ impl AppView {
                     progress
                 }))
                 .child(self.download_action(item, cx))
-                .child(icon_button("downloads-pause", icon).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.downloads
-                            .update(cx, |downloads, cx| downloads.set_paused(!paused, cx))
-                    },
-                )));
+                .child(
+                    icon_button("downloads-pause", icon, tip).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.downloads
+                                .update(cx, |downloads, cx| downloads.set_paused(!paused, cx))
+                        },
+                    )),
+                );
             div()
                 .flex_none()
                 .mb_3()
@@ -3393,7 +3427,7 @@ impl AppView {
                         // columns line up.
                         .child(if state == State::Queued {
                             let id = item.id.clone();
-                            icon_button(format!("dlnow-{id}"), assets::ARROW_UP)
+                            icon_button(format!("dlnow-{id}"), assets::ARROW_UP, "Download now")
                                 .opacity(0.)
                                 .group_hover("dlrow", |style| style.opacity(1.))
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -3759,13 +3793,13 @@ impl AppView {
                             .child(row("Audio language", String::new()).child(audio_languages))
                             .child(
                             row("Volume", format!("{volume:.0}%"))
-                                .child(button("settings-quieter", "−").on_click(cx.listener(
+                                .child(button("settings-quieter", "−").tip("Quieter").on_click(cx.listener(
                                     |this, _, _, cx| {
                                         this.change_volume(-5.0, cx);
                                         cx.notify();
                                     },
                                 )))
-                                .child(button("settings-louder", "+").on_click(cx.listener(
+                                .child(button("settings-louder", "+").tip("Louder").on_click(cx.listener(
                                     |this, _, _, cx| {
                                         this.change_volume(5.0, cx);
                                         cx.notify();
@@ -3934,9 +3968,11 @@ impl AppView {
         let handle = self.player.clone();
         let control = move |id: &'static str,
                             label: &'static str,
+                            tip: &'static str,
                             action: fn(&mut Player, &mut Context<Player>)| {
             let handle = handle.clone();
             button(id, label)
+                .tip(tip)
                 .bg(rgb(PANEL))
                 .on_click(move |_, _, cx| handle.update(cx, action))
         };
@@ -3973,13 +4009,16 @@ impl AppView {
                                     },
                                 )),
                         )
-                        .child(control("np-prev", "⏮", |p, cx| p.skip(-1, cx)))
+                        .child(control("np-prev", "⏮", "Previous", |p, cx| {
+                            p.skip(-1, cx)
+                        }))
                         .child(control(
                             "np-toggle",
                             if paused { "▶" } else { "⏸" },
+                            if paused { "Play" } else { "Pause" },
                             |p, cx| p.toggle_pause(cx),
                         ))
-                        .child(control("np-next", "⏭", |p, cx| p.skip(1, cx)))
+                        .child(control("np-next", "⏭", "Next", |p, cx| p.skip(1, cx)))
                         .child(
                             div()
                                 .w(px(110.))
@@ -3988,21 +4027,27 @@ impl AppView {
                                 .child(format!("{} / {}", clock(position), clock(duration))),
                         )
                         .child(
-                            button("np-quieter", "−").bg(rgb(PANEL)).on_click(
-                                cx.listener(|this, _, _, cx| this.change_volume(-5.0, cx)),
-                            ),
+                            button("np-quieter", "−")
+                                .tip("Quieter")
+                                .bg(rgb(PANEL))
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.change_volume(-5.0, cx)),
+                                ),
                         )
                         .child(
-                            button("np-louder", "+").bg(rgb(PANEL)).on_click(
-                                cx.listener(|this, _, _, cx| this.change_volume(5.0, cx)),
-                            ),
+                            button("np-louder", "+")
+                                .tip("Louder")
+                                .bg(rgb(PANEL))
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.change_volume(5.0, cx)),
+                                ),
                         )
                         .when(video, |bar| {
                             bar.child(button("np-video", "Show video").on_click(
                                 cx.listener(|this, _, window, cx| this.show_video(window, cx)),
                             ))
                         })
-                        .child(control("np-stop", "✕", |p, cx| p.stop(cx))),
+                        .child(control("np-stop", "✕", "Stop", |p, cx| p.stop(cx))),
                 )
                 .into_any_element(),
         )
@@ -4053,9 +4098,11 @@ impl AppView {
         let handle = self.player.clone();
         let control = move |id: &'static str,
                             label: &'static str,
+                            tip: &'static str,
                             action: fn(&mut Player, &mut Context<Player>)| {
             let handle = handle.clone();
             button(id, label)
+                .tip(tip)
                 .bg(rgba(0xffffff18))
                 .on_click(move |_, _, cx| handle.update(cx, action))
         };
@@ -4110,9 +4157,14 @@ impl AppView {
                         .items_center()
                         .gap_3()
                         .bg(rgba(0x00000090))
-                        .child(button("video-close", "←").bg(rgba(0xffffff18)).on_click(
-                            cx.listener(|this, _, window, cx| this.close_video(window, cx)),
-                        ))
+                        .child(
+                            button("video-close", "←")
+                                .tip("Back")
+                                .bg(rgba(0xffffff18))
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.close_video(window, cx)),
+                                ),
+                        )
                         .child(
                             div()
                                 .flex_1()
@@ -4141,14 +4193,19 @@ impl AppView {
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .child(control("v-back", "−10s", |p, cx| p.seek_by(-10.0, cx)))
+                                .child(control("v-back", "−10s", "Back 10 seconds", |p, cx| {
+                                    p.seek_by(-10.0, cx)
+                                }))
                                 .child(control(
                                     "v-toggle",
                                     if paused { "▶" } else { "⏸" },
+                                    if paused { "Play" } else { "Pause" },
                                     |p, cx| p.toggle_pause(cx),
                                 ))
-                                .child(control("v-fwd", "+30s", |p, cx| p.seek_by(30.0, cx)))
-                                .child(control("v-next", "⏭", |p, cx| p.skip(1, cx)))
+                                .child(control("v-fwd", "+30s", "Forward 30 seconds", |p, cx| {
+                                    p.seek_by(30.0, cx)
+                                }))
+                                .child(control("v-next", "⏭", "Next", |p, cx| p.skip(1, cx)))
                                 .child(div().px_2().child(format!(
                                     "{} / {}",
                                     clock(position),
@@ -4164,6 +4221,11 @@ impl AppView {
                                             assets::FULLSCREEN_EXIT
                                         } else {
                                             assets::FULLSCREEN
+                                        },
+                                        if fullscreen {
+                                            "Leave full screen"
+                                        } else {
+                                            "Full screen"
                                         },
                                     )
                                     .bg(rgba(0xffffff18))
@@ -4349,7 +4411,7 @@ impl AppView {
                     .gap_3()
                     .when(self.pages.len() > 1, |header| {
                         header.child(
-                            button("back", "←")
+                            button("back", "←").tip("Back")
                                 .on_click(cx.listener(|this, _, _, cx| this.back(cx))),
                         )
                     })

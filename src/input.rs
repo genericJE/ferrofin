@@ -6,6 +6,7 @@
 //! inject text, such as a password manager's auto-type, all work.
 
 use crate::assets;
+use crate::tooltip::Tip;
 use gpui::{
     Bounds, Context, ElementInputHandler, EntityInputHandler, EventEmitter, FocusHandle,
     KeyDownEvent, Pixels, SharedString, UTF16Selection, Window, canvas, div, prelude::*, px, rgb,
@@ -305,6 +306,7 @@ impl Render for TextField {
                 field.child(div().flex_1()).child(
                     div()
                         .id("field-clear")
+                        .tip("Clear")
                         .group("field-clear")
                         .flex_none()
                         .size(px(20.))

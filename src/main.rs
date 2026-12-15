@@ -16,6 +16,7 @@ mod player;
 mod preview;
 mod sort;
 mod store;
+mod tooltip;
 mod ui;
 
 use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
