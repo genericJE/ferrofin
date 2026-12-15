@@ -13,10 +13,10 @@ use crate::preview::{self, Preview};
 use crate::store;
 use anyhow::Result;
 use gpui::{
-    Anchor, AnyElement, App, ClickEvent, Context, Div, Entity, FocusHandle, KeyDownEvent,
-    MouseButton, MouseDownEvent, ObjectFit, PathPromptOptions, ScrollEvent, ScrollHandle,
-    SharedString, Stateful, Subscription, UniformListScrollHandle, Window, anchored, deferred, div,
-    img, prelude::*, px, relative, rgb, rgba, svg, uniform_list,
+    Anchor, Animation, AnimationExt, AnyElement, App, ClickEvent, Context, Div, DragMoveEvent,
+    Entity, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, PathPromptOptions,
+    ScrollEvent, ScrollHandle, SharedString, Stateful, Subscription, UniformListScrollHandle,
+    Window, anchored, deferred, div, img, prelude::*, px, relative, rgb, rgba, svg, uniform_list,
 };
 use std::ops::Range;
 use std::path::PathBuf;
@@ -110,6 +110,15 @@ const MENU_REOPEN_GUARD: Duration = Duration::from_millis(400);
 const EPISODE_ART: (f32, f32) = (112., 63.);
 /// Wide enough for the longest compact download label, "Failed, retry".
 const DOWNLOAD_CELL_W: f32 = 96.;
+/// Height of a row in the download queue, the same for all: its picture
+/// and the space above and below. Dragging relies on it.
+const QUEUE_ROW_H: f32 = EPISODE_ART.1 + 16.;
+/// How long rows take to make room for one that is dragged.
+const MAKE_ROOM: Duration = Duration::from_millis(140);
+/// Dragging this close to the top or bottom of the list scrolls it, up to
+/// so many pixels per frame.
+const SCROLL_EDGE: f32 = 70.;
+const SCROLL_MAX: f32 = 14.;
 /// Height of the picture next to the large speed graph.
 const GRAPH_ART_H: f32 = 216.;
 /// Upper bound for the software-rendered video frame; larger frames cost
@@ -188,6 +197,8 @@ pub struct AppView {
     open_menu: Option<&'static str>,
     /// The menu a press outside just closed, and when.
     menu_closed: Option<(&'static str, Instant)>,
+    /// The queue row being dragged, once it has moved.
+    dragging: Option<Dragging>,
     /// The current page's body scroll handle, refreshed on every render.
     body_scroll: ScrollHandle,
     focus: FocusHandle,
@@ -420,6 +431,23 @@ fn lead_cell(label: impl Into<SharedString>) -> Div {
         .child(label.into())
 }
 
+/// An item's name in a row, with what it belongs to below.
+fn row_name(item: &Item) -> Div {
+    div()
+        .flex_1()
+        .min_w(px(0.))
+        .flex()
+        .flex_col()
+        .child(div().truncate().child(item.name.clone()))
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(MUTED))
+                .truncate()
+                .child(item.subtitle()),
+        )
+}
+
 /// The picture in a row. Always as wide as an episode's still, so the
 /// names line up; posters and covers are shown whole within that.
 fn row_art(item: &Item, client: &Client, cx: &mut App) -> Div {
@@ -607,6 +635,7 @@ impl AppView {
             subtitle_fonts,
             open_menu: None,
             menu_closed: None,
+            dragging: None,
             body_scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             show_video: false,
@@ -1496,6 +1525,128 @@ impl AppView {
         cx.notify();
     }
 
+    // ---- dragging in the download queue --------------------------------
+
+    /// Ids of the rows in the queue, top to bottom.
+    fn queue_ids(&self, cx: &App) -> Vec<String> {
+        let downloads = self.downloads.read(cx);
+        let current = downloads.activity().map(|activity| activity.item.id);
+        downloads
+            .list
+            .iter()
+            .filter(|d| d.state == State::Queued && Some(&d.item.id) != current.as_ref())
+            .map(|d| d.item.id.clone())
+            .collect()
+    }
+
+    /// The pointer moved with a queue row on it. `event.bounds` is the
+    /// whole queue.
+    fn queue_dragged(
+        &mut self,
+        event: &DragMoveEvent<QueueDrag>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = event.drag(cx).item.id.clone();
+        let Some(from) = self.queue_ids(cx).iter().position(|row| *row == id) else {
+            return; // Its download has started in the meantime.
+        };
+        let top = event.bounds.top() - self.body_scroll.offset().y;
+        let dragging = match self.dragging.take().filter(|dragging| dragging.id == id) {
+            Some(dragging) => dragging,
+            None => Dragging {
+                id,
+                y: 0.,
+                top: 0.,
+                slot: from,
+                before: from,
+                moves: 0,
+                scrolling: false,
+            },
+        };
+        self.dragging = Some(Dragging {
+            y: f32::from(event.event.position.y),
+            top: f32::from(top),
+            ..dragging
+        });
+        self.update_slot(cx);
+        self.scroll_at_edge(cx);
+        cx.notify();
+    }
+
+    /// Finds the place in the queue the pointer is at.
+    fn update_slot(&mut self, cx: &mut Context<Self>) {
+        let rows = self.queue_ids(cx).len();
+        let offset = f32::from(self.body_scroll.offset().y);
+        if let Some(dragging) = &mut self.dragging {
+            let slot = slot_at(dragging.y - dragging.top - offset, rows);
+            if slot != dragging.slot {
+                dragging.before = dragging.slot;
+                dragging.slot = slot;
+                dragging.moves += 1;
+            }
+        }
+    }
+
+    /// Keeps scrolling for as long as a row is held near the top or bottom
+    /// of the list, also while the pointer rests.
+    fn scroll_at_edge(&mut self, cx: &mut Context<Self>) {
+        match &mut self.dragging {
+            Some(dragging) if !dragging.scrolling => dragging.scrolling = true,
+            _ => return,
+        }
+        cx.spawn(async move |this, cx| {
+            loop {
+                let scrolled = this.update(cx, |this, cx| {
+                    let more = this.scroll_step(cx);
+                    if let Some(dragging) = &mut this.dragging {
+                        dragging.scrolling = more;
+                    }
+                    more
+                });
+                if !matches!(scrolled, Ok(true)) {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+            }
+        })
+        .detach();
+    }
+
+    /// Scrolls a little, and says whether there was anything to scroll.
+    fn scroll_step(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(dragging) = self.dragging.as_ref().filter(|_| cx.has_active_drag()) else {
+            return false;
+        };
+        let list = self.body_scroll.bounds();
+        let speed = edge_speed(dragging.y, list.top().into(), list.bottom().into());
+        let before = self.body_scroll.offset();
+        let mut offset = before;
+        let lowest = -self.body_scroll.max_offset().y;
+        offset.y = (offset.y - px(speed)).clamp(lowest.min(px(0.)), px(0.));
+        if offset.y == before.y {
+            return false;
+        }
+        self.body_scroll.set_offset(offset);
+        self.update_slot(cx);
+        cx.notify();
+        true
+    }
+
+    /// Puts the dragged row in the place that was made for it.
+    fn queue_dropped(&mut self, drag: &QueueDrag, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(dragging) = self.dragging.take()
+            && let Some(onto) = self.queue_ids(cx).get(dragging.slot)
+        {
+            self.downloads.update(cx, |downloads, cx| {
+                downloads.move_queued(&drag.item.id, onto, cx)
+            });
+        }
+        cx.notify();
+    }
+
     // ---- rendering -----------------------------------------------------
 
     fn seek_bar(&self, position: f64, duration: f64, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2215,8 +2366,9 @@ impl AppView {
                 // A waiting row dropped here is downloaded now.
                 .drag_over::<QueueDrag>(|style, _, _, _| style.bg(rgb(DROP_TARGET)))
                 .on_drop(cx.listener(|this, drag: &QueueDrag, _, cx| {
+                    this.dragging = None;
                     this.downloads
-                        .update(cx, |downloads, cx| downloads.start_now(&drag.id, cx))
+                        .update(cx, |downloads, cx| downloads.start_now(&drag.item.id, cx))
                 }))
                 .flex()
                 .gap_4()
@@ -2241,13 +2393,24 @@ impl AppView {
             .track_scroll(&self.body_scroll)
             .flex()
             .flex_col()
+            // Anywhere on the page: the gap shows where the row will go.
+            .on_drop(cx.listener(Self::queue_dropped))
             .children(graph);
         // What is waiting comes first, in the order it will run; those rows
-        // can be dragged onto each other to change it.
+        // can be dragged to change it.
         let (queue, rest): (Vec<_>, Vec<_>) = rows
             .into_iter()
             .partition(|(_, state, _)| *state == State::Queued);
         let queued = queue.len();
+        // A drag that ended elsewhere leaves nothing behind.
+        if !cx.has_active_drag() {
+            self.dragging = None;
+        }
+        let dragging = self
+            .dragging
+            .clone()
+            .filter(|dragging| queue.iter().any(|(item, _, _)| item.id == dragging.id));
+        let (mut queue_rows, mut done_rows) = (Vec::new(), Vec::new());
         let heading = |label: String| {
             div()
                 .px_3()
@@ -2257,11 +2420,11 @@ impl AppView {
                 .child(label)
         };
         for (index, (item, state, fraction)) in queue.into_iter().chain(rest).enumerate() {
-            if queued > 0 && index == 0 {
-                column = column.child(heading(format!("Queue ({queued})")));
-            }
             if index == queued && (queued > 0 || current.is_some()) {
-                column = column.child(heading("Downloaded".to_string()));
+                done_rows.push(heading("Downloaded".to_string()).into_any_element());
+            }
+            if dragging.as_ref().is_some_and(|d| d.id == item.id) {
+                continue; // It is under the pointer.
             }
             let done = state == State::Done;
             let target = item.clone();
@@ -2275,78 +2438,92 @@ impl AppView {
             };
             let grip = if state == State::Queued { "≡" } else { "" };
             let art = row_art(&item, &client, cx);
-            column = column.child(
-                list_row(format!("dlrow-{}", item.id))
-                    .group("dlrow")
-                    .flex_none()
-                    .when(done, |row| {
-                        row.cursor_pointer()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.play(vec![target.clone()], 0, true, window, cx)
-                            }))
-                    })
-                    .when(state == State::Queued, |row| {
-                        let drag = QueueDrag {
-                            id: item.id.clone(),
-                            name: item.name.clone().into(),
-                        };
-                        let onto = item.id.clone();
-                        row.on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
-                            .drag_over::<QueueDrag>(|style, _, _, _| style.bg(rgb(DROP_TARGET)))
-                            .on_drop(cx.listener(move |this, drag: &QueueDrag, _, cx| {
-                                this.downloads.update(cx, |downloads, cx| {
-                                    downloads.move_queued(&drag.id, &onto, cx)
-                                })
-                            }))
-                    })
-                    .child(lead_cell(grip))
-                    .child(art)
-                    .child(
-                        div()
-                            .flex_1()
-                            // The name gets most of the room it shares with
-                            // a progress bar.
-                            .flex_grow(3.)
-                            .min_w(px(0.))
-                            .flex()
-                            .flex_col()
-                            .child(div().truncate().child(item.name.clone()))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(MUTED))
-                                    .truncate()
-                                    .child(item.subtitle()),
-                            ),
+            let row = list_row(format!("dlrow-{}", item.id))
+                .group("dlrow")
+                .flex_none()
+                .when(done, |row| {
+                    row.cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.play(vec![target.clone()], 0, true, window, cx)
+                        }))
+                })
+                .when(state == State::Queued, |row| {
+                    let drag = QueueDrag {
+                        item: item.clone(),
+                        client: client.clone(),
+                    };
+                    row.h(px(QUEUE_ROW_H))
+                        .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
+                })
+                .child(lead_cell(grip))
+                .child(art)
+                // The name gets most of the room it shares with a
+                // progress bar.
+                .child(row_name(&item).flex_grow(3.))
+                .when(begun, |row| {
+                    row.child(progress_bar(fraction).flex_1().max_w(px(160.)))
+                })
+                .children(status.map(|status| {
+                    div()
+                        .max_w(px(260.))
+                        .flex_none()
+                        .truncate()
+                        .text_color(rgb(MUTED))
+                        .child(status)
+                }))
+                .when(state == State::Queued, |row| {
+                    let id = item.id.clone();
+                    row.child(
+                        icon_button(format!("dlnow-{id}"), assets::ARROW_UP)
+                            .opacity(0.)
+                            .group_hover("dlrow", |style| style.opacity(1.))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.downloads
+                                    .update(cx, |downloads, cx| downloads.start_now(&id, cx))
+                            })),
                     )
-                    .when(begun, |row| {
-                        row.child(progress_bar(fraction).flex_1().max_w(px(160.)))
-                    })
-                    .children(status.map(|status| {
-                        div()
-                            .max_w(px(260.))
-                            .flex_none()
-                            .truncate()
-                            .text_color(rgb(MUTED))
-                            .child(status)
-                    }))
-                    .when(state == State::Queued, |row| {
-                        let id = item.id.clone();
-                        row.child(
-                            icon_button(format!("dlnow-{id}"), assets::ARROW_UP)
-                                .opacity(0.)
-                                .group_hover("dlrow", |style| style.opacity(1.))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.downloads
-                                        .update(cx, |downloads, cx| downloads.start_now(&id, cx))
-                                })),
-                        )
-                    })
-                    .child(runtime_cell(&item))
-                    .child(self.download_cell(&item, cx)),
+                })
+                .child(runtime_cell(&item))
+                .child(self.download_cell(&item, cx));
+            if state != State::Queued {
+                done_rows.push(row.into_any_element());
+                continue;
+            }
+            // Rows between the old and the new gap slide over to their new
+            // place.
+            let shift = dragging.as_ref().map_or(0, |dragging| {
+                let place = |gap: usize| queue_rows.len() + usize::from(queue_rows.len() >= gap);
+                place(dragging.before) as i32 - place(dragging.slot) as i32
+            });
+            queue_rows.push(if shift == 0 {
+                row.into_any_element()
+            } else {
+                let moves = dragging.as_ref().map_or(0, |dragging| dragging.moves);
+                row.relative()
+                    .with_animation(
+                        SharedString::from(format!("make-room-{}-{moves}", item.id)),
+                        Animation::new(MAKE_ROOM).with_easing(gpui::ease_out_quint()),
+                        move |row, done| row.top(px(shift as f32 * QUEUE_ROW_H * (1. - done))),
+                    )
+                    .into_any_element()
+            });
+        }
+        if let Some(dragging) = &dragging {
+            let gap = div().h(px(QUEUE_ROW_H)).flex_none();
+            queue_rows.insert(dragging.slot.min(queue_rows.len()), gap.into_any_element());
+        }
+        if queued > 0 {
+            column = column.child(heading(format!("Queue ({queued})"))).child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .on_drag_move(cx.listener(Self::queue_dragged))
+                    .children(queue_rows),
             );
         }
+        column = column.children(done_rows);
         column.into_any_element()
     }
 
@@ -3344,24 +3521,58 @@ impl AppView {
 }
 
 /// A waiting download being dragged to another place in the queue. Also
-/// what is drawn under the pointer meanwhile.
+/// what is drawn under the pointer meanwhile: the row, lifted.
 #[derive(Clone)]
 struct QueueDrag {
-    id: String,
-    name: SharedString,
+    item: Item,
+    client: Client,
 }
 
 impl Render for QueueDrag {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .px_3()
-            .py_2()
-            .rounded_md()
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let width = f32::from(window.viewport_size().width) - SIDEBAR_W - 2. * PAGE_PAD;
+        list_row("dragged-row".to_string())
+            .w(px(width))
+            .h(px(QUEUE_ROW_H))
             .bg(rgb(HOVER))
+            .shadow_lg()
+            .opacity(0.9)
             .text_color(rgb(TEXT))
             .text_sm()
-            .child(self.name.clone())
+            .child(lead_cell("≡"))
+            .child(row_art(&self.item, &self.client, cx))
+            .child(row_name(&self.item))
     }
+}
+
+/// Where a dragged queue row is, and the place made for it.
+#[derive(Clone)]
+struct Dragging {
+    id: String,
+    /// The pointer's height in the window.
+    y: f32,
+    /// Where the queue begins in the window when not scrolled.
+    top: f32,
+    /// The place the row would take now, and the one before that.
+    slot: usize,
+    before: usize,
+    /// How often the place has changed; tells animations apart.
+    moves: usize,
+    /// The list is being scrolled because the row is held at its edge.
+    scrolling: bool,
+}
+
+/// The place in a queue of `rows` rows at `y` below its top; the first or
+/// the last when outside.
+fn slot_at(y: f32, rows: usize) -> usize {
+    ((y / QUEUE_ROW_H).max(0.) as usize).min(rows.saturating_sub(1))
+}
+
+/// How fast to scroll a list while something is dragged at height `y`:
+/// down if positive, faster the closer to the edge or beyond it.
+fn edge_speed(y: f32, top: f32, bottom: f32) -> f32 {
+    let depth = |distance: f32| (distance / SCROLL_EDGE).clamp(0., 1.) * SCROLL_MAX;
+    depth(y - (bottom - SCROLL_EDGE)) - depth(top + SCROLL_EDGE - y)
 }
 
 /// The speed graph: one bar per measurement over the last minute, newest
@@ -3511,6 +3722,19 @@ impl Render for AppView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dragging_finds_its_place_and_scrolls_at_the_edges() {
+        assert_eq!(slot_at(-50., 3), 0);
+        assert_eq!(slot_at(QUEUE_ROW_H * 1.5, 3), 1);
+        assert_eq!(slot_at(QUEUE_ROW_H * 9., 3), 2);
+        assert_eq!(slot_at(10., 0), 0);
+
+        assert_eq!(edge_speed(300., 100., 600.), 0.);
+        assert_eq!(edge_speed(50., 100., 600.), -SCROLL_MAX);
+        assert_eq!(edge_speed(700., 100., 600.), SCROLL_MAX);
+        assert!((1. ..SCROLL_MAX).contains(&edge_speed(570., 100., 600.)));
+    }
 
     #[test]
     fn speeds_in_both_units() {
