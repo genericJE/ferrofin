@@ -33,6 +33,8 @@ const HOVER: u32 = 0x252a36;
 const TEXT: u32 = 0xe6e8ee;
 const MUTED: u32 = 0x8b91a1;
 const ACCENT: u32 = 0x00a4dc;
+/// Text and icons on top of the accent colour.
+const ON_ACCENT: u32 = 0x04121a;
 /// A row something dragged can be dropped on.
 const DROP_TARGET: u32 = 0x173a4a;
 
@@ -150,7 +152,7 @@ const MENU_REOPEN_GUARD: Duration = Duration::from_millis(400);
 const EPISODE_ART: (f32, f32) = (112., 63.);
 /// Below this window width the download rows leave out the runtime.
 const NARROW_W: f32 = 900.;
-/// Wide enough for "Queued", and for the button to try again.
+/// Wide enough for "Queued".
 const DOWNLOAD_STATUS_W: f32 = 56.;
 /// Height of a row in the download queue, the same for all: its picture
 /// and the space above and below. Dragging relies on it.
@@ -333,7 +335,7 @@ fn clock(seconds: f64) -> String {
 
 fn base_button(
     id: impl Into<SharedString>,
-    label: impl Into<SharedString>,
+    content: impl IntoElement,
     background: u32,
     hovered: u32,
 ) -> Stateful<Div> {
@@ -348,17 +350,50 @@ fn base_button(
         .hover(move |s| s.bg(rgb(hovered)))
         .cursor_pointer()
         .flex_none()
-        .child(label.into())
+        .child(content)
 }
 
 fn button(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Stateful<Div> {
-    base_button(id, label, HOVER, 0x323848)
+    base_button(id, label.into(), HOVER, 0x323848)
 }
 
 fn primary(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Stateful<Div> {
-    base_button(id, label, ACCENT, 0x19b5ea)
-        .text_color(rgb(0x04121a))
+    prominent(id, label.into())
+}
+
+/// The look of a page's main button, whatever it contains.
+fn prominent(id: impl Into<SharedString>, content: impl IntoElement) -> Stateful<Div> {
+    base_button(id, content, ACCENT, 0x19b5ea)
+        .text_color(rgb(ON_ACCENT))
         .font_weight(gpui::FontWeight::SEMIBOLD)
+}
+
+/// A button with an icon before its label, for what can be done with the
+/// item a page is about. `main` is for the one most likely wanted.
+fn action_button(
+    id: impl Into<SharedString>,
+    icon: &'static str,
+    label: impl Into<SharedString>,
+    main: bool,
+) -> Stateful<Div> {
+    let label: SharedString = label.into();
+    let content = div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(
+            svg()
+                .path(icon)
+                .size(px(14.))
+                .flex_none()
+                .text_color(rgb(if main { ON_ACCENT } else { TEXT })),
+        )
+        .when(!label.is_empty(), |content| content.child(label));
+    if main {
+        prominent(id, content)
+    } else {
+        base_button(id, content, HOVER, 0x323848)
+    }
 }
 
 /// A square button showing one of the icons from `assets` instead of a
@@ -574,7 +609,7 @@ fn watched_badge(
         .text_xs()
         .child("✓");
     let badge = if played {
-        badge.bg(rgb(ACCENT)).text_color(rgb(0x04121a))
+        badge.bg(rgb(ACCENT)).text_color(rgb(ON_ACCENT))
     } else {
         let outline = badge
             .bg(rgba(0x000000a0))
@@ -2172,72 +2207,92 @@ impl AppView {
             )
     }
 
-    /// The download button of an item's own page.
-    fn download_button(&self, item: &Item, cx: &mut Context<Self>) -> AnyElement {
-        let status = self
-            .downloads
-            .read(cx)
-            .get(&item.id)
-            .map(|d| (d.state.clone(), d.fraction()));
-        let (label, remove): (String, bool) = match &status {
-            None => ("⬇  Download".into(), false),
-            Some((State::Queued, _)) => ("Queued ✕".into(), true),
-            Some((State::Active, fraction)) => (format!("{:.0}% ✕", fraction * 100.), true),
-            Some((State::Done, _)) => ("✓ Downloaded (remove)".into(), true),
-            Some((State::Failed(_), _)) => ("Failed, retry".into(), false),
-        };
-        let downloads = self.downloads.clone();
+    /// What the download of an item is doing, in a word, and its colour.
+    fn download_label(&self, item: &Item, cx: &App) -> Option<(String, u32)> {
+        let download = self.downloads.read(cx).get(&item.id)?;
+        Some(match &download.state {
+            State::Queued => ("Queued".into(), MUTED),
+            State::Active => (format!("{:.0}%", download.fraction() * 100.), ACCENT),
+            State::Done => ("Saved".into(), MUTED),
+            State::Failed(error) => (format!("Failed: {error}"), MUTED),
+        })
+    }
+
+    fn retry_button(&self, item: &Item, cx: &mut Context<Self>) -> Stateful<Div> {
         let item = item.clone();
-        button(SharedString::from(format!("dl-{}", item.id)), label)
-            .on_click(move |_, _, cx| {
+        icon_button(format!("dl-retry-{}", item.id), assets::RETRY).on_click(cx.listener(
+            move |this, _, _, cx| {
                 cx.stop_propagation();
-                downloads.update(cx, |downloads, cx| {
-                    if remove {
-                        downloads.remove(&item.id, cx)
-                    } else {
-                        downloads.enqueue(&item, cx)
-                    }
-                });
+                this.downloads
+                    .update(cx, |downloads, cx| downloads.enqueue(&item, cx))
+            },
+        ))
+    }
+
+    /// The download controls on an item's own page: a button to download
+    /// it or, once that is under way or done, how it stands and a button
+    /// to take it off again.
+    fn download_controls(&self, item: &Item, cx: &mut Context<Self>) -> Div {
+        let controls = div().min_w(px(0.)).flex().items_center().gap_3();
+        let Some((label, color)) = self.download_label(item, cx) else {
+            let target = item.clone();
+            return controls.child(
+                action_button("download", assets::DOWNLOAD, "Download", false).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.downloads
+                            .update(cx, |downloads, cx| downloads.enqueue(&target, cx))
+                    }),
+                ),
+            );
+        };
+        let (begun, failed, fraction) = match self.downloads.read(cx).get(&item.id) {
+            Some(download) => {
+                let fraction = download.fraction();
+                let begun = match download.state {
+                    State::Active => true,
+                    State::Queued => fraction > 0.0,
+                    _ => false,
+                };
+                (begun, matches!(download.state, State::Failed(_)), fraction)
+            }
+            None => (false, false, 0.0),
+        };
+        controls
+            .pl_1()
+            .when(begun, |controls| {
+                controls.child(progress_bar(fraction).w(px(160.)))
             })
-            .into_any_element()
+            .child(
+                div()
+                    // As wide as "100%", so that the button stays put.
+                    .min_w(px(if begun { 40. } else { 0. }))
+                    .truncate()
+                    .text_color(rgb(color))
+                    .child(label),
+            )
+            .when(failed, |controls| {
+                controls.child(self.retry_button(item, cx))
+            })
+            .child(self.download_action(item, cx))
     }
 
     /// How an item's download stands, for a row: empty if there is none,
     /// and a button to try again if it failed.
     fn download_status(&self, item: &Item, cx: &mut Context<Self>) -> Div {
-        let status = self
-            .downloads
-            .read(cx)
-            .get(&item.id)
-            .map(|d| (d.state.clone(), d.fraction()));
+        let failed = matches!(
+            self.downloads.read(cx).get(&item.id).map(|d| &d.state),
+            Some(State::Failed(_))
+        );
         let cell = div()
             .w(px(DOWNLOAD_STATUS_W))
             .flex_none()
             .flex()
             .justify_end()
-            .text_xs()
-            .text_color(rgb(MUTED));
-        match status {
+            .text_xs();
+        match self.download_label(item, cx) {
+            _ if failed => cell.child(self.retry_button(item, cx)),
+            Some((label, color)) => cell.text_color(rgb(color)).child(label),
             None => cell,
-            Some((State::Queued, _)) => cell.child("Queued"),
-            Some((State::Active, fraction)) => cell
-                .text_color(rgb(ACCENT))
-                .child(format!("{:.0}%", fraction * 100.)),
-            Some((State::Done, _)) => cell.child("Saved"),
-            Some((State::Failed(_), _)) => {
-                let item = item.clone();
-                cell.child(
-                    button(format!("dl-retry-{}", item.id), "Retry")
-                        .px_2()
-                        .py_1()
-                        .text_color(rgb(TEXT))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.downloads
-                                .update(cx, |downloads, cx| downloads.enqueue(&item, cx))
-                        })),
-                )
-            }
         }
     }
 
@@ -2817,32 +2872,31 @@ impl AppView {
         };
         let (queue, index) = self.with_following(&item);
         let resume = item.resume_secs();
-        let mut actions = div().flex().gap_2().pt_2();
+        let mut actions = div().flex().items_center().gap_2().pt_2();
         if resume > 10.0 {
             let (queue, index) = (queue.clone(), index);
             actions = actions.child(
-                primary("resume", format!("▶  Resume from {}", clock(resume))).on_click(
-                    cx.listener(move |this, _, window, cx| {
-                        this.play(queue.clone(), index, true, window, cx)
-                    }),
-                ),
+                action_button(
+                    "resume",
+                    assets::PLAY,
+                    format!("Resume from {}", clock(resume)),
+                    true,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.play(queue.clone(), index, true, window, cx)
+                })),
             );
         }
-        let play_label = if resume > 10.0 {
-            "Play from start"
-        } else {
-            "▶  Play"
-        };
         let play = if resume > 10.0 {
-            button("play", play_label)
+            action_button("play", assets::PLAY, "Play from start", false)
         } else {
-            primary("play", play_label)
+            action_button("play", assets::PLAY, "Play", true)
         };
         actions = actions
             .child(play.on_click(cx.listener(move |this, _, window, cx| {
                 this.play(queue.clone(), index, false, window, cx)
             })))
-            .child(self.download_button(&item, cx));
+            .child(self.download_controls(&item, cx));
         div()
             .id("detail")
             .size_full()
@@ -2872,9 +2926,6 @@ impl AppView {
         let is_series = page.kind == Kind::Series;
         let is_season = page.kind == Kind::Season;
 
-        // One download button per level: the page's own item, whole.
-        let downloads = self.downloads.clone();
-        let whole = item.clone();
         let all = items.clone();
         // A show plays on from its first episode not yet watched.
         let start = if is_series {
@@ -2882,42 +2933,48 @@ impl AppView {
         } else {
             0
         };
+        // One download button per level: the page's own item, whole. It
+        // is there while it would still fetch something.
+        let have = self.saved(items.iter(), cx);
+        let begun = have.saved + have.waiting > 0;
+        let download = (!begun || have.saved + have.waiting < have.total).then(|| {
+            let what = if begun {
+                "the rest"
+            } else if is_series {
+                "series"
+            } else if is_season {
+                "season"
+            } else {
+                "album"
+            };
+            let whole = item.clone();
+            let label = format!("Download {what}");
+            action_button("download-all", assets::DOWNLOAD, label, false).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.downloads
+                        .update(cx, |downloads, cx| downloads.enqueue(&whole, cx))
+                },
+            ))
+        });
+        let status = if have.waiting > 0 {
+            Some(format!("Downloading  ·  {} saved", have.label()))
+        } else if begun && have.saved == have.total {
+            Some("Saved".to_string())
+        } else {
+            begun.then(|| format!("{} saved", have.label()))
+        };
         let actions = div()
             .flex()
+            .items_center()
             .gap_2()
             .pt_2()
-            .child(primary("play-all", "▶  Play").on_click(cx.listener(
-                move |this, _, window, cx| this.play(all.clone(), start, false, window, cx),
-            )))
             .child(
-                button("download-all", {
-                    let what = if is_series {
-                        "series"
-                    } else if is_season {
-                        "season"
-                    } else {
-                        "album"
-                    };
-                    // What the button would still fetch: nothing, the
-                    // rest, or all of it.
-                    let have = self.saved(items.iter(), cx);
-                    match have {
-                        Saved { saved, total, .. } if total > 0 && saved == total => {
-                            "✓  Saved".to_string()
-                        }
-                        Saved { waiting, .. } if waiting > 0 => {
-                            format!("Downloading  ·  {}", have.label())
-                        }
-                        Saved { saved, .. } if saved > 0 => {
-                            format!("⬇  Download the rest  ·  {} saved", have.label())
-                        }
-                        _ => format!("⬇  Download {what}"),
-                    }
-                })
-                .on_click(move |_, _, cx| {
-                    downloads.update(cx, |downloads, cx| downloads.enqueue(&whole, cx))
-                }),
-            );
+                action_button("play-all", assets::PLAY, "Play", true).on_click(cx.listener(
+                    move |this, _, window, cx| this.play(all.clone(), start, false, window, cx),
+                )),
+            )
+            .children(download)
+            .children(status.map(|status| div().pl_1().text_color(rgb(MUTED)).child(status)));
 
         let column = div()
             .id("children")
@@ -2957,24 +3014,28 @@ impl AppView {
                 // are queued, then how many are saved, then "Saved".
                 let have = self.saved(episodes.iter().copied(), cx);
                 let download = if have.total > 0 && have.saved == have.total {
-                    div().text_color(rgb(ACCENT)).child("✓ Saved")
+                    div().text_color(rgb(MUTED)).child("Saved")
                 } else if have.waiting > 0 {
                     div().text_color(rgb(MUTED)).child(have.label())
                 } else {
                     // A season saved in part says so on its button, which
                     // then fetches only what is missing.
                     let label = if have.saved > 0 {
-                        format!("⬇ {}", have.label())
+                        have.label()
                     } else {
-                        "⬇".to_string()
+                        String::new()
                     };
                     let downloads = self.downloads.clone();
                     let whole = season.clone();
                     div().child(
-                        button(
-                            SharedString::from(format!("season-dl-{}", season.id)),
+                        action_button(
+                            format!("season-dl-{}", season.id),
+                            assets::DOWNLOAD,
                             label,
+                            false,
                         )
+                        .px_2()
+                        .py_1()
                         .on_click(move |_, _, cx| {
                             // Not also a click on the cell, which opens
                             // the season.
