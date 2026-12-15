@@ -262,6 +262,9 @@ pub struct AppView {
     password: Entity<TextField>,
     search: Entity<TextField>,
     login_error: Option<String>,
+    /// The keychain is being asked for the token of the last session.
+    restoring: bool,
+    saving_token: bool,
     busy: bool,
     views: Vec<Item>,
     pages: Vec<Page>,
@@ -907,6 +910,8 @@ impl AppView {
             password,
             search,
             login_error: None,
+            restoring: false,
+            saving_token: false,
             busy: false,
             views: Vec::new(),
             pages: Vec::new(),
@@ -941,19 +946,102 @@ impl AppView {
             config,
         };
         Self::watch_connection(cx);
-        if this.config.logged_in() {
-            let client = Client::new(
-                &this.config.server,
-                &this.config.token,
-                &this.config.user_id,
-                &this.config.device_id,
-            );
-            this.enter(client, cx);
-        }
+        this.restore_session(cx);
         this
     }
 
     // ---- session -------------------------------------------------------
+
+    /// Continues the last session if its token is still there.
+    fn restore_session(&mut self, cx: &mut Context<Self>) {
+        if self.config.server.is_empty() {
+            return;
+        }
+        if !self.config.token.is_empty() {
+            // Left in the database by an earlier version.
+            self.save_token(cx);
+            self.enter_saved(cx);
+            return;
+        }
+        self.restoring = true;
+        let saved = cx.read_credentials(&self.config.keychain_entry());
+        cx.spawn(async move |this, cx| {
+            let saved = saved.await;
+            let _ = this.update(cx, |this, cx| {
+                this.restoring = false;
+                match saved {
+                    Ok(Some((_, token))) => {
+                        this.config.token = String::from_utf8(token).unwrap_or_default();
+                        if !this.config.token.is_empty() {
+                            this.enter_saved(cx);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        this.login_error = Some(format!("Could not read the keychain: {error}"))
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Signs in with the server, account and token of the configuration.
+    fn enter_saved(&mut self, cx: &mut Context<Self>) {
+        let client = Client::new(
+            &self.config.server,
+            &self.config.token,
+            &self.config.user_id,
+            &self.config.device_id,
+        );
+        self.enter(client, cx);
+    }
+
+    /// Brings the keychain in line with the current token, or with there
+    /// being none. One call at a time does the work and repeats it if the
+    /// token changed meanwhile, so that the last change always wins.
+    fn save_token(&mut self, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.saving_token, true) {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            loop {
+                let Ok((token, work)) = this.update(cx, |this, cx| {
+                    let entry = this.config.keychain_entry();
+                    let token = this.config.token.clone();
+                    let work = if token.is_empty() {
+                        cx.delete_credentials(&entry)
+                    } else {
+                        cx.write_credentials(&entry, &this.config.username, token.as_bytes())
+                    };
+                    (token, work)
+                }) else {
+                    return;
+                };
+                let result = work.await;
+                let done = this.update(cx, |this, _| {
+                    if this.config.token != token {
+                        return false;
+                    }
+                    this.saving_token = false;
+                    match result {
+                        Ok(()) => store::forget_token(),
+                        // Deleting fails when there is no entry, which is fine.
+                        Err(_) if token.is_empty() => {}
+                        Err(error) => {
+                            eprintln!("ferrofin: cannot save to the keychain: {error}")
+                        }
+                    }
+                    true
+                });
+                if !matches!(done, Ok(false)) {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
 
     fn login(&mut self, cx: &mut Context<Self>) {
         if self.busy {
@@ -994,6 +1082,7 @@ impl AppView {
                         this.config.user_id = client.user_id.clone();
                         this.config.token = client.token.clone();
                         this.config.save_session();
+                        this.save_token(cx);
                         this.password.update(cx, |field, _| field.text.clear());
                         this.enter(client, cx);
                     }
@@ -1163,6 +1252,7 @@ impl AppView {
             .update(cx, |downloads, cx| downloads.set_client(None, cx));
         self.config.token.clear();
         self.config.save_session();
+        self.save_token(cx);
         self.client = None;
         self.login_error = None;
         self.views.clear();
@@ -4686,7 +4776,9 @@ fn speed_label(speed: f64, unit: SpeedUnit) -> String {
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let video = self.show_video && self.player.read(cx).is_video();
-        let body = if self.client.is_none() {
+        let body = if self.restoring {
+            div().size_full().into_any_element()
+        } else if self.client.is_none() {
             self.render_login(cx)
         } else if video {
             self.render_video(window, cx)

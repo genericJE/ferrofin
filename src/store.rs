@@ -12,6 +12,7 @@ use redb::{
     WriteTransaction,
 };
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 use std::sync::OnceLock;
 
 type Table = TableDefinition<'static, &'static str, &'static str>;
@@ -39,6 +40,8 @@ const ALL_TABLES: [Table; 8] = [
     SETTINGS, SESSION, DOWNLOADS, ITEMS, INDEX, CACHE, PENDING, UNFINISHED,
 ];
 const CURRENT: &str = "current";
+/// Setting that asks for the file to be written anew at the next start.
+const REWRITE: &str = "rewrite";
 /// Separates the parts of an index key; never occurs in ids.
 const SEP: char = '\0';
 
@@ -47,6 +50,8 @@ pub struct Session {
     pub server: String,
     pub username: String,
     pub user_id: String,
+    /// Only set by versions that did not use the keychain yet.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub token: String,
 }
 
@@ -84,12 +89,7 @@ fn open() -> Result<Database, redb::Error> {
     }
     let fresh = !path.exists();
     let db = Database::create(&path)?;
-    // The file holds the access token: owner-only.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
+    owner_only(&path);
     // Create every table up front so reads never meet a missing one.
     let txn = db.begin_write()?;
     for table in ALL_TABLES {
@@ -104,7 +104,55 @@ fn open() -> Result<Database, redb::Error> {
             let _ = std::fs::remove_file(dir.join(name));
         }
     }
+    if rewrite_wanted(&db)? {
+        let copy = path.with_extension("redb.new");
+        match copy_to(&db, &copy) {
+            Ok(()) => {
+                drop(db);
+                let _ = std::fs::rename(&copy, &path);
+                return Ok(Database::create(&path)?);
+            }
+            // The old file still works; the next start tries again.
+            Err(error) => eprintln!("ferrofin: cannot rewrite the database: {error}"),
+        }
+    }
     Ok(db)
+}
+
+/// The file tells what its owner watches.
+fn owner_only(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+fn rewrite_wanted(db: &Database) -> Result<bool, redb::Error> {
+    let settings = db.begin_read()?.open_table(SETTINGS)?;
+    Ok(settings.get(REWRITE)?.is_some())
+}
+
+/// Copies everything into a new file. The database leaves removed values in
+/// unused parts of its file; the copy has none of them.
+fn copy_to(db: &Database, path: &Path) -> Result<(), redb::Error> {
+    let _ = std::fs::remove_file(path);
+    let new = Database::create(path)?;
+    owner_only(path);
+    let from = db.begin_read()?;
+    let to = new.begin_write()?;
+    for table in ALL_TABLES {
+        let mut copy = to.open_table(table)?;
+        for entry in from.open_table(table)?.iter()? {
+            let (key, value) = entry?;
+            copy.insert(key.value(), value.value())?;
+        }
+    }
+    to.open_table(SETTINGS)?.remove(REWRITE)?;
+    to.commit()?;
+    Ok(())
 }
 
 fn db() -> Option<&'static Database> {
@@ -175,6 +223,16 @@ pub fn session() -> Option<Session> {
 pub fn set_session(session: &Session) {
     if let Ok(json) = serde_json::to_string(session) {
         put(SESSION, CURRENT, Some(&json));
+    }
+}
+
+/// Removes the token an earlier version saved, once the keychain has it.
+pub fn forget_token() {
+    let Some(mut session) = session() else { return };
+    if !session.token.is_empty() {
+        set_setting(REWRITE, Some("1"));
+        session.token.clear();
+        set_session(&session);
     }
 }
 
@@ -572,9 +630,43 @@ mod tests {
     }
 
     #[test]
+    fn copy_leaves_removed_values_behind() {
+        let dir = std::env::temp_dir().join(format!("ferrofin-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let contains = |path: &Path, text: &str| {
+            let bytes = std::fs::read(path).unwrap();
+            bytes
+                .windows(text.len())
+                .any(|part| part == text.as_bytes())
+        };
+        let (old, new) = (dir.join("old.redb"), dir.join("new.redb"));
+        let db = Database::create(&old).unwrap();
+        for value in ["the-old-secret", "kept"] {
+            let txn = db.begin_write().unwrap();
+            for table in ALL_TABLES {
+                txn.open_table(table).unwrap();
+            }
+            let mut session = txn.open_table(SESSION).unwrap();
+            session.insert(CURRENT, value).unwrap();
+            let mut settings = txn.open_table(SETTINGS).unwrap();
+            settings.insert(REWRITE, "1").unwrap();
+            drop((session, settings));
+            txn.commit().unwrap();
+        }
+        assert!(contains(&old, "the-old-secret"));
+        assert!(rewrite_wanted(&db).unwrap());
+
+        copy_to(&db, &new).unwrap();
+        assert!(!contains(&new, "the-old-secret"));
+        assert!(contains(&new, "kept"));
+        assert!(!rewrite_wanted(&Database::create(&new).unwrap()).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn items_round_trip() {
         let dir = std::env::temp_dir().join(format!("ferrofin-test-{}", std::process::id()));
-        // SAFETY: set before the store is first opened; this is the only test.
+        // SAFETY: set before the store is first opened; no other test uses it.
         unsafe { std::env::set_var("FERROFIN_CONFIG_DIR", &dir) };
 
         let movies = [item("m1", "Movie", "Alpha"), item("m2", "Movie", "Beta")];

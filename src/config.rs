@@ -3,14 +3,15 @@ use crate::store::{self, Session};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-/// Session and settings, persisted in the local database (see `store`). The
-/// access token is stored in plain text in that owner-only file.
+/// Session and settings, persisted in the local database (see `store`),
+/// except for the access token, which goes into the system's keychain.
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub server: String,
     pub username: String,
     pub user_id: String,
+    /// When loaded, only set if an earlier version left it in the database.
     pub token: String,
     pub device_id: String,
     pub download_dir: Option<PathBuf>,
@@ -108,7 +109,7 @@ pub fn data_dir() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| named(dirs::config_dir().unwrap_or_else(|| PathBuf::from("."))));
     let _ = std::fs::create_dir_all(&dir);
-    // The database and its write-ahead log hold the access token.
+    // Versions before the keychain was used kept the access token here.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -158,13 +159,19 @@ impl Config {
         config
     }
 
-    /// Persists the session (server, account and token).
+    /// The name of this installation's entry in the keychain. It holds the
+    /// device id so that it never matches an entry of another program.
+    pub fn keychain_entry(&self) -> String {
+        format!("{NAME}-{}", self.device_id)
+    }
+
+    /// Persists the session (server and account) without its token.
     pub fn save_session(&self) {
         store::set_session(&Session {
             server: self.server.clone(),
             username: self.username.clone(),
             user_id: self.user_id.clone(),
-            token: self.token.clone(),
+            token: String::new(),
         });
     }
 
@@ -231,14 +238,10 @@ impl Config {
             }
         })
     }
-
-    pub fn logged_in(&self) -> bool {
-        !self.token.is_empty() && !self.server.is_empty()
-    }
 }
 
 /// One-time import of the JSON files that earlier versions wrote, after
-/// which they are deleted so the token no longer sits in a second place.
+/// which they are deleted. The token moves on to the keychain from there.
 fn migrate_json_files() {
     let dir = data_dir();
     let config_path = dir.join("config.json");
@@ -254,7 +257,12 @@ fn migrate_json_files() {
             }
             old.save_volume();
             if !old.server.is_empty() {
-                old.save_session();
+                store::set_session(&Session {
+                    server: old.server,
+                    username: old.username,
+                    user_id: old.user_id,
+                    token: old.token,
+                });
             }
         }
         let _ = std::fs::remove_file(&config_path);
