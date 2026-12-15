@@ -629,8 +629,17 @@ fn lead_cell(label: impl Into<SharedString>) -> Div {
         .child(label.into())
 }
 
-/// An item's name in a row, with what it belongs to below.
+/// An item's name in a row, with what it belongs to below. The rows on the
+/// Downloads page show the same as links, see `linked_name`.
 fn row_name(item: &Item) -> Div {
+    let below = match parents(item) {
+        (Some(series), Some(season)) => {
+            let episode = episode_label(item).map(|label| format!("  ›  {label}"));
+            let episode = episode.unwrap_or_default();
+            format!("{}  ›  {}{episode}", series.name, season.name)
+        }
+        _ => item.subtitle(),
+    };
     div()
         .flex_1()
         .min_w(px(0.))
@@ -642,8 +651,35 @@ fn row_name(item: &Item) -> Div {
                 .text_xs()
                 .text_color(rgb(MUTED))
                 .truncate()
-                .child(item.subtitle()),
+                .child(below),
         )
+}
+
+fn episode_label(item: &Item) -> Option<String> {
+    let number = item.index_number.filter(|_| item.kind == "Episode")?;
+    Some(format!("Episode {number}"))
+}
+
+/// A row's picture with a play mark on it while the row, of the group
+/// `row`, is pointed at.
+fn play_art(art: Div, row: &'static str) -> Div {
+    art.child(
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000080))
+            .opacity(0.)
+            .group_hover(row, |mark| mark.opacity(1.))
+            .child(
+                svg()
+                    .path(assets::PLAY)
+                    .size(px(22.))
+                    .text_color(rgb(0xffffff)),
+            ),
+    )
 }
 
 /// The picture in a row. Always as wide as an episode's still, so the
@@ -1776,40 +1812,68 @@ impl AppView {
     }
 
     /// The path above an episode or a season, as links: the show, then for
-    /// an episode its season.
-    fn render_parents(&self, item: &Item, cx: &mut Context<Self>) -> Option<Div> {
+    /// an episode its season. `quiet` links only stand out when pointed at.
+    fn render_parents(&self, item: &Item, quiet: bool, cx: &mut Context<Self>) -> Option<Div> {
         let (series, season) = parents(item);
         let series = series?;
         let link = |id: &'static str, parent: Item, cx: &mut Context<Self>| {
             div()
                 .id(id)
                 .cursor_pointer()
-                .text_color(rgb(ACCENT))
-                .hover(|style| style.text_color(rgb(0x5cc8f0)))
+                .text_color(rgb(if quiet { MUTED } else { ACCENT }))
+                .hover(move |style| style.text_color(rgb(if quiet { ACCENT } else { 0x5cc8f0 })))
                 .child(parent.name.clone())
-                .on_click(
-                    cx.listener(move |this, _, window, cx| this.open_parent(&parent, window, cx)),
-                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    // Not also a click on the row it may be in.
+                    cx.stop_propagation();
+                    this.open_parent(&parent, window, cx)
+                }))
         };
-        let separator = || div().text_color(rgb(MUTED)).child("›");
-        let mut path = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(link("parent-series", series, cx));
+        let separator = || div().flex_none().text_color(rgb(MUTED)).child("›");
+        let mut path = div().flex().items_center().gap_2().child(
+            // The one to be cut short when there is little room.
+            link("parent-series", series, cx).min_w(px(0.)).truncate(),
+        );
         if let Some(season) = season {
             path = path
                 .child(separator())
-                .child(link("parent-season", season, cx));
+                .child(link("parent-season", season, cx).flex_none());
         }
-        if let (true, Some(number)) = (item.kind == "Episode", item.index_number) {
-            path = path.child(separator()).child(
-                div()
-                    .text_color(rgb(MUTED))
-                    .child(format!("Episode {number}")),
-            );
+        if let Some(episode) = episode_label(item) {
+            path = path
+                .child(separator())
+                .child(div().flex_none().text_color(rgb(MUTED)).child(episode));
         }
         Some(path)
+    }
+
+    /// An item's name, which opens its page, with links to what it belongs
+    /// to below. Tracks have no page, so theirs is only text.
+    fn linked_name(&self, item: &Item, cx: &mut Context<Self>) -> (Div, Div) {
+        let target = item.clone();
+        let name = div()
+            .id("name")
+            .min_w(px(0.))
+            .truncate()
+            .child(item.name.clone())
+            .when(item.is_video(), |name| {
+                name.cursor_pointer()
+                    .hover(|style| style.text_color(rgb(ACCENT)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        // The library's copy knows what was watched since.
+                        let saved = library::saved_item(&target.id);
+                        this.open_item(saved.as_ref().unwrap_or(&target), window, cx)
+                    }))
+            });
+        let below = self.render_parents(item, true, cx).unwrap_or_else(|| {
+            div()
+                .text_color(rgb(MUTED))
+                .truncate()
+                .child(item.subtitle())
+        });
+        // In a row of its own, so that only the text itself is the link.
+        (div().flex().child(name), below)
     }
 
     // ---- playback ------------------------------------------------------
@@ -1841,6 +1905,19 @@ impl AppView {
         if first.is_video() && self.player.read(cx).active {
             self.show_video(window, cx);
         }
+    }
+
+    /// What to play for an item opened from a list: the whole list, from
+    /// that item on. Otherwise just the item.
+    fn with_following(&self, item: &Item) -> (Vec<Item>, usize) {
+        let list = self.pages.iter().rev().nth(1);
+        let list = list.filter(|page| matches!(page.kind, Kind::Season | Kind::Series));
+        list.and_then(|page| {
+            let items = &page.content.items;
+            let index = items.iter().position(|other| other.id == item.id)?;
+            Some((items.clone(), index))
+        })
+        .unwrap_or_else(|| (vec![item.clone()], 0))
     }
 
     fn show_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2699,7 +2776,7 @@ impl AppView {
             facts.push(format!("★ {rating:.1}"));
         }
         // Episodes and seasons show where they belong as links instead.
-        let parents = self.render_parents(item, cx);
+        let parents = self.render_parents(item, false, cx);
         let subtitle = match item.kind.as_str() {
             "Episode" | "MusicAlbum" if parents.is_none() => item.subtitle(),
             _ => String::new(),
@@ -2738,19 +2815,19 @@ impl AppView {
         ) else {
             return div().into_any_element();
         };
+        let (queue, index) = self.with_following(&item);
         let resume = item.resume_secs();
         let mut actions = div().flex().gap_2().pt_2();
         if resume > 10.0 {
-            let target = item.clone();
+            let (queue, index) = (queue.clone(), index);
             actions = actions.child(
                 primary("resume", format!("▶  Resume from {}", clock(resume))).on_click(
                     cx.listener(move |this, _, window, cx| {
-                        this.play(vec![target.clone()], 0, true, window, cx)
+                        this.play(queue.clone(), index, true, window, cx)
                     }),
                 ),
             );
         }
-        let target = item.clone();
         let play_label = if resume > 10.0 {
             "Play from start"
         } else {
@@ -2763,7 +2840,7 @@ impl AppView {
         };
         actions = actions
             .child(play.on_click(cx.listener(move |this, _, window, cx| {
-                this.play(vec![target.clone()], 0, false, window, cx)
+                this.play(queue.clone(), index, false, window, cx)
             })))
             .child(self.download_button(&item, cx));
         div()
@@ -2967,53 +3044,67 @@ impl AppView {
             let can_toggle = child.is_video();
             // Episodes show their still; tracks share the album's cover
             // above and get none.
-            let art = (child.kind == "Episode").then(|| row_art(child, &client, cx));
+            let play = cx.listener(move |this, _: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                this.play(queue.clone(), index, resume, window, cx)
+            });
+            let row = list_row(format!("row-{}", child.id))
+                .group("row")
+                .cursor_pointer();
+            // An episode plays from its picture, and the rest of its row
+            // opens its page. A track has neither, so its row plays it.
+            let (row, art) = if child.kind == "Episode" {
+                let target = child.clone();
+                let art = play_art(row_art(child, &client, cx), "row")
+                    .id(SharedString::from(format!("play-{}", child.id)))
+                    .on_click(play);
+                let row = row.on_click(
+                    cx.listener(move |this, _, window, cx| this.open_item(&target, window, cx)),
+                );
+                (row, Some(art))
+            } else {
+                (row.on_click(play), None)
+            };
             list = list.child(
-                list_row(format!("row-{}", child.id))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.play(queue.clone(), index, resume, window, cx)
-                    }))
-                    .child(lead_cell(
-                        child
-                            .index_number
-                            .map(|n| n.to_string())
-                            .unwrap_or_default(),
-                    ))
-                    .children(art)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .truncate()
-                            .child(child.name.clone()),
-                    )
-                    // The columns right of the name have fixed widths, so the
-                    // runtime stays put when the watched mark or the download
-                    // button's label changes.
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("played-{}", child.id)))
-                            .w(px(44.))
-                            .flex_none()
-                            .flex()
-                            .justify_end()
-                            .text_color(rgb(if state == "○" { 0x4a5063 } else { ACCENT }))
-                            .child(state)
-                            // Clicking the mark toggles watched, without
-                            // also starting playback of the row.
-                            .when(can_toggle, |cell| {
-                                cell.cursor_pointer().on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.set_played(&toggle_id, !played, cx)
-                                    },
-                                ))
-                            }),
-                    )
-                    .child(runtime_cell(child))
-                    .child(self.download_status(child, cx))
-                    .child(self.download_action(child, cx)),
+                row.child(lead_cell(
+                    child
+                        .index_number
+                        .map(|n| n.to_string())
+                        .unwrap_or_default(),
+                ))
+                .children(art)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate()
+                        .child(child.name.clone()),
+                )
+                // The columns right of the name have fixed widths, so the
+                // runtime stays put when the watched mark or the download
+                // button's label changes.
+                .child(
+                    div()
+                        .id(SharedString::from(format!("played-{}", child.id)))
+                        .w(px(44.))
+                        .flex_none()
+                        .flex()
+                        .justify_end()
+                        .text_color(rgb(if state == "○" { 0x4a5063 } else { ACCENT }))
+                        .child(state)
+                        // Clicking the mark toggles watched, without
+                        // also starting playback of the row.
+                        .when(can_toggle, |cell| {
+                            cell.cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.set_played(&toggle_id, !played, cx)
+                                }))
+                        }),
+                )
+                .child(runtime_cell(child))
+                .child(self.download_status(child, cx))
+                .child(self.download_action(child, cx)),
             );
         }
         column.child(list).into_any_element()
@@ -3045,6 +3136,7 @@ impl AppView {
             let art = poster(item, &client, art_width(item, GRAPH_ART_H), GRAPH_ART_H, cx)
                 // In a narrow window the picture gives way to the graph.
                 .flex_shrink_1();
+            let (name, below) = self.linked_name(item, cx);
             let title = div()
                 .flex()
                 .gap_4()
@@ -3052,13 +3144,8 @@ impl AppView {
                     div()
                         .flex_1()
                         .min_w(px(0.))
-                        .child(div().text_xl().truncate().child(item.name.clone()))
-                        .child(
-                            div()
-                                .text_color(rgb(MUTED))
-                                .truncate()
-                                .child(item.subtitle()),
-                        ),
+                        .child(name.text_xl())
+                        .child(below),
                 )
                 .child(
                     div()
@@ -3190,6 +3277,8 @@ impl AppView {
             };
             let grip = if state == State::Queued { "≡" } else { "" };
             let art = row_art(&item, &client, cx);
+            let art = if done { play_art(art, "dlrow") } else { art };
+            let (name, below) = self.linked_name(&item, cx);
             let row = list_row(format!("dlrow-{}", item.id))
                 .group("dlrow")
                 .flex_none()
@@ -3211,7 +3300,16 @@ impl AppView {
                 .child(art)
                 // The name gets most of the room it shares with a
                 // progress bar.
-                .child(row_name(&item).flex_grow(3.))
+                .child(
+                    div()
+                        .flex_1()
+                        .flex_grow(3.)
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .child(name)
+                        .child(below.text_xs()),
+                )
                 .when(begun, |row| {
                     row.child(progress_bar(fraction).flex_1().max_w(px(160.)))
                 })

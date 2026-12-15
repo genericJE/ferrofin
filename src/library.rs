@@ -123,6 +123,10 @@ pub fn saved_episodes(series_id: &str, season_id: Option<&str>) -> Option<Vec<It
     non_empty(store::episodes(series_id, season_id))
 }
 
+pub fn saved_item(item_id: &str) -> Option<Item> {
+    store::item(item_id)
+}
+
 pub fn saved_album(album_id: &str) -> Option<Vec<Item>> {
     non_empty(store::album_tracks(album_id))
 }
