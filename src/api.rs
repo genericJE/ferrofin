@@ -17,7 +17,7 @@ pub fn is_watched(seconds: f64, duration: f64) -> bool {
     duration > 0.0 && seconds >= duration * WATCHED_FRACTION
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct UserData {
     pub playback_position_ticks: i64,
@@ -25,7 +25,7 @@ pub struct UserData {
     pub played_percentage: Option<f64>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct Item {
     pub id: String,

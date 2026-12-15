@@ -62,7 +62,7 @@ struct Download {
 
 /// An item as saved for offline browsing, with what the store needs to
 /// keep its indexes and the sync's pruning right.
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Serialize, Deserialize)]
 struct Stored {
     item: Item,
     /// The library or folder listing this item appears in, and where.
@@ -298,14 +298,15 @@ pub fn put_items(new_items: &[Item], placement: Placement) {
     if new_items.is_empty() {
         return;
     }
-    write(|txn| {
+    // Most of what comes in is already here unchanged. Finding that out
+    // only takes reading; writing would also wait for the disk.
+    let changed: Vec<Stored> = read(|txn| {
+        let items = txn.open_table(ITEMS)?;
+        let mut changed = Vec::new();
         for (offset, item) in new_items.iter().enumerate() {
-            let previous: Option<Stored> = {
-                let items = txn.open_table(ITEMS)?;
-                items
-                    .get(item.id.as_str())?
-                    .and_then(|value| serde_json::from_str(value.value()).ok())
-            };
+            let previous: Option<Stored> = items
+                .get(item.id.as_str())?
+                .and_then(|value| serde_json::from_str(value.value()).ok());
             let stored = Stored {
                 item: item.clone(),
                 list: placement
@@ -321,17 +322,28 @@ pub fn put_items(new_items: &[Item], placement: Placement) {
                     .map(|(_, generation)| generation)
                     .or(previous.as_ref().and_then(|p| p.generation)),
             };
-            let Ok(json) = serde_json::to_string(&stored) else {
+            if previous.as_ref() != Some(&stored) {
+                changed.push(stored);
+            }
+        }
+        Ok(changed)
+    });
+    if changed.is_empty() {
+        return;
+    }
+    write(|txn| {
+        for stored in &changed {
+            let id = stored.item.id.as_str();
+            let Ok(json) = serde_json::to_string(stored) else {
                 continue;
             };
             // Drop the old index entries first: its position or episode
             // number may have changed.
-            remove_item(txn, &item.id)?;
-            txn.open_table(ITEMS)?
-                .insert(item.id.as_str(), json.as_str())?;
+            remove_item(txn, id)?;
+            txn.open_table(ITEMS)?.insert(id, json.as_str())?;
             let mut index = txn.open_table(INDEX)?;
-            for key in index_keys(&stored) {
-                index.insert(key.as_str(), item.id.as_str())?;
+            for key in index_keys(stored) {
+                index.insert(key.as_str(), id)?;
             }
         }
         Ok(())
@@ -593,6 +605,20 @@ mod tests {
         let listed = listed_items("view");
         assert_eq!(listed.len(), 2);
         assert_eq!(listed[1].name, "Beta 2");
+
+        // Saving the same again changes nothing, a moved item moves.
+        put_items(&[item("m2", "Movie", "Beta 2")], Placement::default());
+        assert_eq!(listed_items("view")[1].name, "Beta 2");
+        put_items(
+            &[item("m2", "Movie", "Beta 2")],
+            Placement {
+                list: Some(("view", 7)),
+                sync: Some(("view", 1)),
+            },
+        );
+        let listed = listed_items("view");
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[1].id, "m2");
 
         // ...and a newer sync that only saw m1 drops m2 but not the episode.
         put_items(
