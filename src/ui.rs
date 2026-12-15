@@ -1,7 +1,7 @@
 //! The single root view: login, library browsing, detail pages, downloads,
 //! the now-playing bar and the embedded video player.
 
-use crate::api::{self, Client, Item, Quality, Unauthorized};
+use crate::api::{self, Client, Item, Quality, Unauthorized, UserData};
 use crate::assets;
 use crate::config::{self, Config, SpeedUnit, SubtitleStyle};
 use crate::downloads::{self, Downloads, State};
@@ -96,6 +96,10 @@ const SPEED_UNITS: [(&str, SpeedUnit); 2] =
     [("Mbit/s", SpeedUnit::Bits), ("MB/s", SpeedUnit::Bytes)];
 /// How often to check whether an unreachable server is back.
 const PROBE_INTERVAL: Duration = Duration::from_secs(15);
+/// How many pages to remember the content of.
+const REMEMBERED_PAGES: usize = 60;
+/// How long the server may take to take in a changed watch state.
+const EDIT_GRACE: Duration = Duration::from_secs(5);
 /// How long to wait for more typing before searching.
 const SEARCH_DELAY: Duration = Duration::from_millis(250);
 /// Name of the setting that keeps how the libraries are sorted.
@@ -174,14 +178,42 @@ enum Kind {
     Settings,
 }
 
+/// What a page lists, as it comes from the server or is saved here.
+#[derive(Clone, Default, PartialEq)]
+struct Content {
+    items: Vec<Item>,
+    sections: Vec<(String, Vec<Item>)>,
+    seasons: Vec<Item>,
+}
+
+impl Content {
+    fn of_items(items: Vec<Item>) -> Self {
+        Self {
+            items,
+            ..Self::default()
+        }
+    }
+
+    /// Every item in it, wherever it is listed.
+    fn all_mut(&mut self) -> impl Iterator<Item = &mut Item> {
+        let sectioned = self.sections.iter_mut().flat_map(|(_, items)| items);
+        self.items
+            .iter_mut()
+            .chain(&mut self.seasons)
+            .chain(sectioned)
+    }
+}
+
+/// A page's content, and a more complete copy of the item it is about
+/// where the one it was opened with says little.
+type PageData = (Option<Item>, Content);
+
 struct Page {
     id: u64,
     kind: Kind,
     title: String,
     item: Option<Item>,
-    items: Vec<Item>,
-    sections: Vec<(String, Vec<Item>)>,
-    seasons: Vec<Item>,
+    content: Content,
     loading: bool,
     /// The content came from the local copy because the server is unreachable.
     offline: bool,
@@ -199,6 +231,20 @@ impl Page {
             self.item = Some(item);
         }
     }
+
+    /// Takes over `data`, leaving alone what is the same. Says whether
+    /// anything was not.
+    fn show(&mut self, (item, content): &PageData) -> bool {
+        let new_item = item.is_some() && *item != self.item;
+        if new_item {
+            self.set_item(item.clone());
+        }
+        let new_content = *content != self.content;
+        if new_content {
+            self.content = content.clone();
+        }
+        new_item || new_content
+    }
 }
 
 pub struct AppView {
@@ -214,6 +260,14 @@ pub struct AppView {
     busy: bool,
     views: Vec<Item>,
     pages: Vec<Page>,
+    /// What pages opened earlier listed, by the key given to `load`, each
+    /// with the number of `remember` calls at the time. Shown at once when such a
+    /// page is opened again, while the server is asked for news.
+    remembered: HashMap<String, (usize, PageData)>,
+    remember_calls: usize,
+    /// Watch states changed here, and when. An answer the server was
+    /// already preparing then does not know of them yet.
+    edited: HashMap<String, (Instant, UserData)>,
     /// What was searched for, if the first of `pages` shows its results.
     searching: Option<String>,
     /// Counts changes to the search field, so that only the last of
@@ -768,6 +822,9 @@ impl AppView {
             busy: false,
             views: Vec::new(),
             pages: Vec::new(),
+            remembered: HashMap::new(),
+            remember_calls: 0,
+            edited: HashMap::new(),
             searching: None,
             search_edits: 0,
             filters: HashMap::new(),
@@ -878,6 +935,9 @@ impl AppView {
         let Some(client) = self.client.clone() else {
             return;
         };
+        if self.views.is_empty() {
+            self.views = library::saved_views();
+        }
         let views = cx.background_spawn(async move { library::views(&client) });
         cx.spawn(async move |this, cx| {
             let views = views.await;
@@ -1018,6 +1078,8 @@ impl AppView {
         self.client = None;
         self.login_error = None;
         self.views.clear();
+        self.remembered.clear();
+        self.edited.clear();
         self.close_pages(cx);
         self.show_video = false;
         cx.notify();
@@ -1047,9 +1109,7 @@ impl AppView {
             kind,
             title: title.to_string(),
             item,
-            items: Vec::new(),
-            sections: Vec::new(),
-            seasons: Vec::new(),
+            content: Content::default(),
             offline: false,
             error: None,
             scroll: UniformListScrollHandle::new(),
@@ -1067,46 +1127,125 @@ impl AppView {
         self.search.update(cx, |field, cx| field.reset(cx));
     }
 
-    /// Runs `work` on a background thread and hands its result to `apply`,
-    /// unless the page was closed in the meantime.
-    fn load<T: Send + 'static>(
+    /// Fills a page: at once with what it showed last time, or else with
+    /// what is `saved` on disk, and then with what the server has, for
+    /// which `live` asks on a background thread. `key` names the content.
+    fn load(
         &mut self,
         page_id: u64,
+        key: String,
         cx: &mut Context<Self>,
-        work: impl FnOnce(Client) -> Result<Loaded<T>> + Send + 'static,
-        apply: impl FnOnce(&mut Page, T) + 'static,
+        saved: impl FnOnce() -> Option<PageData> + Send + 'static,
+        live: impl FnOnce(Client) -> Result<Loaded<PageData>> + Send + 'static,
     ) {
         let Some(client) = self.client.clone() else {
             return;
         };
-        let work = cx.background_spawn(async move { work(client) });
+        let known = self.show_remembered(page_id, &key);
+        let started = Instant::now();
+        let live = cx.background_spawn(async move { live(client) });
+        let saved = (!known).then(|| cx.background_spawn(async move { saved() }));
         cx.spawn(async move |this, cx| {
-            let result = work.await;
+            if let Some(saved) = saved
+                && let Some(data) = saved.await
+            {
+                let _ = this.update(cx, |this, cx| this.show_saved(page_id, &data, cx));
+            }
+            let result = live.await;
             let _ = this.update(cx, |this, cx| {
-                match result {
-                    Ok(loaded) => {
-                        if let Some(page) = this.pages.iter_mut().find(|p| p.id == page_id) {
-                            page.loading = false;
-                            page.offline = loaded.offline;
-                            apply(page, loaded.data);
-                        }
-                    }
-                    Err(error) => this.fail(page_id, error, cx),
-                }
-                cx.notify();
+                this.arrived(page_id, key, result, started, cx)
             });
         })
         .detach();
     }
 
-    /// Applies `change` to every copy of an item held by the open pages.
+    /// Shows what a page listed when it was last open in this session.
+    fn show_remembered(&mut self, page_id: u64, key: &str) -> bool {
+        let page = self.pages.iter_mut().find(|page| page.id == page_id);
+        let (Some(page), Some((_, data))) = (page, self.remembered.get(key)) else {
+            return false;
+        };
+        page.show(data);
+        page.loading = false;
+        true
+    }
+
+    /// Shows what is saved on disk, until the server has answered.
+    fn show_saved(&mut self, page_id: u64, data: &PageData, cx: &mut Context<Self>) {
+        if let Some(page) = self.pages.iter_mut().find(|page| page.id == page_id) {
+            page.show(data);
+            page.loading = false;
+            cx.notify();
+        }
+    }
+
+    /// Takes in the answer to a request made at `started`. If it says
+    /// nothing new, the page is left as it is.
+    fn arrived(
+        &mut self,
+        page_id: u64,
+        key: String,
+        result: Result<Loaded<PageData>>,
+        started: Instant,
+        cx: &mut Context<Self>,
+    ) {
+        let (mut data, offline) = match result {
+            Ok(loaded) => (loaded.data, loaded.offline),
+            Err(error) => {
+                self.fail(page_id, error, cx);
+                cx.notify();
+                return;
+            }
+        };
+        for item in data.0.iter_mut().chain(data.1.all_mut()) {
+            if let Some((at, state)) = self.edited.get(&item.id)
+                && *at + EDIT_GRACE > started
+            {
+                item.user_data = Some(state.clone());
+            }
+        }
+        if let Some(page) = self.pages.iter_mut().find(|page| page.id == page_id) {
+            let news = page.loading || page.offline != offline || page.error.is_some();
+            page.loading = false;
+            page.offline = offline;
+            page.error = None;
+            if page.show(&data) || news {
+                cx.notify();
+            }
+        }
+        self.remember(key, data);
+    }
+
+    fn remember(&mut self, key: String, data: PageData) {
+        self.remember_calls += 1;
+        self.remembered.insert(key, (self.remember_calls, data));
+        if self.remembered.len() > REMEMBERED_PAGES {
+            let oldest = self.remembered.iter().min_by_key(|(_, (call, _))| *call);
+            if let Some(oldest) = oldest.map(|(key, _)| key.clone()) {
+                self.remembered.remove(&oldest);
+            }
+        }
+    }
+
+    /// Applies `change` to every copy of an item held by the open pages
+    /// and those remembered.
     fn update_item(&mut self, item_id: &str, change: impl Fn(&mut Item)) {
-        for page in &mut self.pages {
-            let listed = page.items.iter_mut().chain(page.seasons.iter_mut());
-            let sectioned = page.sections.iter_mut().flat_map(|(_, items)| items);
-            for item in page.item.iter_mut().chain(listed).chain(sectioned) {
+        let open = self
+            .pages
+            .iter_mut()
+            .map(|page| (&mut page.item, &mut page.content));
+        let remembered = self
+            .remembered
+            .values_mut()
+            .map(|(_, (item, content))| (item, content));
+        for (about, content) in open.chain(remembered) {
+            for item in about.iter_mut().chain(content.all_mut()) {
                 if item.id == item_id {
                     change(item);
+                    if let Some(state) = &item.user_data {
+                        let edit = (Instant::now(), state.clone());
+                        self.edited.insert(item.id.clone(), edit);
+                    }
                 }
             }
         }
@@ -1154,11 +1293,19 @@ impl AppView {
     fn open_home(&mut self, cx: &mut Context<Self>) {
         self.close_pages(cx);
         let id = self.page(cx, Kind::Home, "Home", None);
+        let data = |sections| {
+            let content = Content {
+                sections,
+                ..Content::default()
+            };
+            (None, content)
+        };
         self.load(
             id,
+            "home".to_string(),
             cx,
-            |client| library::home(&client),
-            |page, sections| page.sections = sections,
+            move || library::saved_home().map(data),
+            move |client| Ok(library::home(&client)?.map(data)),
         );
         cx.notify();
     }
@@ -1172,40 +1319,66 @@ impl AppView {
         }
         let id = self.page(cx, Kind::Grid, &view.name, Some(view.clone()));
         let view = view.clone();
-        // Load page by page so the first posters show up immediately.
+        let key = format!("library:{}", view.id);
+        let mut known = self.show_remembered(id, &key);
         cx.spawn(async move |this, cx| {
-            let mut start = 0;
+            if !known {
+                let view_id = view.id.clone();
+                let saved = cx.background_spawn(async move { library::saved_library(&view_id) });
+                if let Some(items) = saved.await {
+                    known = true;
+                    let data = (None, Content::of_items(items));
+                    let _ = this.update(cx, |this, cx| this.show_saved(id, &data, cx));
+                }
+            }
+            // It comes in pages. With nothing to show yet each is added as
+            // it arrives; otherwise all are compared with what is shown.
+            let started = Instant::now();
+            let mut all = Vec::new();
             loop {
+                let start = all.len();
                 let fetch = cx.background_spawn({
                     let (client, view) = (client.clone(), view.clone());
                     async move { library::library_page(&client, &view, start, 300) }
                 });
-                let result = fetch.await;
-                let more = this.update(cx, |this, cx| {
-                    cx.notify();
-                    match result {
-                        Ok(loaded) => {
-                            let (items, total) = loaded.data;
-                            let Some(page) = this.pages.iter_mut().find(|p| p.id == id) else {
-                                return false;
-                            };
-                            page.offline = loaded.offline;
-                            let got = items.len();
-                            page.items.extend(items);
-                            let more = got > 0 && page.items.len() < total;
-                            page.loading = more;
-                            more
-                        }
-                        Err(error) => {
-                            this.fail(id, error, cx);
-                            false
-                        }
+                let (items, total, offline) = match fetch.await {
+                    Ok(loaded) => (loaded.data.0, loaded.data.1, loaded.offline),
+                    Err(error) => {
+                        let _ = this.update(cx, |this, cx| {
+                            this.arrived(id, key, Err(error), started, cx)
+                        });
+                        break;
                     }
-                });
-                if !matches!(more, Ok(true)) {
+                };
+                // The connection was lost half-way: what there is stays.
+                let cut_off = offline && start > 0;
+                let more = !items.is_empty() && start + items.len() < total;
+                all.extend(items);
+                if !more && !cut_off {
+                    let data = (None, Content::of_items(all));
+                    let loaded = Loaded { data, offline };
+                    let _ = this.update(cx, |this, cx| {
+                        this.arrived(id, key, Ok(loaded), started, cx)
+                    });
                     break;
                 }
-                start += 300;
+                let open = this.update(cx, |this, cx| {
+                    let Some(page) = this.pages.iter_mut().find(|p| p.id == id) else {
+                        return false;
+                    };
+                    if !known {
+                        page.content.items.extend_from_slice(&all[start..]);
+                    }
+                    if cut_off {
+                        page.loading = false;
+                        page.offline = true;
+                    }
+                    cx.notify();
+                    true
+                });
+                if cut_off || !matches!(open, Ok(true)) {
+                    break;
+                }
             }
         })
         .detach();
@@ -1271,12 +1444,12 @@ impl AppView {
                 page.title = format!("Results for \"{term}\"");
                 page.loading = false;
                 page.error = None;
-                page.items.clear();
+                page.content.items.clear();
                 page.scroll.scroll_to_item(0, ScrollStrategy::Top);
                 match result {
                     Ok(loaded) => {
                         page.offline = loaded.offline;
-                        page.items = loaded.data;
+                        page.content.items = loaded.data;
                     }
                     Err(error) => this.fail(id, error, cx),
                 }
@@ -1458,6 +1631,7 @@ impl AppView {
     fn clear_saved_library(&mut self, cx: &mut Context<Self>) {
         store::clear_library();
         store::set_setting("last_sync", None);
+        self.remembered.clear();
         self.refresh_stats(cx);
     }
 
@@ -1475,66 +1649,86 @@ impl AppView {
         match item.kind.as_str() {
             "Series" => {
                 let id = self.page(cx, Kind::Series, &item.name, Some(target.clone()));
+                let series_id = target.id.clone();
                 self.load(
                     id,
+                    format!("series:{}", target.id),
                     cx,
+                    move || {
+                        let content = Content {
+                            seasons: library::saved_seasons(&series_id)?,
+                            items: library::saved_episodes(&series_id, None)?,
+                            ..Content::default()
+                        };
+                        Some((None, content))
+                    },
                     move |client| {
                         let seasons = library::seasons(&client, &target.id)?;
                         // Every episode: for the counts beside the seasons
                         // and for playing the show from here.
                         let episodes = library::episodes(&client, &target.id, None)?;
+                        let content = Content {
+                            seasons: seasons.data,
+                            items: episodes.data,
+                            ..Content::default()
+                        };
                         Ok(Loaded {
                             offline: seasons.offline || episodes.offline,
-                            data: (full_item(&client, &target), seasons.data, episodes.data),
+                            data: (full_item(&client, &target), content),
                         })
-                    },
-                    |page, (series, seasons, episodes)| {
-                        page.set_item(series);
-                        page.seasons = seasons;
-                        page.items = episodes;
                     },
                 );
             }
             "Season" => {
                 let id = self.page(cx, Kind::Season, &item.name, Some(target.clone()));
+                let season_id = target.id.clone();
+                let series_id = target.series_id.clone().unwrap_or_default();
+                let saved_in = series_id.clone();
                 self.load(
                     id,
+                    format!("season:{}", target.id),
                     cx,
-                    move |client| {
-                        let series = target.series_id.clone().unwrap_or_default();
-                        let episodes = library::episodes(&client, &series, Some(&target.id))?;
-                        Ok(Loaded {
-                            offline: episodes.offline,
-                            data: (full_item(&client, &target), episodes.data),
-                        })
+                    move || {
+                        let episodes = library::saved_episodes(&saved_in, Some(&season_id))?;
+                        Some((None, Content::of_items(episodes)))
                     },
-                    |page, (season, episodes)| {
-                        page.set_item(season);
-                        page.items = episodes;
+                    move |client| {
+                        let episodes = library::episodes(&client, &series_id, Some(&target.id))?;
+                        Ok(episodes.map(|episodes| {
+                            let season = full_item(&client, &target);
+                            (season, Content::of_items(episodes))
+                        }))
                     },
                 );
             }
             "MusicAlbum" => {
                 let id = self.page(cx, Kind::Album, &item.name, Some(target.clone()));
+                let album_id = target.id.clone();
                 self.load(
                     id,
+                    format!("album:{}", target.id),
                     cx,
-                    move |client| library::album_tracks(&client, &target.id),
-                    |page, items| page.items = items,
+                    move || Some((None, Content::of_items(library::saved_album(&album_id)?))),
+                    move |client| {
+                        let tracks = library::album_tracks(&client, &target.id)?;
+                        Ok(tracks.map(|tracks| (None, Content::of_items(tracks))))
+                    },
                 );
             }
             "MusicArtist" => {
                 let id = self.page(cx, Kind::Grid, &item.name, Some(target.clone()));
                 self.load(
                     id,
+                    format!("artist:{}", target.id),
                     cx,
+                    || None,
                     move |client| {
+                        let albums = client.artist_albums(&target.id)?;
                         Ok(Loaded {
-                            data: client.artist_albums(&target.id)?,
+                            data: (None, Content::of_items(albums)),
                             offline: false,
                         })
                     },
-                    |page, items| page.items = items,
                 );
             }
             "Audio" => self.play(vec![target], 0, false, window, cx),
@@ -2091,7 +2285,7 @@ impl AppView {
         let mut places = self.filtered(page, cx);
         let sort = page.item.as_ref().and_then(|v| self.sorts.get(&v.id));
         if let Some(sort) = sort {
-            sort.apply(&page.items, &mut places);
+            sort.apply(&page.content.items, &mut places);
         }
         places
     }
@@ -2100,7 +2294,7 @@ impl AppView {
     fn filtered(&self, page: &Page, cx: &App) -> Vec<usize> {
         let filter = page.item.as_ref().and_then(|v| self.filters.get(&v.id));
         let Some(filter) = filter.filter(|filter| !filter.is_empty()) else {
-            return (0..page.items.len()).collect();
+            return (0..page.content.items.len()).collect();
         };
         // A show counts as downloaded if any of its episodes is.
         let downloads = self.downloads.read(cx);
@@ -2112,8 +2306,8 @@ impl AppView {
             .flatten()
             .collect();
         let matches = |item: &Item| filter.matches(item, saved.contains(&item.id));
-        (0..page.items.len())
-            .filter(|index| matches(&page.items[*index]))
+        (0..page.content.items.len())
+            .filter(|index| matches(&page.content.items[*index]))
             .collect()
     }
 
@@ -2258,7 +2452,7 @@ impl AppView {
 
         // Offer what there is, and always the current choice, which may
         // not have been loaded yet.
-        let items = &self.pages.last()?.items;
+        let items = &self.pages.last()?.content.items;
         let mut genres = filter::genres(items);
         genres.extend(filter.genre.clone());
         let mut decades = filter::decades(items);
@@ -2367,13 +2561,14 @@ impl AppView {
                 let (Some(page), Some(client)) = (this.pages.last(), this.client.clone()) else {
                     return Vec::new();
                 };
-                let square = !page.items.is_empty() && page.items.iter().all(|i| i.is_square());
+                let square = !page.content.items.is_empty()
+                    && page.content.items.iter().all(|i| i.is_square());
                 let rows: Vec<Vec<Item>> = range
                     .map(|row| {
                         let end = ((row + 1) * cols).min(shown.len());
                         shown[(row * cols).min(end)..end]
                             .iter()
-                            .filter_map(|index| page.items.get(*index).cloned())
+                            .filter_map(|index| page.content.items.get(*index).cloned())
                             .collect()
                     })
                     .collect();
@@ -2397,7 +2592,7 @@ impl AppView {
         let (Some(page), Some(client)) = (self.pages.last(), self.client.clone()) else {
             return div().into_any_element();
         };
-        let sections = page.sections.clone();
+        let sections = page.content.sections.clone();
         let mut column = div()
             .id("home")
             .size_full()
@@ -2546,7 +2741,7 @@ impl AppView {
         let Some(item) = page.item.clone() else {
             return div().into_any_element();
         };
-        let (items, seasons) = (page.items.clone(), page.seasons.clone());
+        let (items, seasons) = (page.content.items.clone(), page.content.seasons.clone());
         let is_series = page.kind == Kind::Series;
         let is_season = page.kind == Kind::Season;
 
@@ -3900,7 +4095,7 @@ impl AppView {
                 page.title.clone(),
                 page.loading,
                 page.error.clone(),
-                self.filtered(page, cx).len() + page.sections.len(),
+                self.filtered(page, cx).len() + page.content.sections.len(),
                 Some(&page.kind),
             ),
             None => (String::new(), false, None, 0, None),
@@ -4243,6 +4438,27 @@ mod tests {
         assert_eq!(edge_speed(50., 100., 600.), -SCROLL_MAX);
         assert_eq!(edge_speed(700., 100., 600.), SCROLL_MAX);
         assert!((1. ..SCROLL_MAX).contains(&edge_speed(570., 100., 600.)));
+    }
+
+    #[test]
+    fn content_reaches_every_item() {
+        let item = |id: &str| Item {
+            id: id.into(),
+            ..Item::default()
+        };
+        let mut content = Content {
+            items: vec![item("a")],
+            sections: vec![("Next up".into(), vec![item("b"), item("a")])],
+            seasons: vec![item("c")],
+        };
+        let before = content.clone();
+        for item in content.all_mut().filter(|item| item.id == "a") {
+            item.set_played(true);
+        }
+        assert!(content != before);
+        assert!(content.items[0].played());
+        assert!(content.sections[0].1[1].played());
+        assert!(!content.seasons[0].played());
     }
 
     #[test]

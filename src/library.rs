@@ -18,6 +18,15 @@ pub struct Loaded<T> {
     pub offline: bool,
 }
 
+impl<T> Loaded<T> {
+    pub fn map<U>(self, change: impl FnOnce(T) -> U) -> Loaded<U> {
+        Loaded {
+            data: change(self.data),
+            offline: self.offline,
+        }
+    }
+}
+
 pub type Sections = Vec<(String, Vec<Item>)>;
 
 fn now() -> i64 {
@@ -89,11 +98,33 @@ pub fn home(client: &Client) -> Result<Loaded<Sections>> {
         sections.retain(|(_, items)| !items.is_empty());
         Ok(sections)
     })();
-    resolve(
-        live,
-        |sections| cache_json("home", sections),
-        || cached_json("home"),
-    )
+    resolve(live, |sections| cache_json("home", sections), saved_home)
+}
+
+// What is saved of a page, to show at once while the server is asked.
+
+pub fn saved_views() -> Vec<Item> {
+    cached_json("views").unwrap_or_default()
+}
+
+pub fn saved_home() -> Option<Sections> {
+    cached_json("home")
+}
+
+pub fn saved_library(view_id: &str) -> Option<Vec<Item>> {
+    non_empty(store::listed_items(view_id))
+}
+
+pub fn saved_seasons(series_id: &str) -> Option<Vec<Item>> {
+    non_empty(store::seasons(series_id))
+}
+
+pub fn saved_episodes(series_id: &str, season_id: Option<&str>) -> Option<Vec<Item>> {
+    non_empty(store::episodes(series_id, season_id))
+}
+
+pub fn saved_album(album_id: &str) -> Option<Vec<Item>> {
+    non_empty(store::album_tracks(album_id))
 }
 
 /// One page of a library or folder listing, plus the total. Offline, the
@@ -119,7 +150,7 @@ pub fn library_page(
             if start > 0 {
                 return Some((Vec::new(), start));
             }
-            let items = non_empty(store::listed_items(&view.id))?;
+            let items = saved_library(&view.id)?;
             let total = items.len();
             Some((items, total))
         },
@@ -137,7 +168,7 @@ pub fn seasons(client: &Client, series_id: &str) -> Result<Loaded<Vec<Item>>> {
     resolve(
         client.seasons(series_id),
         |items| store::put_items(items, Placement::default()),
-        || non_empty(store::seasons(series_id)),
+        || saved_seasons(series_id),
     )
 }
 
@@ -149,7 +180,7 @@ pub fn episodes(
     resolve(
         client.episodes(series_id, season_id),
         |items| store::put_items(items, Placement::default()),
-        || non_empty(store::episodes(series_id, season_id)),
+        || saved_episodes(series_id, season_id),
     )
 }
 
@@ -157,7 +188,7 @@ pub fn album_tracks(client: &Client, album_id: &str) -> Result<Loaded<Vec<Item>>
     resolve(
         client.album_tracks(album_id),
         |items| store::put_items(items, Placement::default()),
-        || non_empty(store::album_tracks(album_id)),
+        || saved_album(album_id),
     )
 }
 
