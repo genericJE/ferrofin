@@ -80,14 +80,7 @@ struct Stored {
 static STORE: OnceLock<Option<Database>> = OnceLock::new();
 
 fn open() -> Result<Database, redb::Error> {
-    let dir = data_dir();
-    let path = dir.join("ferrofin.redb");
-    // The file's name from before the project was renamed.
-    let old = dir.join("slap-lipper.redb");
-    if !path.exists() && old.exists() {
-        let _ = std::fs::rename(&old, &path);
-    }
-    let fresh = !path.exists();
+    let path = data_dir().join("ferrofin.redb");
     let db = Database::create(&path)?;
     owner_only(&path);
     // Create every table up front so reads never meet a missing one.
@@ -97,13 +90,6 @@ fn open() -> Result<Database, redb::Error> {
     }
     txn.commit()?;
 
-    if fresh {
-        // An earlier version kept this data, token included, in a Turso
-        // database. It cannot be read any more, so do not leave it behind.
-        for name in ["slap-lipper.db", "slap-lipper.db-wal", "slap-lipper.db-shm"] {
-            let _ = std::fs::remove_file(dir.join(name));
-        }
-    }
     if rewrite_wanted(&db)? {
         let copy = path.with_extension("redb.new");
         match copy_to(&db, &copy) {
