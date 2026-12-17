@@ -171,8 +171,12 @@ impl Mpv {
     /// Renders the current video frame scaled into `max`, as BGRA. Blocks
     /// until the frame is due, so call it off the main thread.
     ///
-    /// With `exact`, the frame is rendered at `max` itself even if the
-    /// video is smaller, so that subtitles drawn on it are sharp.
+    /// A video smaller than that keeps its size, as the GPU can enlarge it,
+    /// unless subtitles are on: those are drawn on the frame, and would be
+    /// enlarged with it and look blurred.
+    ///
+    /// With `exact`, the frame is rendered at `max` itself, whatever the
+    /// shape of the video.
     pub fn render_frame(&self, max: (u32, u32), exact: bool) -> Option<(Vec<u8>, u32, u32)> {
         let render = self.render.lock().ok()?;
         let flags = unsafe { mpv_render_context_update(*render) };
@@ -184,9 +188,11 @@ impl Mpv {
         if video_w < 1.0 || video_h < 1.0 {
             return None;
         }
+        let subtitles = self.get_string("sid").is_some_and(|id| id != "no");
+        let largest = if subtitles { f64::INFINITY } else { 1.0 };
         let scale = (max.0 as f64 / video_w)
             .min(max.1 as f64 / video_h)
-            .min(1.0);
+            .min(largest);
         let (width, height) = if exact {
             (max.0.max(16) & !1, max.1.max(16) & !1)
         } else {
