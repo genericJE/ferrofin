@@ -8,6 +8,10 @@
 //! option) any later version. It comes without any warranty. See LICENSE.
 //! The app icon has a license of its own, see assets/app-icon/LICENSE.md.
 
+// Without this, Windows opens a console next to the app. Debug builds keep it
+// for the messages printed there.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod api;
 mod assets;
 mod config;

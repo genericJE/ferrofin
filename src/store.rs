@@ -639,6 +639,9 @@ mod tests {
             drop((session, settings));
             txn.commit().unwrap();
         }
+        // Windows lets nobody read the file while the database is open, and
+        // closing it can already drop the value.
+        #[cfg(not(windows))]
         assert!(contains(&old, "the-old-secret"));
         assert!(rewrite_wanted(&db).unwrap());
 

@@ -1,0 +1,2 @@
+// gpui looks for the window's icon under the number 1.
+1 ICON "ferrofin.ico"

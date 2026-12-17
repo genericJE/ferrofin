@@ -33,6 +33,10 @@ rev = "a95b361b224c3066dedbe6a08a55de2807076af7"
 # is a download of its own.
 features = ["font-kit", "runtime_shaders", "wayland", "x11"]
 
+# Only for the icon of the program file; gpui brings the same version along.
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
+
 # Only for the Dock icon; gpui brings the same versions along.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
