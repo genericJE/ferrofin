@@ -13,6 +13,7 @@ use crate::player::{Player, PlayerEvent, Track};
 use crate::preview::{self, Preview};
 use crate::sort::{Sort, SortBy};
 use crate::store;
+use crate::token;
 use crate::tooltip::Tip;
 use anyhow::Result;
 use gpui::{
@@ -262,7 +263,7 @@ pub struct AppView {
     password: Entity<TextField>,
     search: Entity<TextField>,
     login_error: Option<String>,
-    /// The keychain is being asked for the token of the last session.
+    /// The token of the last session is being read.
     restoring: bool,
     saving_token: bool,
     busy: bool,
@@ -975,21 +976,22 @@ impl AppView {
             return;
         }
         self.restoring = true;
-        let saved = cx.read_credentials(&self.config.keychain_entry());
+        let saved = token::read(&self.config, cx);
         cx.spawn(async move |this, cx| {
             let saved = saved.await;
             let _ = this.update(cx, |this, cx| {
                 this.restoring = false;
                 match saved {
-                    Ok(Some((_, token))) => {
-                        this.config.token = String::from_utf8(token).unwrap_or_default();
+                    Ok(Some(token)) => {
+                        this.config.token = token;
                         if !this.config.token.is_empty() {
                             this.enter_saved(cx);
                         }
                     }
                     Ok(None) => {}
                     Err(error) => {
-                        this.login_error = Some(format!("Could not read the keychain: {error}"))
+                        this.login_error =
+                            Some(format!("Could not read the saved session: {error}"))
                     }
                 }
                 cx.notify();
@@ -1009,7 +1011,7 @@ impl AppView {
         self.enter(client, cx);
     }
 
-    /// Brings the keychain in line with the current token, or with there
+    /// Brings the saved token in line with the current one, or with there
     /// being none. One call at a time does the work and repeats it if the
     /// token changed meanwhile, so that the last change always wins.
     fn save_token(&mut self, cx: &mut Context<Self>) {
@@ -1019,12 +1021,11 @@ impl AppView {
         cx.spawn(async move |this, cx| {
             loop {
                 let Ok((token, work)) = this.update(cx, |this, cx| {
-                    let entry = this.config.keychain_entry();
                     let token = this.config.token.clone();
                     let work = if token.is_empty() {
-                        cx.delete_credentials(&entry)
+                        token::delete(&this.config, cx)
                     } else {
-                        cx.write_credentials(&entry, &this.config.username, token.as_bytes())
+                        token::write(&this.config, cx)
                     };
                     (token, work)
                 }) else {
@@ -1038,10 +1039,8 @@ impl AppView {
                     this.saving_token = false;
                     match result {
                         Ok(()) => store::forget_token(),
-                        // Deleting fails when there is no entry, which is fine.
-                        Err(_) if token.is_empty() => {}
                         Err(error) => {
-                            eprintln!("ferrofin: cannot save to the keychain: {error}")
+                            eprintln!("ferrofin: cannot update the saved token: {error}")
                         }
                     }
                     true

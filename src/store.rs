@@ -50,7 +50,7 @@ pub struct Session {
     pub server: String,
     pub username: String,
     pub user_id: String,
-    /// Only set by versions that did not use the keychain yet.
+    /// Only set by early versions, which kept the token here.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub token: String,
 }
@@ -212,7 +212,7 @@ pub fn set_session(session: &Session) {
     }
 }
 
-/// Removes the token an earlier version saved, once the keychain has it.
+/// Removes the token an earlier version saved, once it is kept elsewhere.
 pub fn forget_token() {
     let Some(mut session) = session() else { return };
     if !session.token.is_empty() {

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 /// Session and settings, persisted in the local database (see `store`),
-/// except for the access token, which goes into the system's keychain.
+/// except for the access token (see `token`).
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -101,7 +101,7 @@ pub fn data_dir() -> PathBuf {
                 .join(NAME)
         });
     let _ = std::fs::create_dir_all(&dir);
-    // Versions before the keychain was used kept the access token here.
+    // The access token may be in here.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -153,6 +153,7 @@ impl Config {
 
     /// The name of this installation's entry in the keychain. It holds the
     /// device id so that it never matches an entry of another program.
+    #[cfg(not(target_os = "macos"))]
     pub fn keychain_entry(&self) -> String {
         format!("{NAME}-{}", self.device_id)
     }
@@ -225,7 +226,7 @@ impl Config {
 }
 
 /// One-time import of the JSON files that earlier versions wrote, after
-/// which they are deleted. The token moves on to the keychain from there.
+/// which they are deleted. The token moves on to its own place from there.
 fn migrate_json_files() {
     let dir = data_dir();
     let config_path = dir.join("config.json");
