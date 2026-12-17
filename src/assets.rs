@@ -9,6 +9,8 @@ pub const FULLSCREEN: &str = "icons/fullscreen.svg";
 pub const FULLSCREEN_EXIT: &str = "icons/fullscreen-exit.svg";
 pub const PAUSE: &str = "icons/pause.svg";
 pub const PLAY: &str = "icons/play.svg";
+pub const NEXT: &str = "icons/next.svg";
+pub const PREVIOUS: &str = "icons/previous.svg";
 pub const ARROW_UP: &str = "icons/arrow-up.svg";
 pub const CLOSE: &str = "icons/close.svg";
 pub const FILTER: &str = "icons/filter.svg";
@@ -16,7 +18,7 @@ pub const SORT: &str = "icons/sort.svg";
 pub const DOWNLOAD: &str = "icons/download.svg";
 pub const RETRY: &str = "icons/retry.svg";
 
-const ICONS: [(&str, &[u8]); 10] = [
+const ICONS: [(&str, &[u8]); 12] = [
     (RETRY, include_bytes!("../assets/icons/retry.svg")),
     (DOWNLOAD, include_bytes!("../assets/icons/download.svg")),
     (SORT, include_bytes!("../assets/icons/sort.svg")),
@@ -25,6 +27,8 @@ const ICONS: [(&str, &[u8]); 10] = [
     (ARROW_UP, include_bytes!("../assets/icons/arrow-up.svg")),
     (PAUSE, include_bytes!("../assets/icons/pause.svg")),
     (PLAY, include_bytes!("../assets/icons/play.svg")),
+    (NEXT, include_bytes!("../assets/icons/next.svg")),
+    (PREVIOUS, include_bytes!("../assets/icons/previous.svg")),
     (FULLSCREEN, include_bytes!("../assets/icons/fullscreen.svg")),
     (
         FULLSCREEN_EXIT,

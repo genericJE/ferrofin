@@ -400,6 +400,17 @@ fn action_button(
     }
 }
 
+/// A button as high as one with a label, but showing an icon. The player's
+/// symbols are not written as text, as Windows draws those as emoji.
+fn symbol_button(id: impl Into<SharedString>, icon: &'static str) -> Stateful<Div> {
+    let content = div()
+        .h(gpui::rems(1.618))
+        .flex()
+        .items_center()
+        .child(svg().path(icon).size(px(14.)).text_color(rgb(TEXT)));
+    base_button(id, content, HOVER, 0x323848)
+}
+
 /// A square button showing one of the icons from `assets` instead of a
 /// label; `tip` says what it does. The caller adds `on_click`.
 fn icon_button(
@@ -4056,12 +4067,11 @@ impl AppView {
             player.local,
         );
         let handle = self.player.clone();
-        let control = move |id: &'static str,
-                            label: &'static str,
+        let control = move |button: Stateful<Div>,
                             tip: &'static str,
                             action: fn(&mut Player, &mut Context<Player>)| {
             let handle = handle.clone();
-            button(id, label)
+            button
                 .tip(tip)
                 .bg(rgb(PANEL))
                 .on_click(move |_, _, cx| handle.update(cx, action))
@@ -4099,16 +4109,24 @@ impl AppView {
                                     },
                                 )),
                         )
-                        .child(control("np-prev", "⏮", "Previous", |p, cx| {
-                            p.skip(-1, cx)
-                        }))
                         .child(control(
-                            "np-toggle",
-                            if paused { "▶" } else { "⏸" },
+                            symbol_button("np-prev", assets::PREVIOUS),
+                            "Previous",
+                            |p, cx| p.skip(-1, cx),
+                        ))
+                        .child(control(
+                            symbol_button(
+                                "np-toggle",
+                                if paused { assets::PLAY } else { assets::PAUSE },
+                            ),
                             if paused { "Play" } else { "Pause" },
                             |p, cx| p.toggle_pause(cx),
                         ))
-                        .child(control("np-next", "⏭", "Next", |p, cx| p.skip(1, cx)))
+                        .child(control(
+                            symbol_button("np-next", assets::NEXT),
+                            "Next",
+                            |p, cx| p.skip(1, cx),
+                        ))
                         .child(
                             div()
                                 .w(px(110.))
@@ -4137,7 +4155,9 @@ impl AppView {
                                 cx.listener(|this, _, window, cx| this.show_video(window, cx)),
                             ))
                         })
-                        .child(control("np-stop", "✕", "Stop", |p, cx| p.stop(cx))),
+                        .child(control(button("np-stop", "✕"), "Stop", |p, cx| {
+                            p.stop(cx)
+                        })),
                 )
                 .into_any_element(),
         )
@@ -4186,12 +4206,11 @@ impl AppView {
             .map(|(text, _)| text.clone());
 
         let handle = self.player.clone();
-        let control = move |id: &'static str,
-                            label: &'static str,
+        let control = move |button: Stateful<Div>,
                             tip: &'static str,
                             action: fn(&mut Player, &mut Context<Player>)| {
             let handle = handle.clone();
-            button(id, label)
+            button
                 .tip(tip)
                 .bg(rgba(0xffffff18))
                 .on_click(move |_, _, cx| handle.update(cx, action))
@@ -4283,19 +4302,29 @@ impl AppView {
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .child(control("v-back", "−10s", "Back 10 seconds", |p, cx| {
-                                    p.seek_by(-10.0, cx)
-                                }))
                                 .child(control(
-                                    "v-toggle",
-                                    if paused { "▶" } else { "⏸" },
+                                    button("v-back", "−10s"),
+                                    "Back 10 seconds",
+                                    |p, cx| p.seek_by(-10.0, cx),
+                                ))
+                                .child(control(
+                                    symbol_button(
+                                        "v-toggle",
+                                        if paused { assets::PLAY } else { assets::PAUSE },
+                                    ),
                                     if paused { "Play" } else { "Pause" },
                                     |p, cx| p.toggle_pause(cx),
                                 ))
-                                .child(control("v-fwd", "+30s", "Forward 30 seconds", |p, cx| {
-                                    p.seek_by(30.0, cx)
-                                }))
-                                .child(control("v-next", "⏭", "Next", |p, cx| p.skip(1, cx)))
+                                .child(control(
+                                    button("v-fwd", "+30s"),
+                                    "Forward 30 seconds",
+                                    |p, cx| p.seek_by(30.0, cx),
+                                ))
+                                .child(control(
+                                    symbol_button("v-next", assets::NEXT),
+                                    "Next",
+                                    |p, cx| p.skip(1, cx),
+                                ))
                                 .child(div().px_2().child(format!(
                                     "{} / {}",
                                     clock(position),
