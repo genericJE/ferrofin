@@ -1,7 +1,7 @@
 name: Release
 
-# A tag such as v0.2.0 builds the app for Windows and attaches it to a
-# release. macOS is served by Homebrew, which builds from the tag itself.
+# A tag such as v0.2.0 builds the app for Windows and macOS and attaches it to
+# a release. Then Homebrew is pointed to the tag, which it builds by itself.
 on:
   push:
     tags: ["v*"]
@@ -13,6 +13,7 @@ on:
       - Cargo.lock
       - Cargo.toml
       - build.rs
+      - scripts/*-macos.sh
       - scripts/*.ps1
   workflow_dispatch:
 
@@ -23,7 +24,21 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that the tag is the version in Cargo.toml
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -1)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml has version $version"
+            exit 1
+          fi
+
   windows:
+    needs: version
     strategy:
       fail-fast: false
       matrix:
@@ -38,15 +53,6 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
-      - name: Check that the tag is the version in Cargo.toml
-        if: github.ref_type == 'tag'
-        shell: bash
-        run: |
-          version=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -1)
-          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
-            echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml has version $version"
-            exit 1
-          fi
       - run: |
           rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
           rustup default stable
@@ -61,9 +67,28 @@ jobs:
           path: Ferrofin-windows-${{ matrix.arch }}.zip
           if-no-files-found: error
 
+  macos:
+    needs: version
+    # Not the newest, as the app then also runs on this older macOS: Homebrew's
+    # libraries, which go into the app, need the macOS they are installed on.
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - run: brew install mpv
+      - run: scripts/dmg-macos.sh
+      - run: cargo test --release --locked
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Ferrofin-macos-arm64
+          path: target/Ferrofin-macos-arm64.dmg
+          if-no-files-found: error
+
   release:
     if: github.event_name == 'push'
-    needs: windows
+    needs: [windows, macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -76,8 +101,45 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          sha256sum Ferrofin-*.zip | tee SHA256SUMS
+          sha256sum Ferrofin-*.zip Ferrofin-*.dmg | tee SHA256SUMS
           # The release exists already if the tag was made on GitHub's page.
           gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 ||
             gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes
-          gh release upload "$GITHUB_REF_NAME" Ferrofin-*.zip SHA256SUMS --clobber
+          gh release upload "$GITHUB_REF_NAME" Ferrofin-*.zip Ferrofin-*.dmg SHA256SUMS --clobber
+
+  homebrew:
+    needs: release
+    runs-on: ubuntu-latest
+    env:
+      # The private half of a deploy key that may write to the tap; the
+      # workflow's own token only reaches this repository.
+      TAP_DEPLOY_KEY: ${{ secrets.TAP_DEPLOY_KEY }}
+    steps:
+      - name: Check that the key for the tap is there
+        run: |
+          if [ -z "$TAP_DEPLOY_KEY" ]; then
+            echo "::error::The secret TAP_DEPLOY_KEY is missing, so Homebrew still has the last version"
+            exit 1
+          fi
+      - uses: actions/checkout@v7
+        with:
+          repository: genericJE/homebrew-tools
+          ssh-key: ${{ secrets.TAP_DEPLOY_KEY }}
+      - name: Point the formula to the tag
+        run: |
+          url=https://github.com/$GITHUB_REPOSITORY/archive/refs/tags/$GITHUB_REF_NAME.tar.gz
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/source.tar.gz" "$url"
+          sha256=$(sha256sum "$RUNNER_TEMP/source.tar.gz" | cut -d ' ' -f 1)
+          formula=Formula/ferrofin.rb
+          # A revision only counts rebuilds of the same version.
+          sed -i -e "s|^  url \".*\"|  url \"$url\"|" \
+            -e "s|^  sha256 \".*\"|  sha256 \"$sha256\"|" \
+            -e '/^  revision /d' "$formula"
+          grep -qF "url \"$url\"" "$formula"
+          grep -qF "sha256 \"$sha256\"" "$formula"
+          # Nothing is left to do if the workflow runs again for the same tag.
+          git diff --quiet && exit
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "ferrofin ${GITHUB_REF_NAME#v}"
+          git push

@@ -3,6 +3,7 @@
 #
 # Playback uses the libmpv that Homebrew installed (`brew install mpv`); it
 # is not copied into the bundle, so a Mac without it cannot run the app.
+# scripts/dmg-macos.sh makes one that can be given to others.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

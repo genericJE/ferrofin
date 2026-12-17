@@ -19,6 +19,10 @@ brew install genericje/tools/ferrofin
 ferrofin
 ```
 
+Or download the dmg file from the [latest release](https://github.com/genericJE/ferrofin/releases/latest) and drag the app into Applications.
+It needs macOS 15 or later and an Apple processor.
+As the app is not notarized by Apple, macOS blocks it at first: start it once, then allow it under System Settings > Privacy & Security.
+
 On Windows, download the zip file from the [latest release](https://github.com/genericJE/ferrofin/releases/latest), `x64` for most computers and `arm64` for those with an ARM processor.
 Unpack it and start `ferrofin.exe`.
 
