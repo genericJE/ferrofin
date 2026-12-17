@@ -1,0 +1,4 @@
+# Windows does not come with Microsoft's C++ runtime. Built in, the app also
+# runs where no other program has installed it.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

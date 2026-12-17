@@ -19,7 +19,10 @@ brew install genericje/tools/ferrofin
 ferrofin
 ```
 
-On Windows, build it with [Rust](https://rustup.rs) and the C++ workload of the Visual Studio Build Tools.
+On Windows, download the zip file from the [latest release](https://github.com/genericJE/ferrofin/releases/latest), `x64` for most computers and `arm64` for those with an ARM processor.
+Unpack it and start `ferrofin.exe`.
+
+Or build it with [Rust](https://rustup.rs) and the C++ workload of the Visual Studio Build Tools.
 This also downloads libmpv and puts the app into `target\Ferrofin`:
 
 ```powershell

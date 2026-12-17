@@ -1,0 +1,83 @@
+name: Release
+
+# A tag such as v0.2.0 builds the app for Windows and attaches it to a
+# release. macOS is served by Homebrew, which builds from the tag itself.
+on:
+  push:
+    tags: ["v*"]
+  # A change to how the app is built is tried out, without a release.
+  pull_request:
+    paths:
+      - .cargo/**
+      - .github/workflows/release.yml
+      - Cargo.lock
+      - Cargo.toml
+      - build.rs
+      - scripts/*.ps1
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+          - arch: arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    name: windows-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that the tag is the version in Cargo.toml
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -1)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml has version $version"
+            exit 1
+          fi
+      - run: |
+          rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+          rustup default stable
+      - run: scripts/bundle-windows.ps1 -Arch ${{ matrix.arch }}
+      # The tests are linked to libmpv as well, so they show that it loads.
+      - run: cargo test --release --locked --target ${{ matrix.target }}
+      - name: Pack
+        run: Compress-Archive target/Ferrofin Ferrofin-windows-${{ matrix.arch }}.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Ferrofin-windows-${{ matrix.arch }}
+          path: Ferrofin-windows-${{ matrix.arch }}.zip
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push'
+    needs: windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha256sum Ferrofin-*.zip | tee SHA256SUMS
+          # The release exists already if the tag was made on GitHub's page.
+          gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes
+          gh release upload "$GITHUB_REF_NAME" Ferrofin-*.zip SHA256SUMS --clobber

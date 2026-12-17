@@ -21,13 +21,18 @@ fn main() {
 }
 
 /// Windows has no usual place for libmpv; scripts/get-libmpv.ps1 puts it
-/// into target/libmpv. As that is inside the target folder, `cargo run` and
-/// `cargo test` also find the DLL there.
+/// into target/libmpv, by kind of processor. As that is inside the target
+/// folder, `cargo run` and `cargo test` also find the DLL there.
 fn find_libmpv() {
     println!("cargo:rerun-if-env-changed=LIBMPV_DIR");
     let root = std::env::var_os("CARGO_MANIFEST_DIR").unwrap();
+    let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap();
     let dir = std::env::var_os("LIBMPV_DIR").map_or_else(
-        || std::path::Path::new(&root).join("target").join("libmpv"),
+        || {
+            std::path::Path::new(&root)
+                .join("target/libmpv")
+                .join(&arch)
+        },
         std::path::PathBuf::from,
     );
     let library = dir.join("mpv.lib");
