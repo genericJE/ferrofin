@@ -13,7 +13,6 @@ fn main() {
             if std::env::var_os("CARGO_FEATURE_MPV").is_some() {
                 find_libmpv();
             }
-            #[cfg(windows)]
             embed_icon();
         }
         _ => {}
@@ -57,3 +56,7 @@ fn embed_icon() {
         .manifest_optional()
         .unwrap();
 }
+
+/// Only Windows has the tools for it.
+#[cfg(not(windows))]
+fn embed_icon() {}
