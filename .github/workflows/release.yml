@@ -1,7 +1,8 @@
 name: Release
 
 # A tag such as v0.2.0 builds the app for Windows, macOS and Linux and attaches
-# it to a release. Then Homebrew is pointed to the tag, which it builds by itself.
+# it to a release. Then Homebrew and the AUR are pointed to the tag, which they
+# build by themselves, and Copr and Launchpad get the source to build from.
 on:
   push:
     tags: ["v*"]
@@ -9,14 +10,19 @@ on:
   pull_request:
     paths:
       - .cargo/**
+      - assets/linux/**
       - .github/workflows/release.yml
       - Cargo.lock
       - Cargo.toml
       - build.rs
       - flatpak/**
+      - packaging/**
       - scripts/*-flatpak.sh
+      - scripts/*-linux.sh
       - scripts/*-macos.sh
       - scripts/*.ps1
+      - scripts/package-*.sh
+      - scripts/source-tarball.sh
   workflow_dispatch:
 
 permissions:
@@ -117,6 +123,108 @@ jobs:
           path: target/Ferrofin-linux-${{ matrix.arch }}.flatpak
           if-no-files-found: error
 
+  # The source as GitHub packs a tag, and once more with all crates inside,
+  # for the build services that have no network.
+  source:
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - run: scripts/source-tarball.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: source
+          path: target/package/ferrofin-*.tar.*
+          if-no-files-found: error
+
+  # The three jobs below build the package of one kind of Linux the way its
+  # build service will, and install it. Those services also build for ARM.
+  arch-package:
+    needs: source
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - run: pacman -Syu --noconfirm --needed base-devel
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: source
+          path: target/package
+      - name: Build, not as root, which makepkg refuses
+        run: |
+          useradd -m build
+          echo 'build ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/build
+          chown -R build .
+          sudo -H -u build scripts/package-aur.sh --syncdeps --noconfirm
+      - name: Install
+        run: |
+          pacman -U --noconfirm target/package/aur/ferrofin-[0-9]*.pkg.tar.zst
+          ! ldd /usr/bin/ferrofin | grep 'not found'
+
+  fedora-package:
+    needs: source
+    runs-on: ubuntu-latest
+    container: registry.fedoraproject.org/fedora:44
+    steps:
+      - run: dnf install -y rpm-build 'dnf-command(builddep)'
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: source
+          path: target/package
+      - name: Install what the build needs
+        run: |
+          sed 's/@VERSION@/0/' packaging/rpm/ferrofin.spec > /tmp/ferrofin.spec
+          dnf builddep -y /tmp/ferrofin.spec
+      - run: scripts/package-rpm.sh
+      - name: Install
+        run: |
+          dnf install -y target/package/rpm/RPMS/*/*.rpm
+          ! ldd /usr/bin/ferrofin | grep 'not found'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: srpm
+          path: target/package/rpm/SRPMS/*.src.rpm
+          if-no-files-found: error
+
+  ubuntu-package:
+    needs: source
+    strategy:
+      fail-fast: false
+      matrix:
+        # The same ones as in the job ppa.
+        include:
+          - series: noble
+            image: ubuntu:24.04
+          - series: resolute
+            image: ubuntu:26.04
+          - series: stonking
+            image: ubuntu:26.10
+    name: ubuntu-package-${{ matrix.series }}
+    runs-on: ubuntu-latest
+    container: ${{ matrix.image }}
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential debhelper xz-utils ca-certificates
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: source
+          path: target/package
+      - name: Install what the build needs
+        run: apt-get build-dep -y ./packaging
+      - run: scripts/package-deb.sh ${{ matrix.series }}
+      - name: Install
+        run: |
+          apt-get install -y ./target/package/deb/${{ matrix.series }}/ferrofin_*.deb
+          ! ldd /usr/bin/ferrofin | grep 'not found'
+
   release:
     if: github.event_name == 'push'
     needs: [windows, macos, linux]
@@ -126,6 +234,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
+          pattern: Ferrofin-*
           merge-multiple: true
       - name: Publish
         env:
@@ -174,3 +283,116 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -am "ferrofin ${GITHUB_REF_NAME#v}"
           git push
+
+  aur:
+    needs: [release, arch-package]
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    env:
+      # The private half of a key whose public half is in the AUR account
+      # that maintains the package.
+      AUR_SSH_KEY: ${{ secrets.AUR_SSH_KEY }}
+    steps:
+      - name: Check that the key for the AUR is there
+        run: |
+          if [ -z "$AUR_SSH_KEY" ]; then
+            echo "::error::The secret AUR_SSH_KEY is missing, so the AUR still has the last version"
+            exit 1
+          fi
+      - run: pacman -Syu --noconfirm --needed base-devel git openssh
+      - uses: actions/checkout@v7
+      - name: Point the PKGBUILD to the tag
+        run: |
+          url=https://github.com/$GITHUB_REPOSITORY/archive/refs/tags/$GITHUB_REF_NAME.tar.gz
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/source.tar.gz" "$url"
+          sha256=$(sha256sum "$RUNNER_TEMP/source.tar.gz" | cut -d ' ' -f 1)
+          # A pkgrel only counts rebuilds of the same version.
+          sed -e "s/^pkgver=.*/pkgver=${GITHUB_REF_NAME#v}/" -e 's/^pkgrel=.*/pkgrel=1/' \
+            -e "s/^sha256sums=.*/sha256sums=('$sha256')/" packaging/aur/PKGBUILD > "$RUNNER_TEMP/PKGBUILD"
+          grep -qF "sha256sums=('$sha256')" "$RUNNER_TEMP/PKGBUILD"
+
+          printf '%s\n' "$AUR_SSH_KEY" > "$RUNNER_TEMP/key"
+          chmod 600 "$RUNNER_TEMP/key"
+          ssh-keyscan aur.archlinux.org > "$RUNNER_TEMP/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts"
+          # The first time, this makes the package: the AUR has a repository
+          # for every name that is still free.
+          git clone ssh://aur@aur.archlinux.org/ferrofin.git "$RUNNER_TEMP/aur"
+          cp "$RUNNER_TEMP/PKGBUILD" "$RUNNER_TEMP/aur/"
+
+          # makepkg, which writes the summary the AUR reads, refuses root.
+          useradd -m build
+          install -d -o build "$RUNNER_TEMP/srcinfo"
+          cp "$RUNNER_TEMP/PKGBUILD" "$RUNNER_TEMP/srcinfo/"
+          (cd "$RUNNER_TEMP/srcinfo" && sudo -u build makepkg --printsrcinfo) > "$RUNNER_TEMP/aur/.SRCINFO"
+
+          cd "$RUNNER_TEMP/aur"
+          git add PKGBUILD .SRCINFO
+          # Nothing is left to do if the workflow runs again for the same tag.
+          git diff --cached --quiet && exit
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "ferrofin ${GITHUB_REF_NAME#v}"
+          git push origin HEAD:master
+
+  copr:
+    needs: [release, fedora-package]
+    runs-on: ubuntu-latest
+    container: registry.fedoraproject.org/fedora:44
+    env:
+      # The text from https://copr.fedorainfracloud.org/api/, which is good
+      # for half a year.
+      COPR_CONFIG: ${{ secrets.COPR_CONFIG }}
+      # Such as genericje/ferrofin.
+      COPR_PROJECT: ${{ vars.COPR_PROJECT }}
+    steps:
+      - name: Check that the token and the project for Copr are there
+        run: |
+          if [ -z "$COPR_CONFIG" ] || [ -z "$COPR_PROJECT" ]; then
+            echo "::error::The secret COPR_CONFIG or the variable COPR_PROJECT is missing, so Copr still has the last version"
+            exit 1
+          fi
+      - run: dnf install -y copr-cli
+      - uses: actions/download-artifact@v8
+        with:
+          name: srpm
+      - name: Have Copr build the source package
+        run: |
+          printf '%s\n' "$COPR_CONFIG" > "$RUNNER_TEMP/copr"
+          # Waits until Copr is done, and fails if a build there does.
+          copr-cli --config "$RUNNER_TEMP/copr" build "$COPR_PROJECT" ferrofin-*.src.rpm
+
+  ppa:
+    needs: [release, ubuntu-package]
+    runs-on: ubuntu-latest
+    env:
+      # A private key without a passphrase, whose public half Launchpad
+      # knows as that of the owner of the archive.
+      PPA_GPG_KEY: ${{ secrets.PPA_GPG_KEY }}
+      # Such as ppa:genericje/ferrofin.
+      PPA: ${{ vars.PPA }}
+    steps:
+      - name: Check that the key and the archive for Launchpad are there
+        run: |
+          if [ -z "$PPA_GPG_KEY" ] || [ -z "$PPA" ]; then
+            echo "::error::The secret PPA_GPG_KEY or the variable PPA is missing, so Launchpad still has the last version"
+            exit 1
+          fi
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: source
+          path: target/package
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends debhelper devscripts dput gnupg
+      - name: Send a source package for each Ubuntu
+        run: |
+          printf '%s\n' "$PPA_GPG_KEY" | gpg --batch --import
+          DEB_SIGN_KEYID=$(gpg --list-secret-keys --with-colons | awk -F: '$1 == "fpr" { print $10; exit }')
+          export DEB_SIGN_KEYID
+          # The same ones as in the job ubuntu-package.
+          for series in noble resolute stonking; do
+            scripts/package-deb.sh "$series" --source
+            dput "$PPA" "target/package/deb/$series"/ferrofin_*_source.changes
+          done

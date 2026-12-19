@@ -95,17 +95,7 @@ modules:
         LIBRARY_PATH: /app/lib
     build-commands:
       - cargo build --release --locked
-      - install -Dm755 target/release/ferrofin /app/bin/ferrofin
-      - install -Dm644 flatpak/io.github.genericje.ferrofin.desktop -t /app/share/applications
-      - install -Dm644 assets/app-icon/ferrofin.svg /app/share/icons/hicolor/scalable/apps/io.github.genericje.ferrofin.svg
-      - install -Dm644 assets/app-icon/ferrofin.png /app/share/icons/hicolor/512x512/apps/io.github.genericje.ferrofin.png
-      # The release is the version in Cargo.toml, as of the day of the build.
-      - >-
-        sed -e "s/@VERSION@/$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)/"
-        -e "s/@DATE@/$(date -u +%F)/"
-        flatpak/io.github.genericje.ferrofin.metainfo.xml
-        > io.github.genericje.ferrofin.metainfo.xml
-      - install -Dm644 io.github.genericje.ferrofin.metainfo.xml -t /app/share/metainfo
+      - scripts/install-linux.sh /app
     # The tests are linked to libmpv as well, so they show that it loads.
     run-tests: true
     test-commands:

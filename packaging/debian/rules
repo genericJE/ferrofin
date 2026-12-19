@@ -1,0 +1,38 @@
+#!/usr/bin/make -f
+# scripts/package-deb.sh copies this folder into the source and adds the
+# changelog.
+
+# The Rust of Ubuntu is older than the 1.100 that gpui asks for. Its 1.97
+# has the two things that are missing, only not yet for general use; this
+# lets gpui use them. Once Ubuntu has 1.100, plain cargo and rustc do.
+export PATH := /usr/lib/rust-1.97/bin:$(PATH)
+export RUSTC_BOOTSTRAP := 1
+export RUSTFLAGS := -Zcrate-attr=feature(drop_guard) -Zcrate-attr=feature(trim_prefix_suffix)
+export CARGO_HOME := $(CURDIR)/debian/cargo-home
+
+%:
+	dh $@
+
+# cargo checks that no file of a crate in vendor/ has changed, so nothing
+# may renew or tidy up files in there.
+override_dh_update_autotools_config:
+
+override_dh_autoreconf:
+
+override_dh_clean:
+	dh_clean -Xvendor/
+
+override_dh_auto_configure:
+
+# The crates are in vendor/, as Launchpad builds without a network.
+override_dh_auto_build:
+	cargo build --release --locked --offline
+
+override_dh_auto_test:
+	cargo test --release --locked --offline
+
+override_dh_auto_install:
+	scripts/install-linux.sh debian/ferrofin/usr
+
+override_dh_auto_clean:
+	rm -rf target debian/cargo-home

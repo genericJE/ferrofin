@@ -1,0 +1,30 @@
+Source: ferrofin
+Section: video
+Priority: optional
+Maintainer: John Eric <genericJE@users.noreply.github.com>
+Build-Depends: debhelper-compat (= 13),
+               cargo-1.97,
+               rustc-1.97,
+               g++,
+               pkgconf,
+               libmpv-dev,
+               libxkbcommon-dev,
+               libxkbcommon-x11-dev,
+               libwayland-dev,
+               libxcb1-dev,
+               libfontconfig-dev,
+               libfreetype-dev
+Standards-Version: 4.7.0
+Homepage: https://github.com/genericJE/ferrofin
+Rules-Requires-Root: no
+
+Package: ferrofin
+Architecture: amd64 arm64
+Depends: ${shlibs:Depends},
+         ${misc:Depends},
+         libwayland-client0,
+         libfontconfig1,
+         libvulkan1
+Description: desktop client for Jellyfin
+ Ferrofin plays the films, shows and music of a Jellyfin server, and
+ downloads them to watch without a connection.
