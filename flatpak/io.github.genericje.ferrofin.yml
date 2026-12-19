@@ -32,10 +32,13 @@ cleanup:
   - "*.a"
   - "*.la"
 
+# Each library says where it goes, as an older flatpak-builder leaves that to
+# meson, which then picks a folder where the next module does not look.
 modules:
   - name: libass
     buildsystem: meson
     config-opts:
+      - --libdir=lib
       - -Dtest=disabled
       - -Dfuzz=disabled
     sources:
@@ -49,6 +52,7 @@ modules:
   - name: libplacebo
     buildsystem: meson
     config-opts:
+      - --libdir=lib
       - -Dvulkan=disabled
       - -Dopengl=disabled
       - -Dshaderc=disabled
@@ -64,6 +68,7 @@ modules:
   - name: mpv
     buildsystem: meson
     config-opts:
+      - --libdir=lib
       - -Dlibmpv=true
       - -Dcplayer=false
       - -Dlua=disabled
