@@ -10,7 +10,7 @@
   <img src="assets/screenshot/movies.webp" width="800" alt="The Movies page of Ferrofin: a grid of film posters, with a sidebar for the libraries and downloads">
 </p>
 
-Ferrofin runs on macOS and Windows. Linux is not supported yet, but coming soon.
+Ferrofin runs on macOS, Windows and Linux.
 
 On macOS, install it with Homebrew:
 
@@ -31,6 +31,20 @@ This also downloads libmpv and puts the app into `target\Ferrofin`:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\bundle-windows.ps1
+```
+
+On Linux, download the flatpak file from the [latest release](https://github.com/genericJE/ferrofin/releases/latest), `x64` for most computers and `arm64` for those with an ARM processor.
+Install it with [Flatpak](https://flatpak.org/setup/), which gets what else the app needs from Flathub:
+
+```sh
+flatpak install --user Ferrofin-linux-x64.flatpak
+flatpak run io.github.genericje.ferrofin
+```
+
+Or build and install it with flatpak-builder:
+
+```sh
+scripts/bundle-flatpak.sh --install
 ```
 
 Licensed under [GPL-3.0-or-later](LICENSE), the [logo](assets/app-icon/LICENSE.md) under CC BY-SA 4.0.

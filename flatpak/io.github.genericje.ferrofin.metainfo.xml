@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.genericje.ferrofin</id>
+  <name>Ferrofin</name>
+  <summary>A desktop client for Jellyfin</summary>
+  <developer id="io.github.genericje">
+    <name>John Eric</name>
+  </developer>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <description>
+    <p>Ferrofin plays the films, shows and music of a Jellyfin server, and downloads them to watch without a connection.</p>
+  </description>
+  <launchable type="desktop-id">io.github.genericje.ferrofin.desktop</launchable>
+  <url type="homepage">https://github.com/genericJE/ferrofin</url>
+  <url type="bugtracker">https://github.com/genericJE/ferrofin/issues</url>
+  <url type="vcs-browser">https://github.com/genericJE/ferrofin</url>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="@VERSION@" date="@DATE@"/>
+  </releases>
+</component>

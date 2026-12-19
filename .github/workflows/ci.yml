@@ -25,7 +25,7 @@ jobs:
 
   clippy:
     if: github.event_name != 'schedule'
-    # The only system the app supports so far.
+    # Only the code for macOS is checked: there, libmpv is one command away.
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v7

@@ -48,6 +48,8 @@ fn main() {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(720.), px(480.))),
                     icon: icon::window_icon(),
+                    // Wayland finds the icon through the desktop file of this name.
+                    app_id: Some("io.github.genericje.ferrofin".into()),
                     titlebar: Some(TitlebarOptions {
                         title: Some("Ferrofin".into()),
                         ..Default::default()

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Ferrofin
+GenericName=Jellyfin Client
+Comment=Watch films and shows from a Jellyfin server
+Exec=ferrofin
+Icon=io.github.genericje.ferrofin
+Terminal=false
+Categories=AudioVideo;Video;Player;
+Keywords=jellyfin;media;movies;films;series;
+StartupWMClass=io.github.genericje.ferrofin

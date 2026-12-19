@@ -1,7 +1,7 @@
 name: Release
 
-# A tag such as v0.2.0 builds the app for Windows and macOS and attaches it to
-# a release. Then Homebrew is pointed to the tag, which it builds by itself.
+# A tag such as v0.2.0 builds the app for Windows, macOS and Linux and attaches
+# it to a release. Then Homebrew is pointed to the tag, which it builds by itself.
 on:
   push:
     tags: ["v*"]
@@ -13,6 +13,8 @@ on:
       - Cargo.lock
       - Cargo.toml
       - build.rs
+      - flatpak/**
+      - scripts/*-flatpak.sh
       - scripts/*-macos.sh
       - scripts/*.ps1
   workflow_dispatch:
@@ -86,9 +88,37 @@ jobs:
           path: target/Ferrofin-macos-arm64.dmg
           if-no-files-found: error
 
+  linux:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    name: linux-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Flatpak
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder
+          # Ubuntu keeps programs from making sandboxes unless it knows them.
+          sudo sysctl -e -w kernel.apparmor_restrict_unprivileged_userns=0
+      # The manifest also runs the tests.
+      - run: scripts/bundle-flatpak.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Ferrofin-linux-${{ matrix.arch }}
+          path: target/Ferrofin-linux-${{ matrix.arch }}.flatpak
+          if-no-files-found: error
+
   release:
     if: github.event_name == 'push'
-    needs: [windows, macos]
+    needs: [windows, macos, linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -101,11 +131,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          sha256sum Ferrofin-*.zip Ferrofin-*.dmg | tee SHA256SUMS
+          sha256sum Ferrofin-*.zip Ferrofin-*.dmg Ferrofin-*.flatpak | tee SHA256SUMS
           # The release exists already if the tag was made on GitHub's page.
           gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 ||
             gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes
-          gh release upload "$GITHUB_REF_NAME" Ferrofin-*.zip Ferrofin-*.dmg SHA256SUMS --clobber
+          gh release upload "$GITHUB_REF_NAME" Ferrofin-*.zip Ferrofin-*.dmg Ferrofin-*.flatpak SHA256SUMS --clobber
 
   homebrew:
     needs: release
