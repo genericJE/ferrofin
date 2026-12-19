@@ -47,6 +47,14 @@ Or build and install it with flatpak-builder:
 scripts/bundle-flatpak.sh --install
 ```
 
+Or build it without Flatpak, with [Rust](https://rustup.rs) and the libraries of the system.
+On Fedora:
+
+```sh
+sudo dnf install gcc-c++ mpv-devel libxkbcommon-devel libxkbcommon-x11-devel wayland-devel libxcb-devel fontconfig-devel freetype-devel
+cargo run --release
+```
+
 Licensed under [GPL-3.0-or-later](LICENSE), the [logo](assets/app-icon/LICENSE.md) under CC BY-SA 4.0.
 The posters in the screenshot have [their own](assets/screenshot/CREDITS.md).
 Not affiliated with the Jellyfin project or the Rust Foundation.
