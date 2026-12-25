@@ -75,6 +75,15 @@ impl Mpv {
                 ("terminal", "no"),
                 ("ytdl", "no"),
                 ("osc", "no"),
+                // The scripts mpv brings for its own window. Nothing here
+                // shows them, but each would run in a thread of its own.
+                ("load-stats-overlay", "no"),
+                ("load-console", "no"),
+                ("load-select", "no"),
+                ("load-positioning", "no"),
+                ("load-commands", "no"),
+                ("load-context-menu", "no"),
+                ("load-auto-profiles", "no"),
                 ("input-default-bindings", "no"),
                 ("audio-display", "no"),
                 ("keep-open", "no"),
