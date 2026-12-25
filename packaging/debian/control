@@ -11,6 +11,7 @@ Build-Depends: debhelper-compat (= 13),
                libxkbcommon-dev,
                libxkbcommon-x11-dev,
                libwayland-dev,
+               libegl-dev,
                libxcb1-dev,
                libfontconfig-dev,
                libfreetype-dev

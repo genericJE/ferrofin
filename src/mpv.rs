@@ -102,8 +102,8 @@ impl Mpv {
     /// The frames never leave it: decoded there, and scaled, converted
     /// and shown there too.
     #[cfg(gpu_video)]
-    pub fn new_on_gpu() -> Result<Self, String> {
-        let gl = GlContext::new().ok_or("could not set up OpenGL")?;
+    pub fn new_on_gpu(window: &gpui::Window) -> Result<Self, String> {
+        let gl = GlContext::new(window).ok_or("could not set up OpenGL")?;
         let handle = Self::start("auto-safe")?;
         match Self::gl_renderer(handle, &gl) {
             Ok(render) => Ok(Self::finish(handle, render, Some(gl))),
@@ -125,7 +125,7 @@ impl Mpv {
             get_proc_address: Some(gpu_video::gl_function),
             get_proc_address_ctx: ptr::null_mut(),
         };
-        let mut params = [
+        let mut params = vec![
             mpv_render_param {
                 type_: mpv_render_param_type_MPV_RENDER_PARAM_API_TYPE,
                 data: MPV_RENDER_API_TYPE_OPENGL.as_ptr() as *mut c_void,
@@ -134,11 +134,17 @@ impl Mpv {
                 type_: mpv_render_param_type_MPV_RENDER_PARAM_OPENGL_INIT_PARAMS,
                 data: &mut init as *mut mpv_opengl_init_params as *mut c_void,
             },
-            mpv_render_param {
-                type_: mpv_render_param_type_MPV_RENDER_PARAM_INVALID,
-                data: ptr::null_mut(),
-            },
         ];
+        // With it, a frame decoded by the graphics card stays there.
+        #[cfg(target_os = "linux")]
+        params.push(mpv_render_param {
+            type_: mpv_render_param_type_MPV_RENDER_PARAM_WL_DISPLAY,
+            data: gl.wl_display(),
+        });
+        params.push(mpv_render_param {
+            type_: mpv_render_param_type_MPV_RENDER_PARAM_INVALID,
+            data: ptr::null_mut(),
+        });
         Self::renderer(handle, &mut params)
     }
 

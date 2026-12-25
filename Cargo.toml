@@ -46,6 +46,14 @@ objc2-quartz-core = { version = "0.3", default-features = false, features = ["st
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSImage", "NSResponder"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSError", "NSString", "NSURL", "NSValue"] }
 
+# For the surface that video is drawn into under Wayland; gpui brings the
+# same versions along.
+[target.'cfg(target_os = "linux")'.dependencies]
+raw-window-handle = "0.6"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client"] }
+
 [lints.clippy]
 # Every request returns ureq's own error type, which is large.
 result_large_err = "allow"

@@ -10,7 +10,7 @@ arch=('x86_64' 'aarch64')
 url="https://github.com/genericJE/ferrofin"
 license=('GPL-3.0-or-later')
 # The last four are loaded while the app runs, so no tool finds them.
-depends=('mpv' 'libxkbcommon' 'libxkbcommon-x11' 'libxcb' 'freetype2' 'gcc-libs' 'glibc'
+depends=('mpv' 'libxkbcommon' 'libxkbcommon-x11' 'libxcb' 'freetype2' 'gcc-libs' 'glibc' 'libglvnd'
          'wayland' 'fontconfig' 'vulkan-icd-loader' 'hicolor-icon-theme')
 makedepends=('cargo')
 # Rust makes its own link-time optimization; with that of makepkg on top,
