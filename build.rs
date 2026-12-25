@@ -1,10 +1,11 @@
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    // Video on the graphics card, see src/gpu_video. So far only where
-    // gpui can show a view of the system's beneath its own picture.
+    // Video on the graphics card, see src/gpu_video. Only where something
+    // of the system's can show beneath gpui's own picture.
     println!("cargo:rustc-check-cfg=cfg(gpu_video)");
-    let macos = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos");
-    if macos && std::env::var_os("CARGO_FEATURE_MPV").is_some() {
+    let system = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let able = matches!(system.as_str(), "macos" | "linux");
+    if able && std::env::var_os("CARGO_FEATURE_MPV").is_some() {
         println!("cargo:rustc-cfg=gpu_video");
     }
     match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {

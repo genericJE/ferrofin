@@ -49,19 +49,19 @@ First install a C++ compiler, libmpv and what the window needs.
 On Fedora:
 
 ```sh
-sudo dnf install gcc-c++ mpv-devel libxkbcommon-devel libxkbcommon-x11-devel wayland-devel libxcb-devel fontconfig-devel freetype-devel
+sudo dnf install gcc-c++ mpv-devel libxkbcommon-devel libxkbcommon-x11-devel wayland-devel libglvnd-devel libxcb-devel fontconfig-devel freetype-devel
 ```
 
 On Debian and Ubuntu:
 
 ```sh
-sudo apt install g++ pkg-config libmpv-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libfontconfig-dev libfreetype-dev
+sudo apt install g++ pkg-config libmpv-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libegl-dev libxcb1-dev libfontconfig-dev libfreetype-dev
 ```
 
 On Arch Linux:
 
 ```sh
-sudo pacman -S --needed base-devel mpv libxkbcommon libxkbcommon-x11 wayland libxcb fontconfig freetype2
+sudo pacman -S --needed base-devel mpv libxkbcommon libxkbcommon-x11 wayland libglvnd libxcb fontconfig freetype2
 ```
 
 Then build and start the app:

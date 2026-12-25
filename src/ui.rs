@@ -20,8 +20,8 @@ use gpui::{
     Anchor, Animation, AnimationExt, AnyElement, App, ClickEvent, Context, Div, DragMoveEvent,
     Entity, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, NativeView, ObjectFit,
     PathPromptOptions, ScrollEvent, ScrollHandle, ScrollStrategy, SharedString, Stateful,
-    Subscription, UniformListScrollHandle, Window, anchored, deferred, div, img, prelude::*, px,
-    relative, rgb, rgba, svg, uniform_list,
+    Subscription, UniformListScrollHandle, Window, WindowBackgroundAppearance, anchored, deferred,
+    div, img, prelude::*, px, relative, rgb, rgba, svg, uniform_list,
 };
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -317,6 +317,8 @@ pub struct AppView {
     show_video: bool,
     /// The player's own view of the video, where it draws that itself.
     video_view: Option<NativeView>,
+    /// The window is see-through, for a video that lies beneath it.
+    see_through: bool,
     controls_until: Instant,
     osd: Option<(String, Instant)>,
     _subscriptions: Vec<Subscription>,
@@ -821,9 +823,15 @@ impl AppView {
                 config.launch_paused,
             )
         });
-        let player =
-            cx.new(|cx| Player::new(config.volume.unwrap_or(100.0), downloads.clone(), cx));
-        #[cfg(gpu_video)]
+        let player = cx.new(|cx| {
+            Player::new(
+                config.volume.unwrap_or(100.0),
+                downloads.clone(),
+                window,
+                cx,
+            )
+        });
+        #[cfg(all(gpu_video, target_os = "macos"))]
         let video_view = player.read(cx).video_view().and_then(|view| {
             // SAFETY: an `NSView` that is in no other view.
             let shown = unsafe { NativeView::new(view, window, cx) };
@@ -832,7 +840,7 @@ impl AppView {
             }
             shown.ok()
         });
-        #[cfg(not(gpu_video))]
+        #[cfg(not(all(gpu_video, target_os = "macos")))]
         let video_view = None;
         let audio_language = config.audio_language();
         player.update(cx, |player, _| {
@@ -966,6 +974,7 @@ impl AppView {
             focus: cx.focus_handle(),
             show_video: false,
             video_view,
+            see_through: false,
             controls_until: Instant::now(),
             osd: None,
             _subscriptions: subscriptions,
@@ -4184,12 +4193,16 @@ impl AppView {
             (f32::from(viewport.width) * scale).min(MAX_VIDEO.0) as u32,
             (f32::from(viewport.height) * scale).min(MAX_VIDEO.1) as u32,
         );
-        self.player.update(cx, |player, _| player.viewport = target);
+        self.player.update(cx, |player, _| {
+            player.viewport = target;
+            player.fit_video(viewport, scale);
+        });
 
         let player = self.player.read(cx);
-        let (frame, picture, buffering, position, duration, paused) = (
+        let (frame, picture, beneath, buffering, position, duration, paused) = (
             player.frame.clone(),
             player.has_picture(),
+            player.beneath_window(),
             player.buffering,
             player.position,
             player.duration,
@@ -4241,7 +4254,9 @@ impl AppView {
             }))
             .size_full()
             .relative()
-            .bg(gpui::black())
+            // The video may lie beneath the window, which then shows it
+            // by having nothing of its own there.
+            .when(!beneath, |root| root.bg(gpui::black()))
             .text_color(rgb(TEXT));
         root = match (&self.video_view, frame) {
             // The view is only shown once the track has a frame, as it
@@ -4259,6 +4274,7 @@ impl AppView {
                         cx.notify();
                     })),
             ),
+            _ if beneath => root,
             (_, Some(frame)) => root.child(img(frame).size_full().object_fit(ObjectFit::Contain)),
             _ => root.child(
                 div()
@@ -4854,6 +4870,19 @@ fn speed_label(speed: f64, unit: SpeedUnit) -> String {
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let video = self.show_video && self.player.read(cx).is_video();
+        // A video beneath the window is seen through it.
+        let beneath = video
+            && !self.restoring
+            && self.client.is_some()
+            && self.player.read(cx).beneath_window();
+        if beneath != self.see_through {
+            self.see_through = beneath;
+            window.set_background_appearance(if beneath {
+                WindowBackgroundAppearance::Transparent
+            } else {
+                WindowBackgroundAppearance::Opaque
+            });
+        }
         let body = if self.restoring {
             div().size_full().into_any_element()
         } else if self.client.is_none() {
@@ -4865,7 +4894,7 @@ impl Render for AppView {
         };
         div()
             .size_full()
-            .bg(rgb(BG))
+            .when(!beneath, |root| root.bg(rgb(BG)))
             .text_color(rgb(TEXT))
             .text_sm()
             .child(body)

@@ -10,3 +10,8 @@
 mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::{GlContext, VideoView, gl_function};
+
+#[cfg(target_os = "linux")]
+mod wayland;
+#[cfg(target_os = "linux")]
+pub use wayland::{GlContext, VideoView, gl_function};

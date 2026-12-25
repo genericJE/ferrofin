@@ -106,7 +106,8 @@ pub struct GlContext {
 }
 
 impl GlContext {
-    pub fn new() -> Option<Self> {
+    /// The window is of no account here: the context is tied to none.
+    pub fn new(_window: &gpui::Window) -> Option<Self> {
         let attributes = [
             PFA_OPENGL_PROFILE,
             PROFILE_3_2_CORE,
@@ -224,7 +225,7 @@ pub struct VideoView {
 
 impl VideoView {
     /// `None` for a player that does not draw with the graphics card.
-    pub fn new(mpv: &Arc<Mpv>) -> Option<Self> {
+    pub fn new(mpv: &Arc<Mpv>, _window: &gpui::Window) -> Option<Self> {
         let layer = VideoLayer::new(LayerState {
             gl: mpv.gl()?.clone(),
             mpv: Arc::downgrade(mpv),
@@ -248,6 +249,18 @@ impl VideoView {
         }
         Some(Self { view, layer })
     }
+
+    /// Whether the video lies beneath all of the window, which then has
+    /// to be see-through where it shows. Here gpui places the view.
+    pub fn beneath_window(&self) -> bool {
+        false
+    }
+
+    /// The view takes its size from gpui.
+    pub fn fit(&self, _size: gpui::Size<gpui::Pixels>, _scale: f32) {}
+
+    /// The view is on screen only while gpui draws it.
+    pub fn hide(&self) {}
 
     /// The `NSView`.
     pub fn as_ptr(&self) -> NonNull<c_void> {

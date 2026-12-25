@@ -11,7 +11,9 @@ use crate::gpu_video::VideoView;
 use crate::languages;
 use crate::library;
 use crate::mpv::{Mpv, MpvEvent};
-use gpui::{AppContext, Context, Entity, EventEmitter, FutureExt, RenderImage, Task};
+use gpui::{
+    AppContext, Context, Entity, EventEmitter, FutureExt, Pixels, RenderImage, Size, Task, Window,
+};
 use image::{Frame, RgbaImage};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -285,9 +287,17 @@ pub struct Player {
 }
 
 impl Player {
-    pub fn new(volume: f64, downloads: Entity<Downloads>, cx: &mut Context<Self>) -> Self {
+    /// The window is the one the video will show in.
+    pub fn new(
+        volume: f64,
+        downloads: Entity<Downloads>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        #[cfg(not(gpu_video))]
+        let _ = window;
         #[cfg(gpu_video)]
-        let on_gpu = Self::on_gpu();
+        let on_gpu = Self::on_gpu(window);
         #[cfg(gpu_video)]
         let (started, view) = match on_gpu {
             Some((mpv, view)) => (Ok(mpv), Some(view)),
@@ -357,20 +367,41 @@ impl Player {
 
     /// A player that draws with the graphics card, and the view it draws
     /// into. `None` if that cannot be had, or is not wanted: setting
-    /// FERROFIN_SOFTWARE_VIDEO=1 keeps to drawing in memory, for a Mac on
-    /// which the other way fails.
+    /// FERROFIN_SOFTWARE_VIDEO=1 keeps to drawing in memory, for a computer
+    /// on which the other way fails.
     #[cfg(gpu_video)]
-    fn on_gpu() -> Option<(Arc<Mpv>, VideoView)> {
+    fn on_gpu(window: &Window) -> Option<(Arc<Mpv>, VideoView)> {
         if std::env::var_os("FERROFIN_SOFTWARE_VIDEO").is_some_and(|value| value == "1") {
             return None;
         }
-        let mpv = Arc::new(Mpv::new_on_gpu().ok()?);
-        let view = VideoView::new(&mpv)?;
+        let mpv = Arc::new(Mpv::new_on_gpu(window).ok()?);
+        let view = VideoView::new(&mpv, window)?;
         Some((mpv, view))
     }
 
+    /// Whether the picture of the current track lies beneath the window,
+    /// which then must be see-through for it to be seen.
+    pub fn beneath_window(&self) -> bool {
+        #[cfg(gpu_video)]
+        if let Some(view) = &self.view {
+            return self.drawn && view.beneath_window();
+        }
+        false
+    }
+
+    /// Says how large the window is that the video fills, and how many
+    /// pixels of the screen make one of its own.
+    pub fn fit_video(&self, size: Size<Pixels>, scale: f32) {
+        #[cfg(gpu_video)]
+        if let Some(view) = &self.view {
+            view.fit(size, scale);
+        }
+        #[cfg(not(gpu_video))]
+        let _ = (size, scale);
+    }
+
     /// The `NSView` the video is drawn into, if the player draws it itself.
-    #[cfg(gpu_video)]
+    #[cfg(all(gpu_video, target_os = "macos"))]
     pub fn video_view(&self) -> Option<std::ptr::NonNull<std::ffi::c_void>> {
         self.view.as_ref().map(VideoView::as_ptr)
     }
@@ -764,6 +795,9 @@ impl Player {
             // Nothing plays: no reason to sit on the memory for it.
             #[cfg(gpu_video)]
             if std::mem::take(&mut self.holds_textures) {
+                if let Some(view) = &self.view {
+                    view.hide();
+                }
                 mpv.release_textures();
             }
             return None;
