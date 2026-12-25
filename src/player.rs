@@ -1,10 +1,13 @@
 //! Playback through libmpv. Audio goes straight to the sound device; video
 //! frames are rendered by mpv's software render API into BGRA buffers that the
-//! UI paints as ordinary gpui images.
+//! UI paints as ordinary gpui images. Where `gpu_video` is set, mpv draws
+//! them itself instead, into a view that the UI puts beneath its controls.
 
 use crate::api::{self, Client, Item, Language};
 use crate::config::SubtitleStyle;
 use crate::downloads::Downloads;
+#[cfg(gpu_video)]
+use crate::gpu_video::VideoView;
 use crate::languages;
 use crate::library;
 use crate::mpv::{Mpv, MpvEvent};
@@ -256,6 +259,15 @@ pub struct Player {
     pub duration: f64,
     pub volume: f64,
     pub frame: Option<Arc<RenderImage>>,
+    /// Where the player draws the video itself, in place of `frame`.
+    #[cfg(gpu_video)]
+    view: Option<VideoView>,
+    /// The current track has a frame in that view.
+    #[cfg(gpu_video)]
+    drawn: bool,
+    /// The player has drawn since it last gave back its textures.
+    #[cfg(gpu_video)]
+    holds_textures: bool,
     /// Size of the area the video is shown in, in device pixels.
     pub viewport: (u32, u32),
     rendering: bool,
@@ -265,8 +277,17 @@ pub struct Player {
 
 impl Player {
     pub fn new(volume: f64, downloads: Entity<Downloads>, cx: &mut Context<Self>) -> Self {
-        let (mpv, error) = match Mpv::new() {
-            Ok(mpv) => (Some(Arc::new(mpv)), None),
+        #[cfg(gpu_video)]
+        let on_gpu = Self::on_gpu();
+        #[cfg(gpu_video)]
+        let (started, view) = match on_gpu {
+            Some((mpv, view)) => (Ok(mpv), Some(view)),
+            None => (Mpv::new().map(Arc::new), None),
+        };
+        #[cfg(not(gpu_video))]
+        let started = Mpv::new().map(Arc::new);
+        let (mpv, error) = match started {
+            Ok(mpv) => (Some(mpv), None),
             Err(error) => (None, Some(error)),
         };
         if let Some(mpv) = &mpv {
@@ -310,11 +331,46 @@ impl Player {
             duration: 0.0,
             volume,
             frame: None,
+            #[cfg(gpu_video)]
+            view,
+            #[cfg(gpu_video)]
+            drawn: false,
+            #[cfg(gpu_video)]
+            holds_textures: false,
             viewport: (1280, 720),
             rendering: false,
             last_report: Instant::now(),
             _tick: tick,
         }
+    }
+
+    /// A player that draws with the graphics card, and the view it draws
+    /// into. `None` if that cannot be had, or is not wanted: setting
+    /// FERROFIN_SOFTWARE_VIDEO=1 keeps to drawing in memory, for a Mac on
+    /// which the other way fails.
+    #[cfg(gpu_video)]
+    fn on_gpu() -> Option<(Arc<Mpv>, VideoView)> {
+        if std::env::var_os("FERROFIN_SOFTWARE_VIDEO").is_some_and(|value| value == "1") {
+            return None;
+        }
+        let mpv = Arc::new(Mpv::new_on_gpu().ok()?);
+        let view = VideoView::new(&mpv)?;
+        Some((mpv, view))
+    }
+
+    /// The `NSView` the video is drawn into, if the player draws it itself.
+    #[cfg(gpu_video)]
+    pub fn video_view(&self) -> Option<std::ptr::NonNull<std::ffi::c_void>> {
+        self.view.as_ref().map(VideoView::as_ptr)
+    }
+
+    /// Whether there is a frame of the current track to show.
+    pub fn has_picture(&self) -> bool {
+        #[cfg(gpu_video)]
+        if self.drawn {
+            return true;
+        }
+        self.frame.is_some()
     }
 
     pub fn set_client(&mut self, client: Option<Client>) {
@@ -442,6 +498,10 @@ impl Player {
     }
 
     fn clear_frame(&mut self, cx: &mut Context<Self>) {
+        #[cfg(gpu_video)]
+        {
+            self.drawn = false;
+        }
         if let Some(old) = self.frame.take() {
             cx.drop_image(old, None);
         }
@@ -686,6 +746,11 @@ impl Player {
             }
         }
         if !self.active {
+            // Nothing plays: no reason to sit on the memory for it.
+            #[cfg(gpu_video)]
+            if std::mem::take(&mut self.holds_textures) {
+                mpv.release_textures();
+            }
             return None;
         }
 
@@ -715,7 +780,21 @@ impl Player {
             }
         }
 
+        // Paused, only the server wants to hear that the session lives.
+        let interval = Duration::from_millis(if self.paused { 1000 } else { 250 });
         let video = self.is_video();
+        #[cfg(gpu_video)]
+        if let Some(view) = &self.view {
+            if video && mpv.take_frame() {
+                view.redraw();
+                self.holds_textures = true;
+                if !self.drawn {
+                    self.drawn = true;
+                    cx.notify();
+                }
+            }
+            return Some(interval);
+        }
         if video && !self.rendering && mpv.take_frame() {
             self.rendering = true;
             let viewport = self.viewport;
@@ -746,9 +825,7 @@ impl Player {
             })
             .detach();
         }
-        // Paused, only the server wants to hear that the session lives.
-        let interval = if self.paused { 1000 } else { 250 };
-        Some(Duration::from_millis(interval))
+        Some(interval)
     }
 }
 

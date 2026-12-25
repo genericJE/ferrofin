@@ -18,10 +18,10 @@ use crate::tooltip::Tip;
 use anyhow::Result;
 use gpui::{
     Anchor, Animation, AnimationExt, AnyElement, App, ClickEvent, Context, Div, DragMoveEvent,
-    Entity, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, PathPromptOptions,
-    ScrollEvent, ScrollHandle, ScrollStrategy, SharedString, Stateful, Subscription,
-    UniformListScrollHandle, Window, anchored, deferred, div, img, prelude::*, px, relative, rgb,
-    rgba, svg, uniform_list,
+    Entity, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, NativeView, ObjectFit,
+    PathPromptOptions, ScrollEvent, ScrollHandle, ScrollStrategy, SharedString, Stateful,
+    Subscription, UniformListScrollHandle, Window, anchored, deferred, div, img, prelude::*, px,
+    relative, rgb, rgba, svg, uniform_list,
 };
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -315,6 +315,8 @@ pub struct AppView {
     body_scroll: ScrollHandle,
     focus: FocusHandle,
     show_video: bool,
+    /// The player's own view of the video, where it draws that itself.
+    video_view: Option<NativeView>,
     controls_until: Instant,
     osd: Option<(String, Instant)>,
     _subscriptions: Vec<Subscription>,
@@ -821,6 +823,17 @@ impl AppView {
         });
         let player =
             cx.new(|cx| Player::new(config.volume.unwrap_or(100.0), downloads.clone(), cx));
+        #[cfg(gpu_video)]
+        let video_view = player.read(cx).video_view().and_then(|view| {
+            // SAFETY: an `NSView` that is in no other view.
+            let shown = unsafe { NativeView::new(view, window, cx) };
+            if let Err(error) = &shown {
+                eprintln!("ferrofin: cannot show the video: {error:#}");
+            }
+            shown.ok()
+        });
+        #[cfg(not(gpu_video))]
+        let video_view = None;
         let audio_language = config.audio_language();
         player.update(cx, |player, _| {
             player.set_audio_language(audio_language);
@@ -952,6 +965,7 @@ impl AppView {
             body_scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             show_video: false,
+            video_view,
             controls_until: Instant::now(),
             osd: None,
             _subscriptions: subscriptions,
@@ -4173,8 +4187,9 @@ impl AppView {
         self.player.update(cx, |player, _| player.viewport = target);
 
         let player = self.player.read(cx);
-        let (frame, position, duration, paused) = (
+        let (frame, picture, position, duration, paused) = (
             player.frame.clone(),
+            player.has_picture(),
             player.position,
             player.duration,
             player.paused,
@@ -4227,9 +4242,24 @@ impl AppView {
             .relative()
             .bg(gpui::black())
             .text_color(rgb(TEXT));
-        root = match frame {
-            Some(frame) => root.child(img(frame).size_full().object_fit(ObjectFit::Contain)),
-            None => root.child(
+        root = match (&self.video_view, frame) {
+            // The view is only shown once the track has a frame, as it
+            // keeps the last one of the track before.
+            (Some(view), _) if picture => root.child(view.clone()).child(
+                // The pointer over such a view is the view's affair, and
+                // nothing behind it hears of it. This lies in front.
+                div()
+                    .id("video-pointer")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .on_mouse_move(cx.listener(|this, _, _, cx| {
+                        this.controls_until = Instant::now() + Duration::from_secs(3);
+                        cx.notify();
+                    })),
+            ),
+            (_, Some(frame)) => root.child(img(frame).size_full().object_fit(ObjectFit::Contain)),
+            _ => root.child(
                 div()
                     .size_full()
                     .flex()

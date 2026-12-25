@@ -1,5 +1,8 @@
-//! Minimal safe wrapper around an mpv core plus its software render context.
+//! Minimal safe wrapper around an mpv core plus its render context: the
+//! software one, or where `gpu_video` is set, the OpenGL one.
 
+#[cfg(gpu_video)]
+use crate::gpu_video::{self, GlContext};
 use libmpv2_sys::*;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::future::poll_fn;
@@ -39,6 +42,10 @@ pub struct Mpv {
     handle: *mut mpv_handle,
     render: Mutex<*mut mpv_render_context>,
     signal: Box<Signal>,
+    /// What mpv draws with, if not into memory. Dropped after `drop` ran,
+    /// which needs it.
+    #[cfg(gpu_video)]
+    gl: Option<GlContext>,
 }
 
 // The mpv client API is thread safe; the render context is guarded by a mutex.
@@ -62,7 +69,103 @@ fn cstring(s: &str) -> CString {
 }
 
 impl Mpv {
+    /// A player that draws its frames into memory, see `render_frame`.
     pub fn new() -> Result<Self, String> {
+        // Decoded by the graphics card where it can, then copied back.
+        let handle = Self::start("auto-copy")?;
+        let mut params = [
+            mpv_render_param {
+                type_: mpv_render_param_type_MPV_RENDER_PARAM_API_TYPE,
+                data: MPV_RENDER_API_TYPE_SW.as_ptr() as *mut c_void,
+            },
+            mpv_render_param {
+                type_: mpv_render_param_type_MPV_RENDER_PARAM_INVALID,
+                data: ptr::null_mut(),
+            },
+        ];
+        let render = match Self::renderer(handle, &mut params) {
+            Ok(render) => render,
+            Err(error) => {
+                unsafe { mpv_terminate_destroy(handle) };
+                return Err(error);
+            }
+        };
+        Ok(Self::finish(
+            handle,
+            render,
+            #[cfg(gpu_video)]
+            None,
+        ))
+    }
+
+    /// A player that draws its frames with the graphics card, see `draw`.
+    /// The frames never leave it: decoded there, and scaled, converted
+    /// and shown there too.
+    #[cfg(gpu_video)]
+    pub fn new_on_gpu() -> Result<Self, String> {
+        let gl = GlContext::new().ok_or("could not set up OpenGL")?;
+        let handle = Self::start("auto-safe")?;
+        match Self::gl_renderer(handle, &gl) {
+            Ok(render) => Ok(Self::finish(handle, render, Some(gl))),
+            Err(error) => {
+                unsafe { mpv_terminate_destroy(handle) };
+                Err(error)
+            }
+        }
+    }
+
+    /// The renderer of a player that draws with the graphics card.
+    #[cfg(gpu_video)]
+    fn gl_renderer(
+        handle: *mut mpv_handle,
+        gl: &GlContext,
+    ) -> Result<*mut mpv_render_context, String> {
+        gl.make_current();
+        let mut init = mpv_opengl_init_params {
+            get_proc_address: Some(gpu_video::gl_function),
+            get_proc_address_ctx: ptr::null_mut(),
+        };
+        let mut params = [
+            mpv_render_param {
+                type_: mpv_render_param_type_MPV_RENDER_PARAM_API_TYPE,
+                data: MPV_RENDER_API_TYPE_OPENGL.as_ptr() as *mut c_void,
+            },
+            mpv_render_param {
+                type_: mpv_render_param_type_MPV_RENDER_PARAM_OPENGL_INIT_PARAMS,
+                data: &mut init as *mut mpv_opengl_init_params as *mut c_void,
+            },
+            mpv_render_param {
+                type_: mpv_render_param_type_MPV_RENDER_PARAM_INVALID,
+                data: ptr::null_mut(),
+            },
+        ];
+        Self::renderer(handle, &mut params)
+    }
+
+    /// Gives back what the renderer holds on the graphics card between
+    /// two videos: the textures it works in, which for a large video are
+    /// some hundred megabytes. It keeps them for as long as it exists,
+    /// so it is replaced by a new one. Only for when nothing plays.
+    #[cfg(gpu_video)]
+    pub fn release_textures(&self) {
+        let (Some(gl), Ok(mut render)) = (&self.gl, self.render.lock()) else {
+            return;
+        };
+        gl.make_current();
+        unsafe { mpv_render_context_free(*render) };
+        // Without a renderer, should there be no new one, nothing is
+        // drawn, and freeing it again does nothing.
+        *render = Self::gl_renderer(self.handle, gl).unwrap_or(ptr::null_mut());
+        if !render.is_null() {
+            let context = &*self.signal as *const Signal as *mut c_void;
+            unsafe {
+                mpv_render_context_set_update_callback(*render, Some(on_render_update), context)
+            };
+        }
+    }
+
+    /// Creates the player itself, decoding as `hwdec` says.
+    fn start(hwdec: &str) -> Result<*mut mpv_handle, String> {
         unsafe {
             let handle = mpv_create();
             if handle.is_null() {
@@ -70,7 +173,7 @@ impl Mpv {
             }
             for (name, value) in [
                 ("vo", "libmpv"),
-                ("hwdec", "auto-copy"),
+                ("hwdec", hwdec),
                 ("idle", "yes"),
                 ("terminal", "no"),
                 ("ytdl", "no"),
@@ -107,33 +210,90 @@ impl Mpv {
                 mpv_terminate_destroy(handle);
                 return Err(format!("mpv failed to initialize ({status})"));
             }
+            Ok(handle)
+        }
+    }
 
-            let mut params = [
-                mpv_render_param {
-                    type_: mpv_render_param_type_MPV_RENDER_PARAM_API_TYPE,
-                    data: MPV_RENDER_API_TYPE_SW.as_ptr() as *mut c_void,
-                },
-                mpv_render_param {
-                    type_: mpv_render_param_type_MPV_RENDER_PARAM_INVALID,
-                    data: ptr::null_mut(),
-                },
-            ];
-            let mut render = ptr::null_mut();
-            let status = mpv_render_context_create(&mut render, handle, params.as_mut_ptr());
-            if status < 0 {
-                mpv_terminate_destroy(handle);
-                return Err(format!("mpv render context failed ({status})"));
-            }
-            let signal = Box::new(Signal::default());
-            let context = &*signal as *const Signal as *mut c_void;
+    /// Gives the player what it draws frames with.
+    fn renderer(
+        handle: *mut mpv_handle,
+        params: &mut [mpv_render_param],
+    ) -> Result<*mut mpv_render_context, String> {
+        let mut render = ptr::null_mut();
+        let status = unsafe { mpv_render_context_create(&mut render, handle, params.as_mut_ptr()) };
+        if status < 0 {
+            return Err(format!("mpv render context failed ({status})"));
+        }
+        Ok(render)
+    }
+
+    fn finish(
+        handle: *mut mpv_handle,
+        render: *mut mpv_render_context,
+        #[cfg(gpu_video)] gl: Option<GlContext>,
+    ) -> Self {
+        let signal = Box::new(Signal::default());
+        let context = &*signal as *const Signal as *mut c_void;
+        unsafe {
             mpv_render_context_set_update_callback(render, Some(on_render_update), context);
             mpv_set_wakeup_callback(handle, Some(on_event), context);
-            Ok(Self {
-                handle,
-                render: Mutex::new(render),
-                signal,
-            })
         }
+        Self {
+            handle,
+            render: Mutex::new(render),
+            signal,
+            #[cfg(gpu_video)]
+            gl,
+        }
+    }
+
+    /// What this player draws with, if it is one from `new_on_gpu`.
+    #[cfg(gpu_video)]
+    pub fn gl(&self) -> Option<&GlContext> {
+        self.gl.as_ref()
+    }
+
+    /// Draws the current video frame into an OpenGL framebuffer of the
+    /// given size, fitted into it. The player's OpenGL context must be
+    /// the current one.
+    #[cfg(gpu_video)]
+    pub fn draw(&self, framebuffer: c_int, width: c_int, height: c_int) {
+        let Ok(render) = self.render.lock() else {
+            return;
+        };
+        if render.is_null() {
+            return;
+        }
+        let mut target = mpv_opengl_fbo {
+            fbo: framebuffer,
+            w: width,
+            h: height,
+            internal_format: 0,
+        };
+        // OpenGL counts rows from the bottom.
+        let mut flip: c_int = 1;
+        // Drawn on the main thread, which must not wait for the moment
+        // the frame is due. That is at most one refresh of the screen away.
+        let mut wait: c_int = 0;
+        let mut params = [
+            mpv_render_param {
+                type_: mpv_render_param_type_MPV_RENDER_PARAM_OPENGL_FBO,
+                data: &mut target as *mut mpv_opengl_fbo as *mut c_void,
+            },
+            mpv_render_param {
+                type_: mpv_render_param_type_MPV_RENDER_PARAM_FLIP_Y,
+                data: &mut flip as *mut c_int as *mut c_void,
+            },
+            mpv_render_param {
+                type_: mpv_render_param_type_MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
+                data: &mut wait as *mut c_int as *mut c_void,
+            },
+            mpv_render_param {
+                type_: mpv_render_param_type_MPV_RENDER_PARAM_INVALID,
+                data: ptr::null_mut(),
+            },
+        ];
+        unsafe { mpv_render_context_render(*render, params.as_mut_ptr()) };
     }
 
     /// Resolves once mpv has a frame or an event to pick up, or `wake`
@@ -316,6 +476,11 @@ impl Drop for Mpv {
     fn drop(&mut self) {
         unsafe {
             if let Ok(render) = self.render.lock() {
+                // The OpenGL renderer cleans up in its context.
+                #[cfg(gpu_video)]
+                if let Some(gl) = &self.gl {
+                    gl.make_current();
+                }
                 mpv_render_context_free(*render);
             }
             mpv_terminate_destroy(self.handle);

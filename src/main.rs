@@ -17,6 +17,8 @@ mod assets;
 mod config;
 mod downloads;
 mod filter;
+#[cfg(gpu_video)]
+mod gpu_video;
 mod icon;
 mod images;
 mod input;

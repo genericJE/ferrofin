@@ -37,9 +37,12 @@ features = ["font-kit", "runtime_shaders", "wayland", "x11"]
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3"
 
-# For the Dock icon and the token file; gpui brings the same versions along.
+# For the Dock icon, the token file and the layer that video is drawn
+# into; gpui brings the same versions along.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
+objc2-core-video = { version = "0.3", default-features = false, features = ["std", "CVBase"] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer", "CAOpenGLLayer"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSImage", "NSResponder"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSError", "NSString", "NSURL", "NSValue"] }
 
