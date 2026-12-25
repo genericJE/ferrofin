@@ -1,7 +1,5 @@
-//! Video drawn by the graphics card, on macOS: mpv renders with OpenGL into
-//! the layer of a view of the system's, which gpui shows beneath its own
-//! picture. A frame is then decoded, scaled, converted and shown without
-//! ever being copied into memory, which is what costs the time otherwise.
+//! On macOS mpv draws into the layer of a view of the system's, which gpui
+//! shows beneath its own picture.
 //!
 //! Apple no longer develops OpenGL, but it is the only way mpv has of
 //! drawing into something that is not a window of its own.
