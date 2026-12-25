@@ -255,9 +255,10 @@ impl Mpv {
 
     /// Draws the current video frame into an OpenGL framebuffer of the
     /// given size, fitted into it. The player's OpenGL context must be
-    /// the current one.
+    /// the current one. With `wait`, this returns only when the frame is
+    /// due, which is for a thread that does nothing but draw.
     #[cfg(gpu_video)]
-    pub fn draw(&self, framebuffer: c_int, width: c_int, height: c_int) {
+    pub fn draw(&self, framebuffer: c_int, width: c_int, height: c_int, wait: bool) {
         let Ok(render) = self.render.lock() else {
             return;
         };
@@ -272,9 +273,7 @@ impl Mpv {
         };
         // OpenGL counts rows from the bottom.
         let mut flip: c_int = 1;
-        // Drawn on the main thread, which must not wait for the moment
-        // the frame is due. That is at most one refresh of the screen away.
-        let mut wait: c_int = 0;
+        let mut wait = c_int::from(wait);
         let mut params = [
             mpv_render_param {
                 type_: mpv_render_param_type_MPV_RENDER_PARAM_OPENGL_FBO,
