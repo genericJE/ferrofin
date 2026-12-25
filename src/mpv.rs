@@ -78,7 +78,10 @@ impl Mpv {
                 ("input-default-bindings", "no"),
                 ("audio-display", "no"),
                 ("keep-open", "no"),
-                ("cache", "yes"),
+                // Streams are read ahead into memory, as far as
+                // `demuxer-max-bytes` allows. A file on disk is not: that
+                // would only keep a second copy of it.
+                ("cache", "auto"),
                 // Pick up subtitle files saved next to a downloaded video,
                 // including several per language (`Film.eng.2.srt`).
                 ("sub-auto", "fuzzy"),
