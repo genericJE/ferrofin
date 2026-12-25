@@ -10,7 +10,6 @@ use gpui::{AppContext, Context, RenderImage, Task};
 use image::{Frame, RgbaImage};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 
 /// Size of the preview on screen, in the clip's 16:9 shape.
@@ -98,7 +97,7 @@ impl Preview {
         let Some(mpv) = self.mpv.clone() else {
             return;
         };
-        if self.rendering || !mpv.frame_ready.swap(false, SeqCst) {
+        if self.rendering || !mpv.take_frame() {
             return;
         }
         self.rendering = true;

@@ -8,11 +8,10 @@ use crate::downloads::Downloads;
 use crate::languages;
 use crate::library;
 use crate::mpv::{Mpv, MpvEvent};
-use gpui::{AppContext, Context, Entity, EventEmitter, RenderImage, Task};
+use gpui::{AppContext, Context, Entity, EventEmitter, FutureExt, RenderImage, Task};
 use image::{Frame, RgbaImage};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::Ordering::SeqCst;
 use std::time::{Duration, Instant};
 
 #[derive(Clone)]
@@ -273,15 +272,27 @@ impl Player {
         if let Some(mpv) = &mpv {
             mpv.set("volume", &volume.to_string());
         }
+        // The player says when it has a frame or an event, so nothing
+        // runs here in between: not at all while nothing plays, and only
+        // to move the clock along while something does.
+        let waking = mpv.clone();
         let tick = cx.spawn(async move |this, cx| {
+            let Some(mpv) = waking else {
+                return;
+            };
             loop {
-                let Ok(fast) = this.update(cx, |this, cx| this.tick(cx)) else {
+                let Ok(clock) = this.update(cx, |this, cx| this.tick(cx)) else {
                     break;
                 };
-                let delay = if fast { 5 } else { 120 };
-                cx.background_executor()
-                    .timer(Duration::from_millis(delay))
-                    .await;
+                match clock {
+                    Some(interval) => {
+                        let _ = mpv
+                            .woken()
+                            .with_timeout(interval, cx.background_executor())
+                            .await;
+                    }
+                    None => mpv.woken().await,
+                }
             }
         });
         Self {
@@ -393,6 +404,7 @@ impl Player {
             None => track.stream.clone(),
         };
         mpv.command(&["loadfile", &source]);
+        mpv.wake();
 
         self.last_report = Instant::now();
         if let Some(client) = self.client.clone() {
@@ -450,6 +462,7 @@ impl Player {
             self.paused = !self.paused;
             mpv.set("pause", if self.paused { "yes" } else { "no" });
             self.last_report = Instant::now() - Duration::from_secs(60);
+            mpv.wake();
             cx.notify();
         }
     }
@@ -643,12 +656,12 @@ impl Player {
         }
     }
 
-    /// Runs on a timer. Returns true while video is playing and frames need
-    /// to be picked up quickly.
-    fn tick(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(mpv) = self.mpv.clone() else {
-            return false;
-        };
+    /// Runs whenever the player has a frame or an event. Returns how long
+    /// to wait at most before the next run, which there is a reason for
+    /// only while something is loaded: the position moves on without the
+    /// player saying so.
+    fn tick(&mut self, cx: &mut Context<Self>) -> Option<Duration> {
+        let mpv = self.mpv.clone()?;
         while let Some(event) = mpv.poll_event() {
             match event {
                 MpvEvent::Loaded => {}
@@ -673,7 +686,7 @@ impl Player {
             }
         }
         if !self.active {
-            return false;
+            return None;
         }
 
         let position = mpv.get_f64("time-pos").unwrap_or(self.position);
@@ -703,14 +716,21 @@ impl Player {
         }
 
         let video = self.is_video();
-        if video && !self.rendering && mpv.frame_ready.swap(false, SeqCst) {
+        if video && !self.rendering && mpv.take_frame() {
             self.rendering = true;
             let viewport = self.viewport;
-            let render = cx.background_spawn(async move { mpv.render_frame(viewport, false) });
+            let render = cx.background_spawn({
+                let mpv = mpv.clone();
+                async move { mpv.render_frame(viewport, false) }
+            });
             cx.spawn(async move |this, cx| {
                 let rendered = render.await;
                 let _ = this.update(cx, |this, cx| {
                     this.rendering = false;
+                    // A frame that came up meanwhile was left for now.
+                    if mpv.frame_waiting() {
+                        mpv.wake();
+                    }
                     if let Some((buffer, width, height)) = rendered
                         && this.active
                         && let Some(image) = RgbaImage::from_raw(width, height, buffer)
@@ -726,7 +746,9 @@ impl Player {
             })
             .detach();
         }
-        video
+        // Paused, only the server wants to hear that the session lives.
+        let interval = if self.paused { 1000 } else { 250 };
+        Some(Duration::from_millis(interval))
     }
 }
 

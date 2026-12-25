@@ -2,9 +2,11 @@
 
 use libmpv2_sys::*;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::future::poll_fn;
 use std::ptr;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::task::{Poll, Waker};
 
 pub enum MpvEvent {
     Loaded,
@@ -12,19 +14,47 @@ pub enum MpvEvent {
     Failed,
 }
 
+/// What mpv's threads leave behind for the app to pick up.
+#[derive(Default)]
+struct Signal {
+    /// A new video frame can be rendered.
+    frame_ready: AtomicBool,
+    /// Something happened since the app last looked: a frame or an event.
+    woken: AtomicBool,
+    /// Who waits for that, see `Mpv::woken`.
+    waker: Mutex<Option<Waker>>,
+}
+
+impl Signal {
+    fn wake(&self) {
+        self.woken.store(true, SeqCst);
+        let waiting = self.waker.lock().ok().and_then(|mut waker| waker.take());
+        if let Some(waker) = waiting {
+            waker.wake();
+        }
+    }
+}
+
 pub struct Mpv {
     handle: *mut mpv_handle,
     render: Mutex<*mut mpv_render_context>,
-    pub frame_ready: Box<AtomicBool>,
+    signal: Box<Signal>,
 }
 
 // The mpv client API is thread safe; the render context is guarded by a mutex.
 unsafe impl Send for Mpv {}
 unsafe impl Sync for Mpv {}
 
+// Both are called from mpv's own threads, and must not call back into it.
 unsafe extern "C" fn on_render_update(ctx: *mut c_void) {
-    let flag = unsafe { &*(ctx as *const AtomicBool) };
-    flag.store(true, SeqCst);
+    let signal = unsafe { &*(ctx as *const Signal) };
+    signal.frame_ready.store(true, SeqCst);
+    signal.wake();
+}
+
+unsafe extern "C" fn on_event(ctx: *mut c_void) {
+    let signal = unsafe { &*(ctx as *const Signal) };
+    signal.wake();
 }
 
 fn cstring(s: &str) -> CString {
@@ -82,18 +112,49 @@ impl Mpv {
                 mpv_terminate_destroy(handle);
                 return Err(format!("mpv render context failed ({status})"));
             }
-            let frame_ready = Box::new(AtomicBool::new(false));
-            mpv_render_context_set_update_callback(
-                render,
-                Some(on_render_update),
-                &*frame_ready as *const AtomicBool as *mut c_void,
-            );
+            let signal = Box::new(Signal::default());
+            let context = &*signal as *const Signal as *mut c_void;
+            mpv_render_context_set_update_callback(render, Some(on_render_update), context);
+            mpv_set_wakeup_callback(handle, Some(on_event), context);
             Ok(Self {
                 handle,
                 render: Mutex::new(render),
-                frame_ready,
+                signal,
             })
         }
+    }
+
+    /// Resolves once mpv has a frame or an event to pick up, or `wake`
+    /// was called, since this was last waited for. One task at a time
+    /// can wait.
+    pub async fn woken(&self) {
+        poll_fn(|cx| {
+            if let Ok(mut waker) = self.signal.waker.lock() {
+                *waker = Some(cx.waker().clone());
+            }
+            if self.signal.woken.swap(false, SeqCst) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
+    }
+
+    /// Makes `woken` resolve without mpv having anything new.
+    pub fn wake(&self) {
+        self.signal.wake();
+    }
+
+    /// Whether there is a frame to render that `take_frame` has not
+    /// been told about yet.
+    pub fn frame_waiting(&self) -> bool {
+        self.signal.frame_ready.load(SeqCst)
+    }
+
+    /// The same, and marks that frame as taken care of.
+    pub fn take_frame(&self) -> bool {
+        self.signal.frame_ready.swap(false, SeqCst)
     }
 
     pub fn command(&self, args: &[&str]) {

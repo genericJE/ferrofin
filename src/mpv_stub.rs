@@ -1,8 +1,6 @@
 //! Stand-in used when the app is built without the `mpv` feature: browsing
 //! and downloads work, playback reports an error.
 
-use std::sync::atomic::AtomicBool;
-
 #[allow(dead_code)]
 pub enum MpvEvent {
     Loaded,
@@ -10,13 +8,21 @@ pub enum MpvEvent {
     Failed,
 }
 
-pub struct Mpv {
-    pub frame_ready: Box<AtomicBool>,
-}
+pub struct Mpv;
 
 impl Mpv {
     pub fn new() -> Result<Self, String> {
         Err("This build has no playback support (built without the mpv feature).".into())
+    }
+    pub async fn woken(&self) {
+        std::future::pending().await
+    }
+    pub fn wake(&self) {}
+    pub fn frame_waiting(&self) -> bool {
+        false
+    }
+    pub fn take_frame(&self) -> bool {
+        false
     }
     pub fn command(&self, _args: &[&str]) {}
     pub fn set(&self, _name: &str, _value: &str) {}
