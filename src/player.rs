@@ -242,6 +242,10 @@ pub enum PlayerEvent {
 
 impl EventEmitter<PlayerEvent> for Player {}
 
+/// How long playback must stand still before that is shown. Shorter
+/// waits, as after most seeks, are over before one could read it.
+const BUFFERING_AFTER: Duration = Duration::from_millis(700);
+
 pub struct Player {
     mpv: Option<Arc<Mpv>>,
     client: Option<Client>,
@@ -255,6 +259,11 @@ pub struct Player {
     pub index: usize,
     pub active: bool,
     pub paused: bool,
+    /// Not paused, but standing still for want of data: at the start,
+    /// after a seek, or when the connection cannot keep up.
+    pub buffering: bool,
+    /// Since when it has been standing still.
+    waiting_since: Option<Instant>,
     pub position: f64,
     pub duration: f64,
     pub volume: f64,
@@ -327,6 +336,8 @@ impl Player {
             index: 0,
             active: false,
             paused: false,
+            buffering: false,
+            waiting_since: None,
             position: 0.0,
             duration: 0.0,
             volume,
@@ -442,6 +453,8 @@ impl Player {
         self.error = None;
         self.active = true;
         self.paused = false;
+        self.buffering = false;
+        self.waiting_since = None;
         self.position = start;
         self.duration = track.item.runtime_secs().unwrap_or(0.0);
         self.clear_frame(cx);
@@ -746,6 +759,8 @@ impl Player {
             }
         }
         if !self.active {
+            self.buffering = false;
+            self.waiting_since = None;
             // Nothing plays: no reason to sit on the memory for it.
             #[cfg(gpu_video)]
             if std::mem::take(&mut self.holds_textures) {
@@ -766,6 +781,17 @@ impl Player {
         self.position = position;
         self.duration = duration;
         self.paused = paused;
+
+        let waiting = !paused && mpv.get_flag("core-idle").unwrap_or(false);
+        if !waiting {
+            self.waiting_since = None;
+        }
+        let since = waiting.then(|| *self.waiting_since.get_or_insert_with(Instant::now));
+        let buffering = since.is_some_and(|since| since.elapsed() >= BUFFERING_AFTER);
+        if buffering != self.buffering {
+            self.buffering = buffering;
+            cx.notify();
+        }
 
         if self.last_report.elapsed() > Duration::from_secs(10) {
             self.last_report = Instant::now();
@@ -788,7 +814,8 @@ impl Player {
             if video && mpv.take_frame() {
                 view.redraw();
                 self.holds_textures = true;
-                if !self.drawn {
+                // The player also asks to be drawn before it has a frame.
+                if !self.drawn && mpv.get_f64("video-out-params/w").is_some() {
                     self.drawn = true;
                     cx.notify();
                 }

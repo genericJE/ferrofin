@@ -4187,9 +4187,10 @@ impl AppView {
         self.player.update(cx, |player, _| player.viewport = target);
 
         let player = self.player.read(cx);
-        let (frame, picture, position, duration, paused) = (
+        let (frame, picture, buffering, position, duration, paused) = (
             player.frame.clone(),
             player.has_picture(),
+            player.buffering,
             player.position,
             player.duration,
             player.paused,
@@ -4269,6 +4270,25 @@ impl AppView {
                     .child("Loading…"),
             ),
         };
+        // Without a picture, "Loading…" says as much.
+        if buffering && picture {
+            root = root.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .px_3()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(rgba(0x000000b0))
+                            .child("Buffering…"),
+                    ),
+            );
+        }
         if let Some(osd) = osd {
             root = root.child(
                 div()
