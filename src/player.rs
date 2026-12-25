@@ -389,6 +389,15 @@ impl Player {
         false
     }
 
+    /// Lets go of what the video is drawn with. To be called before the
+    /// app ends, while the window's connection to the system still stands.
+    pub fn close_video(&self) {
+        #[cfg(gpu_video)]
+        if let Some(view) = &self.view {
+            view.close();
+        }
+    }
+
     /// Says how large the window is that the video fills, and how many
     /// pixels of the screen make one of its own.
     pub fn fit_video(&self, size: Size<Pixels>, scale: f32) {

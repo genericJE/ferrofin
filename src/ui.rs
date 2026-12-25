@@ -884,6 +884,13 @@ impl AppView {
                 true
             }
         });
+        // The player outlives this view, and with it the window: what the
+        // video is drawn with must go while the window is still there.
+        cx.on_release({
+            let player = player.clone();
+            move |_, cx| player.read(cx).close_video()
+        })
+        .detach();
 
         let mut subscriptions = vec![
             cx.observe(&player, |this, player, cx| {
@@ -908,6 +915,7 @@ impl AppView {
             // next launch.
             cx.on_app_quit(|this, cx| {
                 this.player.read(cx).save_progress_now();
+                this.player.read(cx).close_video();
                 async {}
             }),
             cx.observe(&downloads, |_, _, cx| cx.notify()),

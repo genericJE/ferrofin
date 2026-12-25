@@ -262,6 +262,9 @@ impl VideoView {
     /// The view is on screen only while gpui draws it.
     pub fn hide(&self) {}
 
+    /// Nothing here has to go before the app ends.
+    pub fn close(&self) {}
+
     /// The `NSView`.
     pub fn as_ptr(&self) -> NonNull<c_void> {
         NonNull::from(&*self.view).cast()

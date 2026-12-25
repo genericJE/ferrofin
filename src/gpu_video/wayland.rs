@@ -103,15 +103,26 @@ struct Egl {
     context: *mut c_void,
     /// What is drawn into while a video shows, see `VideoView`.
     surface: Cell<*mut c_void>,
+    /// The context is no more, see `VideoView::close`.
+    closed: Cell<bool>,
 }
 
-impl Drop for Egl {
-    fn drop(&mut self) {
+impl Egl {
+    fn close(&self) {
+        if self.closed.replace(true) {
+            return;
+        }
         unsafe {
             let none = ptr::null_mut();
             eglMakeCurrent(self.display, none, none, none);
             eglDestroyContext(self.display, self.context);
         }
+    }
+}
+
+impl Drop for Egl {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -172,6 +183,7 @@ impl GlContext {
                 config,
                 context,
                 surface: Cell::new(ptr::null_mut()),
+                closed: Cell::new(false),
             }));
             // mpv sets itself up before there is anything to draw into.
             let none = ptr::null_mut();
@@ -181,6 +193,9 @@ impl GlContext {
 
     /// Makes OpenGL calls on this thread go to this context.
     pub fn make_current(&self) {
+        if self.0.closed.get() {
+            return;
+        }
         let surface = self.0.surface.get();
         unsafe { eglMakeCurrent(self.0.display, surface, surface, self.0.context) };
     }
@@ -223,17 +238,23 @@ struct Target {
     surface: *mut c_void,
 }
 
+/// What there is of the video on Wayland's side.
+struct Surface {
+    connection: Connection,
+    queue: EventQueue<Events>,
+    surface: WlSurface,
+    subsurface: WlSubsurface,
+    viewport: WpViewport,
+}
+
 /// The surface beneath the window that shows the video. Made and used on
 /// the main thread only.
 pub struct VideoView {
     gl: GlContext,
     /// Not kept alive from here.
     mpv: Weak<Mpv>,
-    connection: Connection,
-    queue: RefCell<EventQueue<Events>>,
-    surface: WlSurface,
-    subsurface: WlSubsurface,
-    viewport: WpViewport,
+    /// `None` once closed, see `close`.
+    wayland: RefCell<Option<Surface>>,
     target: Cell<Option<Target>>,
     /// Its size as the window counts, and in pixels of the screen.
     size: Cell<(i32, i32)>,
@@ -281,11 +302,13 @@ impl VideoView {
         let this = Self {
             gl,
             mpv: Arc::downgrade(mpv),
-            connection,
-            queue: RefCell::new(queue),
-            surface,
-            subsurface,
-            viewport,
+            wayland: RefCell::new(Some(Surface {
+                connection,
+                queue,
+                surface,
+                subsurface,
+                viewport,
+            })),
             target: Cell::new(None),
             size: Cell::new((0, 0)),
             pixels: Cell::new((0, 0)),
@@ -314,9 +337,12 @@ impl VideoView {
         if size == self.size.get() && pixels == self.pixels.get() {
             return;
         }
+        match &*self.wayland.borrow() {
+            Some(wayland) => wayland.viewport.set_destination(size.0, size.1),
+            None => return,
+        }
         self.size.set(size);
         self.pixels.set(pixels);
-        self.viewport.set_destination(size.0, size.1);
         if let Some(target) = self.target.get() {
             unsafe { wl_egl_window_resize(target.window, pixels.0, pixels.1, 0, 0) };
             // At once, as while paused no new frame would bring it about.
@@ -326,11 +352,16 @@ impl VideoView {
 
     /// Draws the player's current frame and shows it.
     pub fn redraw(&self) {
-        let Some(mpv) = self.mpv.upgrade() else {
+        let mut wayland = self.wayland.borrow_mut();
+        let (Some(wayland), Some(mpv)) = (wayland.as_mut(), self.mpv.upgrade()) else {
             return;
         };
         let (width, height) = self.pixels.get();
-        let Some(target) = self.target.get().or_else(|| self.make_target()) else {
+        let Some(target) = self
+            .target
+            .get()
+            .or_else(|| self.make_target(&wayland.surface))
+        else {
             return;
         };
         self.gl.make_current();
@@ -338,14 +369,14 @@ impl VideoView {
         unsafe { eglSwapBuffers(self.gl.0.display, target.surface) };
         // Nothing reads what Wayland says of the surface, but it must
         // not pile up.
-        let _ = self.queue.borrow_mut().dispatch_pending(&mut Events);
+        let _ = wayland.queue.dispatch_pending(&mut Events);
     }
 
-    fn make_target(&self) -> Option<Target> {
+    fn make_target(&self, surface: &WlSurface) -> Option<Target> {
         let (width, height) = self.pixels.get();
         let egl = &self.gl.0;
         unsafe {
-            let window = wl_egl_window_create(self.surface.id().as_ptr().cast(), width, height);
+            let window = wl_egl_window_create(surface.id().as_ptr().cast(), width, height);
             if window.is_null() {
                 return None;
             }
@@ -368,7 +399,8 @@ impl VideoView {
     /// Takes the video off the screen and gives back the memory of what
     /// was shown. Drawing again brings it back.
     pub fn hide(&self) {
-        let Some(target) = self.target.take() else {
+        let wayland = self.wayland.borrow();
+        let (Some(wayland), Some(target)) = (wayland.as_ref(), self.target.take()) else {
             return;
         };
         let egl = &self.gl.0;
@@ -378,18 +410,29 @@ impl VideoView {
             eglDestroySurface(egl.display, target.surface);
             wl_egl_window_destroy(target.window);
         }
-        self.surface.attach(None, 0, 0);
-        self.surface.commit();
-        let _ = self.connection.flush();
+        wayland.surface.attach(None, 0, 0);
+        wayland.surface.commit();
+        let _ = wayland.connection.flush();
+    }
+
+    /// Lets go of everything, for good. To be called before the app
+    /// ends: this itself is dropped only after gpui has closed the
+    /// connection to Wayland, and nothing that belongs to it may be
+    /// touched then, nor let go of.
+    pub fn close(&self) {
+        self.hide();
+        if let Some(wayland) = self.wayland.borrow_mut().take() {
+            wayland.viewport.destroy();
+            wayland.subsurface.destroy();
+            wayland.surface.destroy();
+            let _ = wayland.connection.flush();
+        }
+        self.gl.0.close();
     }
 }
 
 impl Drop for VideoView {
     fn drop(&mut self) {
-        self.hide();
-        self.viewport.destroy();
-        self.subsurface.destroy();
-        self.surface.destroy();
-        let _ = self.connection.flush();
+        self.close();
     }
 }
