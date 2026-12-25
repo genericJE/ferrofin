@@ -201,10 +201,7 @@ define_class!(
                 glGetIntegerv(GL_VIEWPORT, viewport.as_mut_ptr());
             }
             if let Some(mpv) = self.ivars().mpv.upgrade() {
-                // This is the main thread, which must not wait for the
-                // moment the frame is due. That is at most one refresh of
-                // the screen away.
-                mpv.draw(framebuffer, viewport[2], viewport[3], false);
+                mpv.draw(framebuffer, viewport[2], viewport[3]);
             }
             unsafe { glFlush() };
         }
