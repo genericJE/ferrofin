@@ -922,20 +922,22 @@ impl AppView {
             cx.subscribe_in(&search, window, |this, _, event, _, cx| match event {
                 FieldEvent::Changed => this.search_changed(cx),
                 FieldEvent::Submit => this.search_now(cx),
-                FieldEvent::Tab => {}
+                FieldEvent::Tab { .. } => {}
             }),
         ];
         let fields = [server.clone(), username.clone(), password.clone()];
         for (index, field) in fields.iter().enumerate() {
             let next = fields[(index + 1) % fields.len()].clone();
+            let previous = fields[(index + fields.len() - 1) % fields.len()].clone();
             subscriptions.push(cx.subscribe_in(
                 field,
                 window,
                 move |this, _, event, window, cx| match event {
                     FieldEvent::Changed => {}
                     FieldEvent::Submit => this.login(cx),
-                    FieldEvent::Tab => {
-                        let focus = next.read(cx).focus.clone();
+                    FieldEvent::Tab { back } => {
+                        let to = if *back { &previous } else { &next };
+                        let focus = to.read(cx).focus.clone();
                         window.focus(&focus, cx)
                     }
                 },

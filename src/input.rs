@@ -37,7 +37,10 @@ const BULLET: &str = "•";
 
 pub enum FieldEvent {
     Submit,
-    Tab,
+    /// Tab was pressed; with shift, `back` is set.
+    Tab {
+        back: bool,
+    },
     /// The text is different now, by typing or otherwise.
     Changed,
 }
@@ -234,7 +237,7 @@ impl TextField {
         } else {
             match key {
                 "enter" => cx.emit(FieldEvent::Submit),
-                "tab" => cx.emit(FieldEvent::Tab),
+                "tab" => cx.emit(FieldEvent::Tab { back: shift }),
                 "escape" if self.clearable && self.edit.text().is_empty() => window.blur(cx),
                 "escape" if self.clearable => {
                     let changed = self.edit.clear();
