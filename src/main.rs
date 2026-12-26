@@ -24,6 +24,7 @@ mod images;
 mod input;
 mod languages;
 mod library;
+mod line_edit;
 #[cfg(feature = "mpv")]
 mod mpv;
 #[cfg(not(feature = "mpv"))]

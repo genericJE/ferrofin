@@ -1334,6 +1334,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smallvec",
+ "unicode-segmentation",
  "ureq",
  "uuid",
  "wayland-backend",
