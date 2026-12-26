@@ -872,8 +872,8 @@ impl AppView {
         let username = cx.new(|cx| TextField::new("User name", false, cx));
         let password = cx.new(|cx| TextField::new("Password", true, cx));
         let search = cx.new(|cx| TextField::new("Search", false, cx).clearable());
-        server.update(cx, |field, _| field.text = config.server.clone());
-        username.update(cx, |field, _| field.text = config.username.clone());
+        server.update(cx, |field, cx| field.set_text(&config.server, cx));
+        username.update(cx, |field, cx| field.set_text(&config.username, cx));
 
         // Closing the window quits the app, but destroys this view before
         // the quit hook above could run, so save the position here as well.
@@ -1088,9 +1088,9 @@ impl AppView {
         if self.busy {
             return;
         }
-        let server = self.server.read(cx).text.clone();
-        let username = self.username.read(cx).text.clone();
-        let password = self.password.read(cx).text.clone();
+        let server = self.server.read(cx).text().to_string();
+        let username = self.username.read(cx).text().to_string();
+        let password = self.password.read(cx).text().to_string();
         if server.trim().is_empty() || username.trim().is_empty() {
             self.login_error = Some("Enter a server address and a user name.".into());
             cx.notify();
@@ -1124,7 +1124,7 @@ impl AppView {
                         this.config.token = client.token.clone();
                         this.config.save_session();
                         this.save_token(cx);
-                        this.password.update(cx, |field, _| field.text.clear());
+                        this.password.update(cx, |field, cx| field.reset(cx));
                         this.enter(client, cx);
                     }
                     Err(error) => this.login_error = Some(error.to_string()),
@@ -1624,7 +1624,7 @@ impl AppView {
     /// screen until the new ones are there.
     fn search_now(&mut self, cx: &mut Context<Self>) {
         self.search_edits += 1;
-        let term = self.search.read(cx).text.trim().to_string();
+        let term = self.search.read(cx).text().trim().to_string();
         if term.is_empty() {
             return;
         }

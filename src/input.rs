@@ -22,7 +22,7 @@ pub enum FieldEvent {
 }
 
 pub struct TextField {
-    pub text: String,
+    text: String,
     placeholder: SharedString,
     masked: bool,
     /// Shows a button that empties the field. Escape does the same, and
@@ -52,12 +52,21 @@ impl TextField {
         self
     }
 
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Puts text into the field without reporting a change.
+    pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.text = text.to_string();
+        self.marked = None;
+        cx.notify();
+    }
+
     /// Empties the field without reporting a change, for when its text no
     /// longer means anything.
     pub fn reset(&mut self, cx: &mut Context<Self>) {
-        self.text.clear();
-        self.marked = None;
-        cx.notify();
+        self.set_text("", cx);
     }
 
     fn clear(&mut self, cx: &mut Context<Self>) {
