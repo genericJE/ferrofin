@@ -108,7 +108,7 @@ impl Item {
         }
         let data = self.user_data.get_or_insert_with(Default::default);
         data.playback_position_ticks = (seconds.max(0.0) * TICKS_PER_SECOND) as i64;
-        data.played_percentage = (duration > 0.0).then(|| seconds / duration * 100.0);
+        data.played_percentage = (duration > 0.0).then_some(seconds / duration * 100.0);
     }
 
     /// Marks the item watched or unwatched. Either way there is no resume
