@@ -4,7 +4,7 @@ fn main() {
     // of the system's can show beneath gpui's own picture.
     println!("cargo:rustc-check-cfg=cfg(gpu_video)");
     let system = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    let able = matches!(system.as_str(), "macos" | "linux");
+    let able = matches!(system.as_str(), "macos" | "linux" | "windows");
     if able && std::env::var_os("CARGO_FEATURE_MPV").is_some() {
         println!("cargo:rustc-cfg=gpu_video");
     }

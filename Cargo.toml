@@ -54,6 +54,11 @@ wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client"] }
 
+# For the app's window, which the one that video is drawn into follows;
+# gpui brings the same version along.
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+
 [lints.clippy]
 # Every request returns ureq's own error type, which is large.
 result_large_err = "allow"

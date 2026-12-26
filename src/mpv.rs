@@ -1,7 +1,8 @@
 //! Minimal safe wrapper around an mpv core plus its render context: the
-//! software one, or where `gpu_video` is set, the OpenGL one.
+//! software one, or where `gpu_video` is set, the OpenGL one. On Windows
+//! that is none at all, as mpv there draws into a window of its own.
 
-#[cfg(gpu_video)]
+#[cfg(all(gpu_video, not(windows)))]
 use crate::gpu_video::{self, GlContext};
 use libmpv2_sys::*;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -40,11 +41,12 @@ impl Signal {
 
 pub struct Mpv {
     handle: *mut mpv_handle,
+    /// Null for a player that draws into a window of its own.
     render: Mutex<*mut mpv_render_context>,
     signal: Box<Signal>,
     /// What mpv draws with, if not into memory. Dropped after `drop` ran,
     /// which needs it.
-    #[cfg(gpu_video)]
+    #[cfg(all(gpu_video, not(windows)))]
     gl: Option<GlContext>,
 }
 
@@ -72,7 +74,7 @@ impl Mpv {
     /// A player that draws its frames into memory, see `render_frame`.
     pub fn new() -> Result<Self, String> {
         // Decoded by the graphics card where it can, then copied back.
-        let handle = Self::start("auto-copy")?;
+        let handle = Self::start("auto-copy", &[])?;
         let mut params = [
             mpv_render_param {
                 type_: mpv_render_param_type_MPV_RENDER_PARAM_API_TYPE,
@@ -93,18 +95,44 @@ impl Mpv {
         Ok(Self::finish(
             handle,
             render,
-            #[cfg(gpu_video)]
+            #[cfg(all(gpu_video, not(windows)))]
             None,
         ))
+    }
+
+    /// A player that draws its frames into the window of that id, with
+    /// the renderer it has for windows of its own. As with `new_on_gpu`
+    /// the frames never leave the graphics card, and it also shows them
+    /// by itself: there is nothing to draw or to render here.
+    #[cfg(all(gpu_video, windows))]
+    pub fn new_in_window(id: &str) -> Result<Self, String> {
+        let handle = Self::start(
+            "auto-safe",
+            &[
+                // The renderer that also draws where mpv is handed OpenGL,
+                // so that a video looks the same on every system. The one
+                // mpv would pick for a window shows the colours of video
+                // with a wide range, as films in HDR have, paler than
+                // they are.
+                ("vo", "gpu"),
+                ("wid", id),
+                // The window is behind the app's, which has the keyboard
+                // and the pointer.
+                ("input-vo-keyboard", "no"),
+                ("input-cursor", "no"),
+                ("cursor-autohide", "no"),
+            ],
+        )?;
+        Ok(Self::finish(handle, ptr::null_mut()))
     }
 
     /// A player that draws its frames with the graphics card, see `draw`.
     /// The frames never leave it: decoded there, and scaled, converted
     /// and shown there too.
-    #[cfg(gpu_video)]
+    #[cfg(all(gpu_video, not(windows)))]
     pub fn new_on_gpu(window: &gpui::Window) -> Result<Self, String> {
         let gl = GlContext::new(window).ok_or("could not set up OpenGL")?;
-        let handle = Self::start("auto-safe")?;
+        let handle = Self::start("auto-safe", &[])?;
         match Self::gl_renderer(handle, &gl) {
             Ok(render) => Ok(Self::finish(handle, render, Some(gl))),
             Err(error) => {
@@ -115,7 +143,7 @@ impl Mpv {
     }
 
     /// The renderer of a player that draws with the graphics card.
-    #[cfg(gpu_video)]
+    #[cfg(all(gpu_video, not(windows)))]
     fn gl_renderer(
         handle: *mut mpv_handle,
         gl: &GlContext,
@@ -152,7 +180,7 @@ impl Mpv {
     /// two videos: the textures it works in, which for a large video are
     /// some hundred megabytes. It keeps them for as long as it exists,
     /// so it is replaced by a new one. Only for when nothing plays.
-    #[cfg(gpu_video)]
+    #[cfg(all(gpu_video, not(windows)))]
     pub fn release_textures(&self) {
         let (Some(gl), Ok(mut render)) = (&self.gl, self.render.lock()) else {
             return;
@@ -170,14 +198,20 @@ impl Mpv {
         }
     }
 
-    /// Creates the player itself, decoding as `hwdec` says.
-    fn start(hwdec: &str) -> Result<*mut mpv_handle, String> {
+    /// With a window of its own mpv gives up what it draws with when
+    /// nothing plays, without being told.
+    #[cfg(all(gpu_video, windows))]
+    pub fn release_textures(&self) {}
+
+    /// Creates the player itself, decoding as `hwdec` says. `more` are
+    /// further options, which win over the ones here.
+    fn start(hwdec: &str, more: &[(&str, &str)]) -> Result<*mut mpv_handle, String> {
         unsafe {
             let handle = mpv_create();
             if handle.is_null() {
                 return Err("could not create mpv instance".into());
             }
-            for (name, value) in [
+            let usual = [
                 ("vo", "libmpv"),
                 ("hwdec", hwdec),
                 ("idle", "yes"),
@@ -208,7 +242,8 @@ impl Mpv {
                 ("network-timeout", "15"),
                 ("demuxer-max-bytes", "200MiB"),
                 ("audio-client-name", "Ferrofin"),
-            ] {
+            ];
+            for &(name, value) in usual.iter().chain(more) {
                 mpv_set_option_string(handle, cstring(name).as_ptr(), cstring(value).as_ptr());
             }
             let status = mpv_initialize(handle);
@@ -236,25 +271,27 @@ impl Mpv {
     fn finish(
         handle: *mut mpv_handle,
         render: *mut mpv_render_context,
-        #[cfg(gpu_video)] gl: Option<GlContext>,
+        #[cfg(all(gpu_video, not(windows)))] gl: Option<GlContext>,
     ) -> Self {
         let signal = Box::new(Signal::default());
         let context = &*signal as *const Signal as *mut c_void;
         unsafe {
-            mpv_render_context_set_update_callback(render, Some(on_render_update), context);
+            if !render.is_null() {
+                mpv_render_context_set_update_callback(render, Some(on_render_update), context);
+            }
             mpv_set_wakeup_callback(handle, Some(on_event), context);
         }
         Self {
             handle,
             render: Mutex::new(render),
             signal,
-            #[cfg(gpu_video)]
+            #[cfg(all(gpu_video, not(windows)))]
             gl,
         }
     }
 
     /// What this player draws with, if it is one from `new_on_gpu`.
-    #[cfg(gpu_video)]
+    #[cfg(all(gpu_video, not(windows)))]
     pub fn gl(&self) -> Option<&GlContext> {
         self.gl.as_ref()
     }
@@ -262,7 +299,7 @@ impl Mpv {
     /// Draws the current video frame into an OpenGL framebuffer of the
     /// given size, fitted into it. The player's OpenGL context must be
     /// the current one.
-    #[cfg(gpu_video)]
+    #[cfg(all(gpu_video, not(windows)))]
     pub fn draw(&self, framebuffer: c_int, width: c_int, height: c_int) {
         let Ok(render) = self.render.lock() else {
             return;
@@ -330,9 +367,26 @@ impl Mpv {
         self.signal.frame_ready.load(SeqCst)
     }
 
-    /// The same, and marks that frame as taken care of.
+    /// The same, and marks that frame as taken care of. A player that
+    /// draws into a window of its own does not say when it has a frame,
+    /// and shows it without being asked: of that one, always true.
     pub fn take_frame(&self) -> bool {
-        self.signal.frame_ready.swap(false, SeqCst)
+        self.signal.frame_ready.swap(false, SeqCst) || self.shows_frames_itself()
+    }
+
+    /// Whether the current track has a frame to be seen. mpv asks to be
+    /// drawn, or sets up its window, before it has one.
+    pub fn has_picture(&self) -> bool {
+        if self.shows_frames_itself() {
+            // Known only once a frame has gone to the window.
+            self.get_flag("video-frame-info/interlaced").is_some()
+        } else {
+            self.get_f64("video-out-params/w").is_some()
+        }
+    }
+
+    fn shows_frames_itself(&self) -> bool {
+        self.render.lock().is_ok_and(|render| render.is_null())
     }
 
     pub fn command(&self, args: &[&str]) {
@@ -418,6 +472,9 @@ impl Mpv {
     /// shape of the video.
     pub fn render_frame(&self, max: (u32, u32), exact: bool) -> Option<(Vec<u8>, u32, u32)> {
         let render = self.render.lock().ok()?;
+        if render.is_null() {
+            return None;
+        }
         let flags = unsafe { mpv_render_context_update(*render) };
         if flags & (mpv_render_update_flag_MPV_RENDER_UPDATE_FRAME as u64) == 0 {
             return None;
@@ -483,7 +540,7 @@ impl Drop for Mpv {
         unsafe {
             if let Ok(render) = self.render.lock() {
                 // The OpenGL renderer cleans up in its context.
-                #[cfg(gpu_video)]
+                #[cfg(all(gpu_video, not(windows)))]
                 if let Some(gl) = &self.gl {
                     gl.make_current();
                 }

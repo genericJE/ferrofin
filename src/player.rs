@@ -374,8 +374,19 @@ impl Player {
         if std::env::var_os("FERROFIN_SOFTWARE_VIDEO").is_some_and(|value| value == "1") {
             return None;
         }
-        let mpv = Arc::new(Mpv::new_on_gpu(window).ok()?);
-        let view = VideoView::new(&mpv, window)?;
+        // On Windows the player is told on creation where to draw, so
+        // that comes first.
+        #[cfg(windows)]
+        let (mpv, view) = {
+            let view = VideoView::new(window)?;
+            (Arc::new(Mpv::new_in_window(&view.id()).ok()?), view)
+        };
+        #[cfg(not(windows))]
+        let (mpv, view) = {
+            let mpv = Arc::new(Mpv::new_on_gpu(window).ok()?);
+            let view = VideoView::new(&mpv, window)?;
+            (mpv, view)
+        };
         Some((mpv, view))
     }
 
@@ -858,7 +869,7 @@ impl Player {
                 view.redraw();
                 self.holds_textures = true;
                 // The player also asks to be drawn before it has a frame.
-                if !self.drawn && mpv.get_f64("video-out-params/w").is_some() {
+                if !self.drawn && mpv.has_picture() {
                     self.drawn = true;
                     cx.notify();
                 }

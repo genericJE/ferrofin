@@ -5,6 +5,8 @@
 //!
 //! What that something is differs by system. Each has a file here, with a
 //! `GlContext` for mpv to draw with and a `VideoView` that shows the result.
+//! Windows has only the latter: there mpv draws with what it has for
+//! windows of its own.
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -15,3 +17,8 @@ pub use macos::{GlContext, VideoView, gl_function};
 mod wayland;
 #[cfg(target_os = "linux")]
 pub use wayland::{GlContext, VideoView, gl_function};
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::VideoView;
