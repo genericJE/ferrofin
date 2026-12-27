@@ -18,10 +18,11 @@ use crate::tooltip::Tip;
 use anyhow::Result;
 use gpui::{
     Anchor, Animation, AnimationExt, AnyElement, App, ClickEvent, Context, Div, DragMoveEvent,
-    Entity, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, NativeView, ObjectFit,
-    PathPromptOptions, ScrollEvent, ScrollHandle, ScrollStrategy, SharedString, Stateful,
-    Subscription, UniformListScrollHandle, Window, WindowBackgroundAppearance, anchored, deferred,
-    div, img, prelude::*, px, relative, rgb, rgba, svg, uniform_list,
+    Entity, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, NativeView,
+    NavigationDirection, ObjectFit, PathPromptOptions, ScrollEvent, ScrollHandle, ScrollStrategy,
+    SharedString, Stateful, Subscription, UniformListScrollHandle, Window,
+    WindowBackgroundAppearance, anchored, deferred, div, img, prelude::*, px, relative, rgb, rgba,
+    svg, uniform_list,
 };
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -1509,6 +1510,43 @@ impl AppView {
             self.pages.pop();
             cx.notify();
         }
+    }
+
+    /// Whether the pages are what the window shows, rather than the login
+    /// or a video.
+    fn browsing(&self, cx: &App) -> bool {
+        let video = self.show_video && self.player.read(cx).is_video();
+        self.client.is_some() && !self.restoring && !video
+    }
+
+    /// For the shortcut and the menu: one page back.
+    pub fn go_back(&mut self, cx: &mut Context<Self>) {
+        if self.browsing(cx) {
+            self.back(cx);
+        }
+    }
+
+    /// For the shortcut and the menu: puts the cursor into the search field.
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.browsing(cx) {
+            let search = self.search.read(cx).focus_handle();
+            window.focus(&search, cx);
+        }
+    }
+
+    /// For the shortcut and the menu: opens the settings.
+    pub fn show_settings(&mut self, cx: &mut Context<Self>) {
+        if self.browsing(cx) && !self.showing(&Kind::Settings, None) {
+            self.open_settings(cx);
+        }
+    }
+
+    /// For the shortcut and the menu: closes the window, and with it the
+    /// app. Nothing asks the window whether it may close here, so what that
+    /// would have saved is saved here.
+    pub fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.player.read(cx).save_progress_now();
+        window.remove_window();
     }
 
     fn open_home(&mut self, cx: &mut Context<Self>) {
@@ -4907,6 +4945,11 @@ impl Render for AppView {
             .when(!beneath, |root| root.bg(rgb(BG)))
             .text_color(rgb(TEXT))
             .text_sm()
+            // The mouse's button for going back.
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(|this, _, _, cx| this.go_back(cx)),
+            )
             .child(body)
     }
 }

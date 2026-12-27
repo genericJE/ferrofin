@@ -11,6 +11,7 @@
 //! inject text, such as a password manager's auto-type, all work.
 
 use crate::assets;
+use crate::keys;
 use crate::line_edit::{LineEdit, Motion};
 use crate::tooltip::Tip;
 use gpui::{
@@ -116,6 +117,10 @@ impl TextField {
         self.set_text("", cx);
     }
 
+    pub fn focus_handle(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+
     /// The caret or the text moved: show the caret and start its blinking
     /// over, as it does not blink while one types.
     fn touched(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -171,6 +176,16 @@ impl TextField {
             let changed = self.edit.paste(&pasted);
             self.changed(changed, cx);
         }
+    }
+
+    fn undo(&mut self, cx: &mut Context<Self>) {
+        let changed = self.edit.undo();
+        self.changed(changed, cx);
+    }
+
+    fn redo(&mut self, cx: &mut Context<Self>) {
+        let changed = self.edit.redo();
+        self.changed(changed, cx);
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -252,18 +267,9 @@ impl TextField {
                 }
                 "x" if command => self.cut(cx),
                 "v" if command => self.paste(cx),
-                "z" if command && shift => {
-                    let changed = self.edit.redo();
-                    self.changed(changed, cx);
-                }
-                "z" if command => {
-                    let changed = self.edit.undo();
-                    self.changed(changed, cx);
-                }
-                "y" if command && !mac => {
-                    let changed = self.edit.redo();
-                    self.changed(changed, cx);
-                }
+                "z" if command && shift => self.redo(cx),
+                "z" if command => self.undo(cx),
+                "y" if command && !mac => self.redo(cx),
                 // The older shortcuts for the clipboard on Windows and Linux.
                 "insert" if !mac && command => {
                     self.copy(cx);
@@ -728,6 +734,30 @@ impl Render for TextField {
             .id("field")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
+            // The same from the Mac's Edit menu, whose shortcuts also
+            // arrive this way rather than as keys.
+            .on_action(cx.listener(|this, _: &keys::Undo, window, cx| {
+                this.undo(cx);
+                this.touched(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &keys::Redo, window, cx| {
+                this.redo(cx);
+                this.touched(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &keys::Cut, window, cx| {
+                this.cut(cx);
+                this.touched(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &keys::Copy, _, cx| {
+                this.copy(cx);
+            }))
+            .on_action(cx.listener(|this, _: &keys::Paste, window, cx| {
+                this.paste(cx);
+                this.touched(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &keys::SelectAll, window, cx| {
+                this.select_all(window, cx);
+            }))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             // gpui keeps the focus where it is when something that takes
             // none is pressed, which would leave the cursor here.

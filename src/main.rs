@@ -22,6 +22,7 @@ mod gpu_video;
 mod icon;
 mod images;
 mod input;
+mod keys;
 mod languages;
 mod library;
 mod line_edit;
@@ -46,22 +47,24 @@ fn main() {
         .run(|cx: &mut App| {
             icon::show_in_dock();
             let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
-            cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(720.), px(480.))),
-                    icon: icon::window_icon(),
-                    // Wayland finds the icon through the desktop file of this name.
-                    app_id: Some("io.github.genericje.ferrofin".into()),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("Ferrofin".into()),
+            let main = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        window_min_size: Some(size(px(720.), px(480.))),
+                        icon: icon::window_icon(),
+                        // Wayland finds the icon through the desktop file of this name.
+                        app_id: Some("io.github.genericje.ferrofin".into()),
+                        titlebar: Some(TitlebarOptions {
+                            title: Some("Ferrofin".into()),
+                            ..Default::default()
+                        }),
                         ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-                |window, cx| cx.new(|cx| ui::AppView::new(window, cx)),
-            )
-            .unwrap();
+                    },
+                    |window, cx| cx.new(|cx| ui::AppView::new(window, cx)),
+                )
+                .unwrap();
+            keys::init(main, cx);
             // Closing the window ends the app, also on macOS.
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
