@@ -286,6 +286,9 @@ jobs:
 
   aur:
     needs: [release, arch-package]
+    # Left out until the variable AUR is set to on: the AUR takes no new
+    # accounts at the moment, so there is none yet to publish with.
+    if: vars.AUR == 'on'
     runs-on: ubuntu-latest
     container: archlinux:latest
     env:
