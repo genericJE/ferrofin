@@ -30,13 +30,34 @@ jobs:
     # Only the code for Linux is checked: a runner for it is there at once,
     # while one for macOS can take minutes to come.
     runs-on: ubuntu-latest
+    env:
+      PACKAGES: g++ pkg-config libmpv-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libegl-dev libxcb1-dev libfontconfig-dev libfreetype-dev
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal --component clippy
-      # As docs/installation.md lists them for building on Ubuntu.
-      - run: |
+      # As docs/installation.md lists them for building on Ubuntu. They and
+      # what they need are some 100 MB to download, and a slow mirror once
+      # took eight minutes over that, so the files are kept between runs.
+      # The key is the exact list of files, which changes with any update.
+      - id: apt
+        run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends g++ pkg-config libmpv-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libegl-dev libxcb1-dev libfontconfig-dev libfreetype-dev
+          list=$(apt-get install -y --no-install-recommends --print-uris $PACKAGES | grep "^'" | cut -d ' ' -f 2 | sort)
+          echo "key=apt-$(echo "$list" | sha256sum | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6
+        with:
+          path: ~/apt-archives
+          key: ${{ steps.apt.outputs.key }}
+          restore-keys: apt-
+      - run: |
+          mkdir -p ~/apt-archives/partial
+          archives="Dir::Cache::Archives=$HOME/apt-archives"
+          sudo apt-get install -y --no-install-recommends -o "$archives" -o APT::Keep-Downloaded-Packages=true $PACKAGES
+          # Drops the files of versions that are no longer offered, so an
+          # older cache does not grow with every update.
+          sudo apt-get autoclean -o "$archives"
+          # apt wrote as root; the cache is saved as the runner's user.
+          sudo chown -R "$(id -u):$(id -g)" ~/apt-archives
       - uses: Swatinem/rust-cache@v2
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
       - run: cargo +stable clippy --locked --all-targets --no-default-features -- -D warnings
