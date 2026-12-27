@@ -27,12 +27,16 @@ jobs:
 
   clippy:
     if: github.event_name != 'schedule'
-    # Only the code for macOS is checked: there, libmpv is one command away.
-    runs-on: macos-26
+    # Only the code for Linux is checked: a runner for it is there at once,
+    # while one for macOS can take minutes to come.
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal --component clippy
-      - run: brew install mpv
+      # As docs/installation.md lists them for building on Ubuntu.
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++ pkg-config libmpv-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libegl-dev libxcb1-dev libfontconfig-dev libfreetype-dev
       - uses: Swatinem/rust-cache@v2
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
       - run: cargo +stable clippy --locked --all-targets --no-default-features -- -D warnings
