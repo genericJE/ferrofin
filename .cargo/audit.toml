@@ -1,0 +1,12 @@
+# Advisories that `cargo audit` is to let pass. Each one is to go again as
+# soon as what stands in its way does.
+
+[advisories]
+ignore = [
+    # zbus before 6.9 stops reading from D-Bus at a message with a header
+    # field it does not know, so another program of the same desktop session
+    # can cut the app off from file dialogs, the password store and
+    # notifications. The 5.x that gpui's crates for Linux bring along has no
+    # corrected version; this goes once gpui has moved to zbus 6.9 or later.
+    "RUSTSEC-2026-0724",
+]
