@@ -402,8 +402,32 @@ jobs:
           printf '%s\n' "$PPA_GPG_KEY" | gpg --batch --import
           DEB_SIGN_KEYID=$(gpg --list-secret-keys --with-colons | awk -F: '$1 == "fpr" { print $10; exit }')
           export DEB_SIGN_KEYID
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          # ppa:owner/name, as Launchpad's address for the archive.
+          archive=${PPA#ppa:}
+          archive="https://api.launchpad.net/1.0/~${archive%%/*}/+archive/ubuntu/${archive#*/}"
           # The same ones as in the job ubuntu-package.
           for series in noble resolute stonking; do
+            # Launchpad takes a version only once and turns down a second
+            # upload by mail, so what it has is left out when the job runs
+            # again. If it cannot be asked, the upload is tried.
+            package="$version-1~${series}1"
+            if listed=$(curl -fsS --retry 3 --max-time 60 -G "$archive" \
+              --data-urlencode ws.op=getPublishedSources --data-urlencode source_name=ferrofin \
+              --data-urlencode "version=$package" --data-urlencode exact_match=true) &&
+              printf '%s' "$listed" | jq -e '.total_size > 0' > /dev/null; then
+              echo "Launchpad has $package already"
+              continue
+            fi
             scripts/package-deb.sh "$series" --source
-            dput "$PPA" "target/package/deb/$series"/ferrofin_*_source.changes
+            # Launchpad's server for uploads now and then answers with an
+            # error of its own that is gone a moment later.
+            for try in 1 2 3 4 5; do
+              dput "$PPA" "target/package/deb/$series"/ferrofin_*_source.changes && break
+              if [ "$try" = 5 ]; then
+                echo "::error::Launchpad did not take $package"
+                exit 1
+              fi
+              sleep $((try * 30))
+            done
           done
