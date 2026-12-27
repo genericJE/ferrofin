@@ -13,6 +13,10 @@ mpv = ["dep:libmpv2-sys"]
 [dependencies]
 anyhow = "1.0.105"
 dirs = "7.0.0"
+gpui = "0.3.0"
+# With runtime_shaders, building does not need Apple's Metal Toolchain, which
+# is a download of its own.
+gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
 image = "0.25"
 libmpv2-sys = { version = "4", optional = true }
 redb = "5.0.1"
@@ -24,15 +28,6 @@ smallvec = "1.16.7"
 unicode-segmentation = "1.14"
 ureq = { version = "2", features = ["json"] }
 uuid = { version = "1.30.0", features = ["v4"] }
-
-[dependencies.gpui]
-version = "0.3.0"
-
-[dependencies.gpui_platform]
-version = "0.3.0"
-# With runtime_shaders, building does not need Apple's Metal Toolchain, which
-# is a download of its own.
-features = ["font-kit", "runtime_shaders", "wayland", "x11"]
 
 # Only for the icon of the program file; gpui brings the same version along.
 [target.'cfg(windows)'.build-dependencies]
