@@ -1,0 +1,129 @@
+name: Packages
+
+# Packs the source and builds the package of each kind of Linux from it, the
+# way the build services will: the AUR, Copr and Launchpad.
+on:
+  # A change to how the packages are built is tried out.
+  pull_request:
+    paths:
+      - .cargo/**
+      - assets/linux/**
+      - .github/workflows/packages.yml
+      - Cargo.lock
+      - Cargo.toml
+      - build.rs
+      - packaging/**
+      - scripts/*-linux.sh
+      - scripts/package-*.sh
+      - scripts/source-tarball.sh
+  workflow_dispatch:
+  # A release takes the source it sends to the build services from this.
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # The source as GitHub packs a tag, and once more with all crates inside,
+  # for the build services that have no network.
+  source:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - run: scripts/source-tarball.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: source
+          path: target/package/ferrofin-*.tar.*
+          if-no-files-found: error
+
+  # The three jobs below build the package of one kind of Linux the way its
+  # build service will, and install it. Those services also build for ARM.
+  arch-package:
+    needs: source
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - run: pacman -Syu --noconfirm --needed base-devel
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: source
+          path: target/package
+      - name: Build, not as root, which makepkg refuses
+        run: |
+          useradd -m build
+          echo 'build ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/build
+          chown -R build .
+          sudo -H -u build scripts/package-aur.sh --syncdeps --noconfirm
+      - name: Install
+        run: |
+          pacman -U --noconfirm target/package/aur/ferrofin-[0-9]*.pkg.tar.zst
+          ! ldd /usr/bin/ferrofin | grep 'not found'
+
+  fedora-package:
+    needs: source
+    runs-on: ubuntu-latest
+    container: registry.fedoraproject.org/fedora:44
+    steps:
+      - run: dnf install -y rpm-build 'dnf-command(builddep)'
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: source
+          path: target/package
+      - name: Install what the build needs
+        run: |
+          sed 's/@VERSION@/0/' packaging/rpm/ferrofin.spec > /tmp/ferrofin.spec
+          dnf builddep -y /tmp/ferrofin.spec
+      - run: scripts/package-rpm.sh
+      - name: Install
+        run: |
+          dnf install -y target/package/rpm/RPMS/*/*.rpm
+          ! ldd /usr/bin/ferrofin | grep 'not found'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: srpm
+          path: target/package/rpm/SRPMS/*.src.rpm
+          if-no-files-found: error
+
+  ubuntu-package:
+    needs: source
+    strategy:
+      fail-fast: false
+      matrix:
+        # The same ones as in the job ppa of the release.
+        include:
+          - series: noble
+            image: ubuntu:24.04
+          - series: resolute
+            image: ubuntu:26.04
+          - series: stonking
+            image: ubuntu:26.10
+    name: ubuntu-package-${{ matrix.series }}
+    runs-on: ubuntu-latest
+    container: ${{ matrix.image }}
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential debhelper xz-utils ca-certificates
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: source
+          path: target/package
+      - name: Install what the build needs
+        run: apt-get build-dep -y ./packaging
+      - run: scripts/package-deb.sh ${{ matrix.series }}
+      - name: Install
+        run: |
+          apt-get install -y ./target/package/deb/${{ matrix.series }}/ferrofin_*.deb
+          ! ldd /usr/bin/ferrofin | grep 'not found'

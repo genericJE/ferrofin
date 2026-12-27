@@ -1,29 +1,12 @@
 name: Release
 
-# A tag such as v0.2.0 builds the app for Windows, macOS and Linux and attaches
-# it to a release. Then Homebrew and the AUR are pointed to the tag, which they
-# build by themselves, and Copr and Launchpad get the source to build from.
+# A tag such as v0.2.0 has the app built for Windows, macOS and Linux and
+# attaches it to a release. Then Homebrew and the AUR are pointed to the tag,
+# which they build by themselves, and Copr and Launchpad get the source to
+# build from. Nothing else sets this off.
 on:
   push:
     tags: ["v*"]
-  # A change to how the app is built is tried out, without a release.
-  pull_request:
-    paths:
-      - .cargo/**
-      - assets/linux/**
-      - .github/workflows/release.yml
-      - Cargo.lock
-      - Cargo.toml
-      - build.rs
-      - flatpak/**
-      - packaging/**
-      - scripts/*-flatpak.sh
-      - scripts/*-linux.sh
-      - scripts/*-macos.sh
-      - scripts/*.ps1
-      - scripts/package-*.sh
-      - scripts/source-tarball.sh
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -37,7 +20,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Check that the tag is the version in Cargo.toml
-        if: github.ref_type == 'tag'
         run: |
           version=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -1)
           if [ "$GITHUB_REF_NAME" != "v$version" ]; then
@@ -45,197 +27,25 @@ jobs:
             exit 1
           fi
 
-  windows:
-    needs: version
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x64
-            runner: windows-2025
-            target: x86_64-pc-windows-msvc
-          - arch: arm64
-            runner: windows-11-arm
-            target: aarch64-pc-windows-msvc
-    name: windows-${{ matrix.arch }}
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@v7
-      - run: |
-          rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
-          rustup default stable
-      - run: scripts/bundle-windows.ps1 -Arch ${{ matrix.arch }}
-      # The tests are linked to libmpv as well, so they show that it loads.
-      - run: cargo test --release --locked --target ${{ matrix.target }}
-      - name: Pack
-        run: Compress-Archive target/Ferrofin Ferrofin-windows-${{ matrix.arch }}.zip
-      - uses: actions/upload-artifact@v7
-        with:
-          name: Ferrofin-windows-${{ matrix.arch }}
-          path: Ferrofin-windows-${{ matrix.arch }}.zip
-          if-no-files-found: error
-
-  macos:
-    needs: version
-    # Not the newest, as the app then also runs on this older macOS: Homebrew's
-    # libraries, which go into the app, need the macOS they are installed on.
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v7
-      - run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-      - run: brew install mpv
-      - run: scripts/dmg-macos.sh
-      - run: cargo test --release --locked
-      - uses: actions/upload-artifact@v7
-        with:
-          name: Ferrofin-macos-arm64
-          path: target/Ferrofin-macos-arm64.dmg
-          if-no-files-found: error
-
-  linux:
-    needs: version
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x64
-            runner: ubuntu-24.04
-          - arch: arm64
-            runner: ubuntu-24.04-arm
-    name: linux-${{ matrix.arch }}
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install Flatpak
-        run: |
-          sudo apt-get update
-          # flatpak-builder also runs eu-strip, and reads the icon with librsvg.
-          sudo apt-get install -y flatpak flatpak-builder elfutils librsvg2-common
-          # Ubuntu keeps programs from making sandboxes unless it knows them.
-          sudo sysctl -e -w kernel.apparmor_restrict_unprivileged_userns=0
-      # The manifest also runs the tests.
-      - run: scripts/bundle-flatpak.sh
-      - uses: actions/upload-artifact@v7
-        with:
-          name: Ferrofin-linux-${{ matrix.arch }}
-          path: target/Ferrofin-linux-${{ matrix.arch }}.flatpak
-          if-no-files-found: error
-
-  # The source as GitHub packs a tag, and once more with all crates inside,
-  # for the build services that have no network.
-  source:
-    needs: version
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-      - run: scripts/source-tarball.sh
-      - uses: actions/upload-artifact@v7
-        with:
-          name: source
-          path: target/package/ferrofin-*.tar.*
-          if-no-files-found: error
-
-  # The three jobs below build the package of one kind of Linux the way its
-  # build service will, and install it. Those services also build for ARM.
-  arch-package:
-    needs: source
-    runs-on: ubuntu-latest
-    container: archlinux:latest
-    steps:
-      - run: pacman -Syu --noconfirm --needed base-devel
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with:
-          name: source
-          path: target/package
-      - name: Build, not as root, which makepkg refuses
-        run: |
-          useradd -m build
-          echo 'build ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/build
-          chown -R build .
-          sudo -H -u build scripts/package-aur.sh --syncdeps --noconfirm
-      - name: Install
-        run: |
-          pacman -U --noconfirm target/package/aur/ferrofin-[0-9]*.pkg.tar.zst
-          ! ldd /usr/bin/ferrofin | grep 'not found'
-
-  fedora-package:
-    needs: source
-    runs-on: ubuntu-latest
-    container: registry.fedoraproject.org/fedora:44
-    steps:
-      - run: dnf install -y rpm-build 'dnf-command(builddep)'
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with:
-          name: source
-          path: target/package
-      - name: Install what the build needs
-        run: |
-          sed 's/@VERSION@/0/' packaging/rpm/ferrofin.spec > /tmp/ferrofin.spec
-          dnf builddep -y /tmp/ferrofin.spec
-      - run: scripts/package-rpm.sh
-      - name: Install
-        run: |
-          dnf install -y target/package/rpm/RPMS/*/*.rpm
-          ! ldd /usr/bin/ferrofin | grep 'not found'
-      - uses: actions/upload-artifact@v7
-        with:
-          name: srpm
-          path: target/package/rpm/SRPMS/*.src.rpm
-          if-no-files-found: error
-
-  ubuntu-package:
-    needs: source
-    strategy:
-      fail-fast: false
-      matrix:
-        # The same ones as in the job ppa.
-        include:
-          - series: noble
-            image: ubuntu:24.04
-          - series: resolute
-            image: ubuntu:26.04
-          - series: stonking
-            image: ubuntu:26.10
-    name: ubuntu-package-${{ matrix.series }}
-    runs-on: ubuntu-latest
-    container: ${{ matrix.image }}
-    env:
-      DEBIAN_FRONTEND: noninteractive
-    steps:
-      - run: |
-          apt-get update
-          apt-get install -y --no-install-recommends build-essential debhelper xz-utils ca-certificates
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with:
-          name: source
-          path: target/package
-      - name: Install what the build needs
-        run: apt-get build-dep -y ./packaging
-      - run: scripts/package-deb.sh ${{ matrix.series }}
-      - name: Install
-        run: |
-          apt-get install -y ./target/package/deb/${{ matrix.series }}/ferrofin_*.deb
-          ! ldd /usr/bin/ferrofin | grep 'not found'
-
   # The checks every push gets, once more for the tag: a tag can be pushed
   # before they are through, or onto a commit they turned down.
   ci:
-    if: github.event_name == 'push'
     uses: ./.github/workflows/ci.yml
+
+  # What the release hands out.
+  build:
+    needs: version
+    uses: ./.github/workflows/build.yml
+
+  # The source for the build services, and a try at building it their way.
+  packages:
+    needs: version
+    uses: ./.github/workflows/packages.yml
 
   # Nothing is published unless the checks pass, here or by the jobs after
   # this one.
   release:
-    if: github.event_name == 'push'
-    needs: [ci, windows, macos, linux]
+    needs: [ci, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -293,7 +103,7 @@ jobs:
           git push
 
   aur:
-    needs: [release, arch-package]
+    needs: [release, packages]
     # Left out until the variable AUR is set to on: the AUR takes no new
     # accounts at the moment, so there is none yet to publish with.
     if: vars.AUR == 'on'
@@ -347,7 +157,7 @@ jobs:
           git push origin HEAD:master
 
   copr:
-    needs: [release, fedora-package]
+    needs: [release, packages]
     runs-on: ubuntu-latest
     container: registry.fedoraproject.org/fedora:44
     env:
@@ -374,7 +184,7 @@ jobs:
           copr-cli --config "$RUNNER_TEMP/copr" build "$COPR_PROJECT" ferrofin-*.src.rpm
 
   ppa:
-    needs: [release, ubuntu-package]
+    needs: [release, packages]
     runs-on: ubuntu-latest
     env:
       # A private key without a passphrase, whose public half Launchpad
@@ -406,7 +216,7 @@ jobs:
           # ppa:owner/name, as Launchpad's address for the archive.
           archive=${PPA#ppa:}
           archive="https://api.launchpad.net/1.0/~${archive%%/*}/+archive/ubuntu/${archive#*/}"
-          # The same ones as in the job ubuntu-package.
+          # The same ones as in the job ubuntu-package of the packages.
           for series in noble resolute stonking; do
             # Launchpad takes a version only once and turns down a second
             # upload by mail, so what it has is left out when the job runs

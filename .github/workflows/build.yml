@@ -1,0 +1,104 @@
+name: Build
+
+# Builds the app for Windows, macOS and Linux, each as the file a release
+# hands out, and runs the tests there.
+on:
+  # A change to how the app is built is tried out.
+  pull_request:
+    paths:
+      - .cargo/**
+      - assets/linux/**
+      - .github/workflows/build.yml
+      - Cargo.lock
+      - Cargo.toml
+      - build.rs
+      - flatpak/**
+      - scripts/*-flatpak.sh
+      - scripts/*-linux.sh
+      - scripts/*-macos.sh
+      - scripts/*.ps1
+  workflow_dispatch:
+  # A release builds what it hands out with this.
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+          - arch: arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    name: windows-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+          rustup default stable
+      - run: scripts/bundle-windows.ps1 -Arch ${{ matrix.arch }}
+      # The tests are linked to libmpv as well, so they show that it loads.
+      - run: cargo test --release --locked --target ${{ matrix.target }}
+      - name: Pack
+        run: Compress-Archive target/Ferrofin Ferrofin-windows-${{ matrix.arch }}.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Ferrofin-windows-${{ matrix.arch }}
+          path: Ferrofin-windows-${{ matrix.arch }}.zip
+          if-no-files-found: error
+
+  macos:
+    # Not the newest, as the app then also runs on this older macOS: Homebrew's
+    # libraries, which go into the app, need the macOS they are installed on.
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - run: brew install mpv
+      - run: scripts/dmg-macos.sh
+      - run: cargo test --release --locked
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Ferrofin-macos-arm64
+          path: target/Ferrofin-macos-arm64.dmg
+          if-no-files-found: error
+
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    name: linux-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Flatpak
+        run: |
+          sudo apt-get update
+          # flatpak-builder also runs eu-strip, and reads the icon with librsvg.
+          sudo apt-get install -y flatpak flatpak-builder elfutils librsvg2-common
+          # Ubuntu keeps programs from making sandboxes unless it knows them.
+          sudo sysctl -e -w kernel.apparmor_restrict_unprivileged_userns=0
+      # The manifest also runs the tests.
+      - run: scripts/bundle-flatpak.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Ferrofin-linux-${{ matrix.arch }}
+          path: target/Ferrofin-linux-${{ matrix.arch }}.flatpak
+          if-no-files-found: error
