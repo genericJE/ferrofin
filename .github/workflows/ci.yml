@@ -7,6 +7,8 @@ on:
   # New advisories also appear while the code stays the same.
   schedule:
     - cron: "0 6 * * 1"
+  # A release runs these checks itself and waits for them.
+  workflow_call:
 
 permissions:
   contents: read

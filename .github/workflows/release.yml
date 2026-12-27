@@ -225,9 +225,17 @@ jobs:
           apt-get install -y ./target/package/deb/${{ matrix.series }}/ferrofin_*.deb
           ! ldd /usr/bin/ferrofin | grep 'not found'
 
+  # The checks every push gets, once more for the tag: a tag can be pushed
+  # before they are through, or onto a commit they turned down.
+  ci:
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/ci.yml
+
+  # Nothing is published unless the checks pass, here or by the jobs after
+  # this one.
   release:
     if: github.event_name == 'push'
-    needs: [windows, macos, linux]
+    needs: [ci, windows, macos, linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write
