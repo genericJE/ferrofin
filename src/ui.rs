@@ -3551,7 +3551,13 @@ impl AppView {
                 .when(done, |row| {
                     row.cursor_pointer()
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.play(vec![target.clone()], 0, true, window, cx)
+                            // The list holds the item as it was when it
+                            // was downloaded; resume from where it is now.
+                            let mut item = target.clone();
+                            if let Some(state) = store::watch_state(&item.id) {
+                                item.user_data = Some(state);
+                            }
+                            this.play(vec![item], 0, true, window, cx)
                         }))
                 })
                 .when(state == State::Queued, |row| {
