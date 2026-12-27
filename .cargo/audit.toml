@@ -6,7 +6,9 @@ ignore = [
     # zbus before 6.9 stops reading from D-Bus at a message with a header
     # field it does not know, so another program of the same desktop session
     # can cut the app off from file dialogs, the password store and
-    # notifications. The 5.x that gpui's crates for Linux bring along has no
-    # corrected version; this goes once gpui has moved to zbus 6.9 or later.
+    # notifications. The 5.x has no corrected version, and gpui 0.3.0 still
+    # brings it along for Linux, through accesskit_unix 0.22 with its atspi
+    # crates and through ashpd 0.13; this goes once gpui has moved those to
+    # versions that take zbus 6.9 or later.
     "RUSTSEC-2026-0724",
 ]
