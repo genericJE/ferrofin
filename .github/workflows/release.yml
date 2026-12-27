@@ -4,6 +4,10 @@ name: Release
 # attaches it to a release. Then Homebrew and the AUR are pointed to the tag,
 # which they build by themselves, and Copr and Launchpad get the source to
 # build from. Nothing else sets this off.
+#
+# The jobs go in four steps, each waiting for all of the one before:
+#
+#   version -> ci, build, packages -> release -> homebrew, aur, copr, ppa
 on:
   push:
     tags: ["v*"]
@@ -30,6 +34,7 @@ jobs:
   # The checks every push gets, once more for the tag: a tag can be pushed
   # before they are through, or onto a commit they turned down.
   ci:
+    needs: version
     uses: ./.github/workflows/ci.yml
 
   # What the release hands out.
@@ -42,10 +47,11 @@ jobs:
     needs: version
     uses: ./.github/workflows/packages.yml
 
-  # Nothing is published unless the checks pass, here or by the jobs after
-  # this one.
+  # Nothing is published, here or by the jobs after this one, unless the
+  # checks pass and everything builds, the packages included: a release that
+  # one kind of Linux cannot build is not handed to the others either.
   release:
-    needs: [ci, build]
+    needs: [ci, build, packages]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -103,7 +109,7 @@ jobs:
           git push
 
   aur:
-    needs: [release, packages]
+    needs: release
     # Left out until the variable AUR is set to on: the AUR takes no new
     # accounts at the moment, so there is none yet to publish with.
     if: vars.AUR == 'on'
@@ -157,7 +163,7 @@ jobs:
           git push origin HEAD:master
 
   copr:
-    needs: [release, packages]
+    needs: release
     runs-on: ubuntu-latest
     container: registry.fedoraproject.org/fedora:44
     env:
@@ -184,7 +190,7 @@ jobs:
           copr-cli --config "$RUNNER_TEMP/copr" build "$COPR_PROJECT" ferrofin-*.src.rpm
 
   ppa:
-    needs: [release, packages]
+    needs: release
     runs-on: ubuntu-latest
     env:
       # A private key without a passphrase, whose public half Launchpad
