@@ -47,24 +47,28 @@ fn main() {
         .run(|cx: &mut App| {
             icon::show_in_dock();
             let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
-            let main = cx
-                .open_window(
-                    WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(bounds)),
-                        window_min_size: Some(size(px(720.), px(480.))),
-                        icon: icon::window_icon(),
-                        // Wayland finds the icon through the desktop file of this name.
-                        app_id: Some("io.github.genericje.ferrofin".into()),
-                        titlebar: Some(TitlebarOptions {
-                            title: Some("Ferrofin".into()),
-                            ..Default::default()
-                        }),
+            let opening = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(px(720.), px(480.))),
+                    icon: icon::window_icon(),
+                    // Wayland finds the icon through the desktop file of this name.
+                    app_id: Some("io.github.genericje.ferrofin".into()),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("Ferrofin".into()),
                         ..Default::default()
-                    },
-                    |window, cx| cx.new(|cx| ui::AppView::new(window, cx)),
-                )
-                .unwrap();
-            keys::init(main, cx);
+                    }),
+                    ..Default::default()
+                },
+                |window, cx| cx.new(|cx| ui::AppView::new(window, cx)),
+            );
+            // gpui opens the window on a later turn of its loop, and the
+            // keys and menus need the window to act on.
+            cx.spawn(async move |cx| {
+                let main = opening.await.expect("the app's window opens");
+                cx.update(|cx| keys::init(main, cx));
+            })
+            .detach();
             // Closing the window ends the app, also on macOS.
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
