@@ -17,16 +17,18 @@ use crate::token;
 use crate::tooltip::Tip;
 use anyhow::Result;
 use gpui::{
-    Anchor, Animation, AnimationExt, AnyElement, App, ClickEvent, Context, Div, DragMoveEvent,
-    Entity, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, NativeView,
-    NavigationDirection, ObjectFit, PathPromptOptions, ScrollEvent, ScrollHandle, ScrollStrategy,
-    SharedString, Stateful, Subscription, UniformListScrollHandle, Window,
-    WindowBackgroundAppearance, anchored, deferred, div, img, prelude::*, px, relative, rgb, rgba,
-    svg, uniform_list,
+    Along, Anchor, Animation, AnimationExt, AnyElement, App, Axis, Bounds, ClickEvent, Context,
+    DispatchPhase, Div, DragMoveEvent, Entity, FocusHandle, HitboxBehavior, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, NativeView, NavigationDirection,
+    ObjectFit, PathPromptOptions, Pixels, ScrollEvent, ScrollHandle, ScrollStrategy, SharedString,
+    Stateful, Subscription, UniformListScrollHandle, Window, WindowBackgroundAppearance, anchored,
+    canvas, deferred, div, fill, img, prelude::*, px, relative, rgb, rgba, size, svg, uniform_list,
 };
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
@@ -166,6 +168,18 @@ const MAKE_ROOM: Duration = Duration::from_millis(140);
 /// so many pixels per frame.
 const SCROLL_EDGE: f32 = 70.;
 const SCROLL_MAX: f32 = 14.;
+/// The strip that takes presses for a scroll bar, and the thumb drawn in
+/// its middle. The page's strip lies in its right padding and a card row's
+/// in the gap under it, so neither covers anything.
+const SCROLL_BAR_W: f32 = 16.;
+const SCROLL_THUMB_W: f32 = 8.;
+/// A long page would otherwise leave a thumb too small to grab.
+const SCROLL_THUMB_MIN: f32 = 36.;
+/// The thumb at rest, under the pointer and while dragged: steps of the
+/// same blue grey as `HOVER`, so it stays quieter than any text.
+const SCROLL_THUMB: [u32; 3] = [0x2e3442, 0x414859, 0x565e72];
+/// Between the sections of the home page; a row's scroll bar goes in it.
+const HOME_GAP: f32 = 20.;
 /// Height of the picture next to the large speed graph.
 const GRAPH_ART_H: f32 = 216.;
 /// Upper bound for the software-rendered video frame; larger frames cost
@@ -228,6 +242,8 @@ struct Page {
     scroll: UniformListScrollHandle,
     /// Scroll position of the non-grid page bodies.
     body: ScrollHandle,
+    /// Scroll positions of the home page's rows of cards.
+    rows: Vec<ScrollHandle>,
 }
 
 impl Page {
@@ -314,6 +330,8 @@ pub struct AppView {
     dragging: Option<Dragging>,
     /// The current page's body scroll handle, refreshed on every render.
     body_scroll: ScrollHandle,
+    /// The scroll bar whose thumb is being dragged.
+    scroll_grab: ScrollGrab,
     focus: FocusHandle,
     show_video: bool,
     /// The player's own view of the video, where it draws that itself.
@@ -513,6 +531,132 @@ fn poster(item: &Item, client: &Client, width: f32, height: f32, cx: &mut App) -
                 .bg(rgb(ACCENT)),
         )
     })
+}
+
+/// Which scroll bar the pointer drags, and how far past the thumb's start
+/// it holds it. The page's own bar is 0; the rows of the home page follow.
+type ScrollGrab = Rc<Cell<Option<(usize, Pixels)>>>;
+
+/// A scroll bar for what `handle` scrolls along `axis`, filling the strip
+/// that the caller places it in. It shows nothing while the content fits.
+/// The thumb can be dragged; a press beside it brings it there.
+fn scroll_bar(
+    key: usize,
+    axis: Axis,
+    handle: ScrollHandle,
+    grab: ScrollGrab,
+) -> impl IntoElement + Styled {
+    canvas(
+        move |bounds, window, _| {
+            // Read here and not while rendering: the content has been laid
+            // out by now, so these are this frame's sizes.
+            let max = handle.max_offset().along(axis);
+            if max <= px(0.) || bounds.size.along(axis) <= px(0.) {
+                if grab.get().is_some_and(|(held, _)| held == key) {
+                    grab.set(None);
+                }
+                return None;
+            }
+            let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+            Some((handle, grab, max, hitbox))
+        },
+        move |bounds, state, window, _| {
+            let Some((handle, grab, max, hitbox)) = state else {
+                return;
+            };
+            let held = move |grab: &ScrollGrab| {
+                grab.get()
+                    .and_then(|(bar, held)| (bar == key).then_some(held))
+            };
+            // The strip may be longer than what scrolls: the page's bar
+            // runs past the title row as well.
+            let strip = bounds.size.along(axis);
+            let view = handle.bounds().size.along(axis);
+            let length = (strip * (view / (view + max))).max(px(SCROLL_THUMB_MIN).min(strip));
+            let travel = strip - length;
+            let origin = bounds.origin.along(axis);
+            let start = origin + travel * (-handle.offset().along(axis) / max).clamp(0., 1.);
+            let hovered = hitbox.is_hovered(window);
+            let shade = match (held(&grab).is_some(), hovered) {
+                (true, _) => 2,
+                (false, true) => 1,
+                (false, false) => 0,
+            };
+            let across = axis.invert();
+            let inset = (bounds.size.along(across) - px(SCROLL_THUMB_W)) / 2.;
+            let thumb = Bounds::new(
+                bounds
+                    .origin
+                    .apply_along(axis, |_| start)
+                    .apply_along(across, |edge| edge + inset),
+                size(px(SCROLL_THUMB_W), px(SCROLL_THUMB_W)).apply_along(axis, |_| length),
+            );
+            window.paint_quad(
+                fill(thumb, rgb(SCROLL_THUMB[shade])).corner_radii(px(SCROLL_THUMB_W / 2.)),
+            );
+
+            // Puts the thumb's start where the pointer holds it.
+            let follow = {
+                let (handle, grab) = (handle.clone(), grab.clone());
+                move |at: Pixels, window: &mut Window| {
+                    let (Some(held), true) = (held(&grab), travel > px(0.)) else {
+                        return;
+                    };
+                    let fraction = ((at - held - origin) / travel).clamp(0., 1.);
+                    handle.set_offset(handle.offset().apply_along(axis, |_| -(max * fraction)));
+                    window.refresh();
+                }
+            };
+            window.on_mouse_event({
+                let (grab, follow, hitbox) = (grab.clone(), follow.clone(), hitbox.clone());
+                move |event: &MouseDownEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Bubble
+                        || event.button != MouseButton::Left
+                        || !hitbox.is_hovered(window)
+                    {
+                        return;
+                    }
+                    let at = event.position.along(axis);
+                    // Beside the thumb, the press takes it by its middle.
+                    let held = if at >= start && at < start + length {
+                        at - start
+                    } else {
+                        length / 2.
+                    };
+                    grab.set(Some((key, held)));
+                    follow(at, window);
+                    cx.stop_propagation();
+                }
+            });
+            window.on_mouse_event({
+                let grab = grab.clone();
+                move |event: &MouseMoveEvent, phase, window, _| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    if held(&grab).is_none() {
+                        // For the thumb to light up under the pointer.
+                        if hitbox.is_hovered(window) != hovered {
+                            window.refresh();
+                        }
+                    } else if event.pressed_button == Some(MouseButton::Left) {
+                        follow(event.position.along(axis), window);
+                    } else {
+                        // The release happened where the window did not see it.
+                        grab.set(None);
+                        window.refresh();
+                    }
+                }
+            });
+            window.on_mouse_event(move |_: &MouseUpEvent, phase, window, _| {
+                if phase == DispatchPhase::Capture && held(&grab).is_some() {
+                    grab.set(None);
+                    window.refresh();
+                }
+            });
+        },
+    )
+    .absolute()
 }
 
 /// The box that a menu's entries go in. Long menus scroll inside it
@@ -982,6 +1126,7 @@ impl AppView {
             menu_closed: None,
             dragging: None,
             body_scroll: ScrollHandle::new(),
+            scroll_grab: Rc::default(),
             focus: cx.focus_handle(),
             show_video: false,
             video_view,
@@ -1336,6 +1481,7 @@ impl AppView {
             error: None,
             scroll: UniformListScrollHandle::new(),
             body: ScrollHandle::new(),
+            rows: Vec::new(),
         });
         self.next_page
     }
@@ -2964,10 +3110,12 @@ impl AppView {
     }
 
     fn render_home(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let (Some(page), Some(client)) = (self.pages.last(), self.client.clone()) else {
+        let (Some(page), Some(client)) = (self.pages.last_mut(), self.client.clone()) else {
             return div().into_any_element();
         };
         let sections = page.content.sections.clone();
+        page.rows.resize_with(sections.len(), ScrollHandle::new);
+        let rows = page.rows.clone();
         let mut column = div()
             .id("home")
             .size_full()
@@ -2978,9 +3126,21 @@ impl AppView {
             .track_scroll(&self.body_scroll)
             .flex()
             .flex_col()
-            .gap_5();
-        for (index, (title, items)) in sections.iter().enumerate() {
+            .gap(px(HOME_GAP))
+            // Room for the last row's scroll bar.
+            .pb(px(HOME_GAP));
+        for (index, ((title, items), scroll)) in sections.iter().zip(rows).enumerate() {
             let square = items.iter().all(|i| i.is_square());
+            let bar = scroll_bar(
+                index + 1,
+                Axis::Horizontal,
+                scroll.clone(),
+                self.scroll_grab.clone(),
+            )
+            .left_0()
+            .right_0()
+            .bottom(px(-(HOME_GAP + SCROLL_BAR_W) / 2.))
+            .h(px(SCROLL_BAR_W));
             column = column.child(
                 div()
                     .flex()
@@ -2989,14 +3149,22 @@ impl AppView {
                     .child(div().text_lg().child(title.clone()))
                     .child(
                         div()
-                            .id(("home-row", index))
-                            .flex()
-                            .gap(px(CARD_GAP))
-                            .overflow_x_scroll()
-                            // Without this gpui turns a vertical wheel into a
-                            // sideways scroll of the row under the cursor.
-                            .restrict_scroll_to_axis()
-                            .children(items.iter().map(|item| card(item, &client, square, cx))),
+                            .relative()
+                            .child(
+                                div()
+                                    .id(("home-row", index))
+                                    .flex()
+                                    .gap(px(CARD_GAP))
+                                    .overflow_x_scroll()
+                                    // Without this gpui turns a vertical wheel into a
+                                    // sideways scroll of the row under the cursor.
+                                    .restrict_scroll_to_axis()
+                                    .track_scroll(&scroll)
+                                    .children(
+                                        items.iter().map(|item| card(item, &client, square, cx)),
+                                    ),
+                            )
+                            .child(bar),
                     ),
             );
         }
@@ -4630,12 +4798,28 @@ impl AppView {
             self.pages.last().map(|p| &p.kind),
             Some(Kind::Home | Kind::Grid)
         );
+        let bar = self.pages.last().map(|page| {
+            let handle = if page.kind == Kind::Grid {
+                page.scroll.0.borrow().base_handle.clone()
+            } else {
+                page.body.clone()
+            };
+            // As far from the view's top and bottom as the thumb is from
+            // its side.
+            let edge = (PAGE_PAD - SCROLL_THUMB_W) / 2.;
+            scroll_bar(0, Axis::Vertical, handle, self.scroll_grab.clone())
+                .top(px(edge))
+                .bottom(px(edge))
+                .right(px((PAGE_PAD - SCROLL_BAR_W) / 2.))
+                .w(px(SCROLL_BAR_W))
+        });
         let player_error = self.player.read(cx).error.clone();
 
         let content = div()
             .flex_1()
             .min_w(px(0.))
             .h_full()
+            .relative()
             .on_scroll(cx.listener(Self::scroll_outside_body))
             .flex()
             .flex_col()
@@ -4712,7 +4896,10 @@ impl AppView {
             .when(is_list && !loading && count == 0, |content| {
                 content.child(div().text_color(rgb(MUTED)).child("Nothing here."))
             })
-            .child(div().flex_1().min_h(px(0.)).child(body));
+            .child(div().flex_1().min_h(px(0.)).child(body))
+            // Last, so that the page is laid out when the bar reads its
+            // size. It spans the whole height, the title row included.
+            .children(bar);
 
         div()
             .size_full()
