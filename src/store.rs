@@ -5,7 +5,7 @@
 //! redb keeps keys sorted, so "all episodes of a series, in order" is a
 //! range scan over an index table whose keys are built for that order.
 
-use crate::api::Item;
+use crate::api::{Item, UserData};
 use crate::config::data_dir;
 use redb::{
     Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
@@ -515,8 +515,9 @@ pub fn cache_put(key: &str, value: &str) {
 
 /// Changes a saved item in place, e.g. its watch state. Its place in
 /// listings and its index entries are untouched, so `change` must not
-/// alter ids or episode numbers.
-pub fn update_item(item_id: &str, change: impl FnOnce(&mut Item)) {
+/// alter ids or episode numbers. A download keeps a copy of its item,
+/// which may be the only one there is; that copy is changed as well.
+pub fn update_item(item_id: &str, change: impl Fn(&mut Item)) {
     write(|txn| {
         let mut items = txn.open_table(ITEMS)?;
         let stored: Option<Stored> = items
@@ -528,8 +529,34 @@ pub fn update_item(item_id: &str, change: impl FnOnce(&mut Item)) {
                 items.insert(item_id, json.as_str())?;
             }
         }
+        let mut downloads = txn.open_table(DOWNLOADS)?;
+        let download: Option<Download> = downloads
+            .get(item_id)?
+            .and_then(|value| serde_json::from_str(value.value()).ok());
+        if let Some(mut download) = download
+            && let Ok(mut item) = serde_json::from_str::<Item>(&download.item)
+        {
+            change(&mut item);
+            if let Ok(json) = serde_json::to_string(&item) {
+                download.item = json;
+            }
+            if let Ok(json) = serde_json::to_string(&download) {
+                downloads.insert(item_id, json.as_str())?;
+            }
+        }
         Ok(())
     });
+}
+
+/// The watch state last known for an item: that of the saved library,
+/// which the server's answers keep fresh, or else that of its download.
+pub fn watch_state(item_id: &str) -> Option<UserData> {
+    item(item_id)
+        .or_else(|| {
+            let download: Download = serde_json::from_str(&get(DOWNLOADS, item_id)?).ok()?;
+            serde_json::from_str(&download.item).ok()
+        })?
+        .user_data
 }
 
 /// Watch state of one item that the server has not been told yet.
@@ -727,6 +754,19 @@ mod tests {
                 .map(|d| d.playback_position_ticks),
             Some(1234)
         );
+        // A download's own copy of the item follows, also when the
+        // library has none.
+        for id in ["m1", "gone"] {
+            let json = serde_json::to_string(&item(id, "Movie", "Saved")).unwrap();
+            put_download(id, &json, "/nowhere", &[]);
+            update_item(id, |item| item.set_progress(600.0, 6000.0));
+            let state = watch_state(id).unwrap();
+            assert_eq!(state.playback_position_ticks, 6_000_000_000);
+            let saved: Item = serde_json::from_str(&downloads().pop().unwrap().0).unwrap();
+            assert_eq!(saved.user_data, Some(state));
+            delete_download(id);
+        }
+        assert_eq!(watch_state("gone"), None);
         pending_position("m1", 10.0);
         pending_position("m1", 42.5);
         let queued = |seconds, played| vec![("m1".to_string(), Pending { seconds, played })];
