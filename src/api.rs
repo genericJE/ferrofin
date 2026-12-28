@@ -194,6 +194,22 @@ pub struct Details {
     pub production_locations: Vec<String>,
     /// The item on other sites, such as IMDb.
     pub external_urls: Vec<WebLink>,
+    pub chapters: Vec<Chapter>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct Chapter {
+    pub name: Option<String>,
+    pub start_position_ticks: i64,
+    /// Only if the server was told to make pictures of chapters.
+    pub image_tag: Option<String>,
+}
+
+impl Chapter {
+    pub fn start_secs(&self) -> f64 {
+        self.start_position_ticks as f64 / TICKS_PER_SECOND
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -514,7 +530,8 @@ pub struct Client {
 const FIELDS: &str =
     "Overview,PrimaryImageAspectRatio,ChildCount,Genres,DateCreated,DateLastMediaAdded";
 /// What `Details` needs on top.
-const DETAIL_FIELDS: &str = "Taglines,Studios,Tags,People,ProductionLocations,ExternalUrls";
+const DETAIL_FIELDS: &str =
+    "Taglines,Studios,Tags,People,ProductionLocations,ExternalUrls,Chapters";
 
 /// Set when a request could not reach the server at all, cleared by the
 /// next one that does. While set, requests fail at once instead of each
@@ -927,6 +944,14 @@ impl Client {
             "{}/Items/{}/Images/Logo?maxWidth=640&quality=90&tag={tag}",
             self.base, item.id
         ))
+    }
+
+    /// URL of the picture of an item's chapter number `index`.
+    pub fn chapter_url(&self, item_id: &str, index: usize, tag: &str) -> String {
+        format!(
+            "{}/Items/{item_id}/Images/Chapter/{index}?maxWidth=480&quality=80&tag={tag}",
+            self.base
+        )
     }
 
     /// The tracks inside an item's media file.

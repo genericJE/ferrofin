@@ -32,6 +32,21 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let first = items.get(index).filter(|_| resume);
+        let start = first.map_or(0.0, |first| first.resume_secs());
+        self.play_from(items, index, start, window, cx)
+    }
+
+    /// Plays a list from the item at `index` on, and that one from `start`
+    /// seconds on.
+    pub(super) fn play_from(
+        &mut self,
+        items: Vec<Item>,
+        index: usize,
+        start: f64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (Some(client), Some(first)) = (self.client.clone(), items.get(index).cloned()) else {
             return;
         };
@@ -44,7 +59,6 @@ impl AppView {
                 item,
             })
             .collect();
-        let start = if resume { first.resume_secs() } else { 0.0 };
         self.player
             .update(cx, |player, cx| player.play(queue, index, start, cx));
         // Playback may have been refused, e.g. offline without a download.

@@ -550,6 +550,7 @@ impl AppView {
         };
         let details = page.content.details.clone();
         let (queue, index) = self.with_following(&item);
+        let chapters = self.render_chapters(&item, &details.chapters, &queue, index, cx);
         let resume = item.resume_secs();
         let mut actions = div().flex().items_center().gap_2().pt_2();
         if resume > 10.0 {
@@ -587,6 +588,7 @@ impl AppView {
             .gap_3()
             .child(self.render_header(&item, &details, &client, cx))
             .child(actions)
+            .children(chapters)
             .children(self.render_cast(&details.people, cx))
             .into_any_element()
     }

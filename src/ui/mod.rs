@@ -2,6 +2,7 @@
 //! the frame drawn around them. The pages themselves are in the modules below,
 //! each with the methods of `AppView` that belong to it.
 
+mod chapters;
 mod detail;
 mod download_list;
 mod grid;

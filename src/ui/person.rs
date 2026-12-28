@@ -3,7 +3,7 @@
 
 use super::detail::in_full;
 use super::widgets::{ROW_GAP, card, card_with, row_title};
-use super::{AppView, CARD_GAP, CARD_W, Content, Kind, Sections};
+use super::{AppView, CARD_W, Content, Kind, Sections};
 use crate::api::{Client, Details, Item, Person, Query, Unreachable};
 use crate::library::Loaded;
 use crate::text::{date, tr, tr_with};
@@ -128,16 +128,13 @@ impl AppView {
         if people.is_empty() {
             return None;
         }
-        // Some films credit hundreds. Pictures are fetched only for those
-        // in view and as many again.
-        let passed = f32::from(-self.row_scroll(CAST_ROW).offset().x) / (CARD_W + CARD_GAP);
-        let near = passed.max(0.) as usize + 2 * self.cols;
+        let near = self.cards_near(CAST_ROW, CARD_W);
         let cards = people
             .into_iter()
             .enumerate()
             .map(|(index, (person, part))| {
                 let mut item = person.item();
-                if index > near {
+                if index >= near {
                     item.image_tags.clear();
                 }
                 card_with(&item, part, &client, false, cx)

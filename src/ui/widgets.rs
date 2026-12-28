@@ -605,6 +605,15 @@ impl AppView {
         page.rows[index].clone()
     }
 
+    /// How many of a row's cards, each `width` wide, to fetch pictures for
+    /// when there may be hundreds: those up to the ones in view and as many
+    /// again.
+    pub(super) fn cards_near(&mut self, index: usize, width: f32) -> usize {
+        let scrolled = f32::from(-self.row_scroll(index).offset().x).max(0.);
+        let page = self.cols as f32 * (CARD_W + CARD_GAP);
+        ((scrolled + 2. * page) / (width + CARD_GAP)).ceil() as usize
+    }
+
     /// A row of cards that scrolls sideways, under its title. `index` tells
     /// it from the page's other rows. Its scroll bar lies below it, in the
     /// gap of `ROW_GAP` that the page has to leave.
