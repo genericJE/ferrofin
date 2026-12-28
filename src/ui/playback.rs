@@ -1,0 +1,634 @@
+//! Starting playback, the video player with its controls, and the bar for what
+//! is playing.
+
+use super::widgets::{button, icon_button, poster, symbol_button};
+use super::{ACCENT, AppView, HOVER, MENU_REOPEN_GUARD, MUTED, PANEL, TEXT};
+use crate::api::Item;
+use crate::assets;
+use crate::player::{Player, Track};
+use crate::tooltip::Tip;
+use gpui::{
+    AnyElement, ClickEvent, Context, Div, KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit,
+    SharedString, Stateful, Window, div, img, prelude::*, px, relative, rgb, rgba,
+};
+use std::time::{Duration, Instant};
+
+const SEEK_PAD: f32 = 16.;
+/// Distance of the track menu from the window's bottom edge, clearing
+/// the video controls.
+const TRACK_MENU_BOTTOM: f32 = 84.;
+/// Upper bound for the software-rendered video frame; larger frames cost
+/// CPU time for scaling and upload without looking much better.
+const MAX_VIDEO: (f32, f32) = (1920., 1200.);
+
+impl AppView {
+    pub(super) fn play(
+        &mut self,
+        items: Vec<Item>,
+        index: usize,
+        resume: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(client), Some(first)) = (self.client.clone(), items.get(index).cloned()) else {
+            return;
+        };
+        // The player swaps in the downloaded file, if there is one, when
+        // each track starts.
+        let queue: Vec<Track> = items
+            .into_iter()
+            .map(|item| Track {
+                stream: client.stream_url(&item),
+                item,
+            })
+            .collect();
+        let start = if resume { first.resume_secs() } else { 0.0 };
+        self.player
+            .update(cx, |player, cx| player.play(queue, index, start, cx));
+        // Playback may have been refused, e.g. offline without a download.
+        if first.is_video() && self.player.read(cx).active {
+            self.show_video(window, cx);
+        }
+    }
+
+    pub(super) fn show_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_video = true;
+        self.controls_until = Instant::now() + Duration::from_secs(3);
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    pub(super) fn close_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.track_menu = None;
+        if window.is_fullscreen() {
+            window.toggle_fullscreen();
+        }
+        self.show_video = false;
+        self.player.update(cx, |player, cx| player.stop(cx));
+        cx.notify();
+    }
+
+    pub(super) fn change_volume(&mut self, delta: f64, cx: &mut Context<Self>) {
+        let volume = self.player.update(cx, |player, cx| {
+            player.set_volume(player.volume + delta, cx);
+            player.volume
+        });
+        self.config.volume = Some(volume);
+        self.config.save_volume();
+        self.osd = Some((
+            format!("Volume {volume:.0}%"),
+            Instant::now() + Duration::from_secs(2),
+        ));
+    }
+
+    fn cycle(&mut self, kind: &'static str, cx: &mut Context<Self>) {
+        let label = self.player.update(cx, |player, _| player.cycle_track(kind));
+        let name = if kind == "sub" { "Subtitles" } else { "Audio" };
+        self.osd = Some((
+            format!("{name}: {label}"),
+            Instant::now() + Duration::from_secs(2),
+        ));
+        cx.notify();
+    }
+
+    fn video_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.controls_until = Instant::now() + Duration::from_secs(3);
+        let player = self.player.clone();
+        match event.keystroke.key.as_str() {
+            "space" => player.update(cx, |p, cx| p.toggle_pause(cx)),
+            "left" => player.update(cx, |p, cx| p.seek_by(-10.0, cx)),
+            "right" => player.update(cx, |p, cx| p.seek_by(30.0, cx)),
+            "up" => self.change_volume(5.0, cx),
+            "down" => self.change_volume(-5.0, cx),
+            "f" => window.toggle_fullscreen(),
+            "s" => self.cycle("sub", cx),
+            "a" => self.cycle("audio", cx),
+            "escape" if self.track_menu.is_some() => self.track_menu = None,
+            "escape" if window.is_fullscreen() => window.toggle_fullscreen(),
+            "escape" => self.close_video(window, cx),
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    fn seek_click(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let width = f32::from(window.viewport_size().width);
+        let x = f32::from(event.position.x);
+        let fraction = ((x - SEEK_PAD) / (width - 2. * SEEK_PAD)).clamp(0., 1.) as f64;
+        self.player.update(cx, |player, cx| {
+            player.seek_to(fraction * player.duration, cx)
+        });
+    }
+
+    fn seek_bar(&self, position: f64, duration: f64, cx: &mut Context<Self>) -> impl IntoElement {
+        let fraction = if duration > 0.0 {
+            (position / duration).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        div()
+            .id("seek")
+            .w_full()
+            .h(px(14.))
+            .px(px(SEEK_PAD))
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::seek_click))
+            .child(
+                div()
+                    .w_full()
+                    .h(px(4.))
+                    .rounded_full()
+                    .bg(rgba(0xffffff30))
+                    .child(
+                        div()
+                            .h_full()
+                            .rounded_full()
+                            .w(relative(fraction))
+                            .bg(rgb(ACCENT)),
+                    ),
+            )
+    }
+
+    pub(super) fn render_now_playing(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let player = self.player.read(cx);
+        let client = self.client.clone()?;
+        let track = player.current()?.clone();
+        let (position, duration, paused, video, local) = (
+            player.position,
+            player.duration,
+            player.paused,
+            player.is_video(),
+            player.local,
+        );
+        let handle = self.player.clone();
+        let control = move |button: Stateful<Div>,
+                            tip: &'static str,
+                            action: fn(&mut Player, &mut Context<Player>)| {
+            let handle = handle.clone();
+            button
+                .tip(tip)
+                .bg(rgb(PANEL))
+                .on_click(move |_, _, cx| handle.update(cx, action))
+        };
+        Some(
+            div()
+                .w_full()
+                .flex_none()
+                .bg(rgb(PANEL))
+                .border_t_1()
+                .border_color(rgb(HOVER))
+                .flex()
+                .flex_col()
+                .child(self.seek_bar(position, duration, cx))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .px_4()
+                        .pb_2()
+                        .child(poster(&track.item, &client, 44., 44., cx))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .child(div().truncate().child(track.item.name.clone()))
+                                .child(div().text_xs().text_color(rgb(MUTED)).truncate().child(
+                                    if local {
+                                        format!("{} · from download", track.item.subtitle())
+                                    } else {
+                                        track.item.subtitle()
+                                    },
+                                )),
+                        )
+                        .child(control(
+                            symbol_button("np-prev", assets::PREVIOUS),
+                            "Previous",
+                            |p, cx| p.skip(-1, cx),
+                        ))
+                        .child(control(
+                            symbol_button(
+                                "np-toggle",
+                                if paused { assets::PLAY } else { assets::PAUSE },
+                            ),
+                            if paused { "Play" } else { "Pause" },
+                            |p, cx| p.toggle_pause(cx),
+                        ))
+                        .child(control(
+                            symbol_button("np-next", assets::NEXT),
+                            "Next",
+                            |p, cx| p.skip(1, cx),
+                        ))
+                        .child(
+                            div()
+                                .w(px(110.))
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child(format!("{} / {}", clock(position), clock(duration))),
+                        )
+                        .child(
+                            button("np-quieter", "−")
+                                .tip("Quieter")
+                                .bg(rgb(PANEL))
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.change_volume(-5.0, cx)),
+                                ),
+                        )
+                        .child(
+                            button("np-louder", "+")
+                                .tip("Louder")
+                                .bg(rgb(PANEL))
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.change_volume(5.0, cx)),
+                                ),
+                        )
+                        .when(video, |bar| {
+                            bar.child(button("np-video", "Show video").on_click(
+                                cx.listener(|this, _, window, cx| this.show_video(window, cx)),
+                            ))
+                        })
+                        .child(control(button("np-stop", "✕"), "Stop", |p, cx| {
+                            p.stop(cx)
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
+    pub(super) fn render_video(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let fullscreen = window.is_fullscreen();
+        let viewport = window.viewport_size();
+        let scale = window.scale_factor();
+        let target = (
+            (f32::from(viewport.width) * scale).min(MAX_VIDEO.0) as u32,
+            (f32::from(viewport.height) * scale).min(MAX_VIDEO.1) as u32,
+        );
+        self.player.update(cx, |player, _| {
+            player.viewport = target;
+            player.fit_video(viewport, scale);
+        });
+
+        let player = self.player.read(cx);
+        let (frame, picture, beneath, buffering, position, duration, paused) = (
+            player.frame.clone(),
+            player.has_picture(),
+            player.beneath_window(),
+            player.buffering,
+            player.position,
+            player.duration,
+            player.paused,
+        );
+        let title = player
+            .current()
+            .map(|t| {
+                let subtitle = t.item.subtitle();
+                let title = if t.item.kind == "Episode" && !subtitle.is_empty() {
+                    format!("{subtitle} · {}", t.item.name)
+                } else {
+                    t.item.name.clone()
+                };
+                if player.local {
+                    format!("{title} · from download")
+                } else {
+                    title
+                }
+            })
+            .unwrap_or_default();
+        let now = Instant::now();
+        // An open track menu keeps the controls on screen.
+        let controls = paused || now < self.controls_until || self.track_menu.is_some();
+        let osd = self
+            .osd
+            .as_ref()
+            .filter(|(_, until)| now < *until)
+            .map(|(text, _)| text.clone());
+
+        let handle = self.player.clone();
+        let control = move |button: Stateful<Div>,
+                            tip: &'static str,
+                            action: fn(&mut Player, &mut Context<Player>)| {
+            let handle = handle.clone();
+            button
+                .tip(tip)
+                .bg(rgba(0xffffff18))
+                .on_click(move |_, _, cx| handle.update(cx, action))
+        };
+
+        let mut root = div()
+            .id("video")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::video_key))
+            .on_mouse_move(cx.listener(|this, _, _, cx| {
+                this.controls_until = Instant::now() + Duration::from_secs(3);
+                cx.notify();
+            }))
+            .size_full()
+            .relative()
+            // The video may lie beneath the window, which then shows it
+            // by having nothing of its own there.
+            .when(!beneath, |root| root.bg(gpui::black()))
+            .text_color(rgb(TEXT));
+        root = match (&self.video_view, frame) {
+            // The view is only shown once the track has a frame, as it
+            // keeps the last one of the track before.
+            (Some(view), _) if picture => root.child(view.clone()).child(
+                // The pointer over such a view is the view's affair, and
+                // nothing behind it hears of it. This lies in front.
+                div()
+                    .id("video-pointer")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .on_mouse_move(cx.listener(|this, _, _, cx| {
+                        this.controls_until = Instant::now() + Duration::from_secs(3);
+                        cx.notify();
+                    })),
+            ),
+            _ if beneath => root,
+            (_, Some(frame)) => root.child(img(frame).size_full().object_fit(ObjectFit::Contain)),
+            _ => root.child(
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(rgb(MUTED))
+                    .child("Loading…"),
+            ),
+        };
+        // Without a picture, "Loading…" says as much.
+        if buffering && picture {
+            root = root.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .px_3()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(rgba(0x000000b0))
+                            .child("Buffering…"),
+                    ),
+            );
+        }
+        if let Some(osd) = osd {
+            root = root.child(
+                div()
+                    .absolute()
+                    .top_16()
+                    .right_6()
+                    .px_3()
+                    .py_1p5()
+                    .rounded_md()
+                    .bg(rgba(0x000000b0))
+                    .child(osd),
+            );
+        }
+        if controls {
+            root = root
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w_full()
+                        .p_4()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .bg(rgba(0x00000090))
+                        .child(
+                            button("video-close", "←")
+                                .tip("Back")
+                                .bg(rgba(0xffffff18))
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.close_video(window, cx)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_lg()
+                                .child(title),
+                        ),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .w_full()
+                        .pt_2()
+                        .pb_3()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .bg(rgba(0x00000090))
+                        .child(self.seek_bar(position, duration, cx))
+                        .child(
+                            div()
+                                .px_4()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(control(
+                                    button("v-back", "−10s"),
+                                    "Back 10 seconds",
+                                    |p, cx| p.seek_by(-10.0, cx),
+                                ))
+                                .child(control(
+                                    symbol_button(
+                                        "v-toggle",
+                                        if paused { assets::PLAY } else { assets::PAUSE },
+                                    ),
+                                    if paused { "Play" } else { "Pause" },
+                                    |p, cx| p.toggle_pause(cx),
+                                ))
+                                .child(control(
+                                    button("v-fwd", "+30s"),
+                                    "Forward 30 seconds",
+                                    |p, cx| p.seek_by(30.0, cx),
+                                ))
+                                .child(control(
+                                    symbol_button("v-next", assets::NEXT),
+                                    "Next",
+                                    |p, cx| p.skip(1, cx),
+                                ))
+                                .child(div().px_2().child(format!(
+                                    "{} / {}",
+                                    clock(position),
+                                    clock(duration)
+                                )))
+                                .child(div().flex_1())
+                                .child(self.track_menu_button("sub", "Subtitles", cx))
+                                .child(self.track_menu_button("audio", "Audio", cx))
+                                .child(
+                                    icon_button(
+                                        "v-full",
+                                        if fullscreen {
+                                            assets::FULLSCREEN_EXIT
+                                        } else {
+                                            assets::FULLSCREEN
+                                        },
+                                        if fullscreen {
+                                            "Leave full screen"
+                                        } else {
+                                            "Full screen"
+                                        },
+                                    )
+                                    .bg(rgba(0xffffff18))
+                                    .on_click(|_, window, _| window.toggle_fullscreen()),
+                                ),
+                        ),
+                );
+        }
+        if let Some(kind) = self.track_menu {
+            root = root.child(self.render_track_menu(kind, cx));
+        }
+        root.into_any_element()
+    }
+
+    /// A button in the video controls that opens the menu of subtitle or
+    /// audio tracks.
+    fn track_menu_button(
+        &self,
+        kind: &'static str,
+        label: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let open = self.track_menu == Some(kind);
+        button(if kind == "sub" { "v-subs" } else { "v-audio" }, label)
+            .bg(if open {
+                rgba(0xffffff38)
+            } else {
+                rgba(0xffffff18)
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                // As with the dropdowns: the press that closed this menu
+                // must not reopen it when its click arrives.
+                let just_closed = this
+                    .menu_closed
+                    .take()
+                    .is_some_and(|(menu, at)| menu == kind && at.elapsed() < MENU_REOPEN_GUARD);
+                this.track_menu = (!just_closed).then_some(kind);
+                // FERROFIN_DEBUG_TRACKS=1 prints what the player knows
+                // about the tracks whenever a menu is opened.
+                if this.track_menu.is_some() && std::env::var_os("FERROFIN_DEBUG_TRACKS").is_some()
+                {
+                    this.player.read(cx).log_tracks(kind);
+                }
+                cx.notify();
+            }))
+    }
+
+    /// The translucent panel listing the tracks of one kind, shown above
+    /// the controls in the bottom right corner of the video.
+    fn render_track_menu(&mut self, kind: &'static str, cx: &mut Context<Self>) -> AnyElement {
+        let tracks = self.player.read(cx).tracks(kind);
+        let none_selected = !tracks.iter().any(|track| track.selected);
+        let title = if kind == "sub" { "Subtitles" } else { "Audio" };
+
+        let option = |id: SharedString, label: String, selected: bool| {
+            div()
+                .id(id)
+                .px_3()
+                .py_1p5()
+                .rounded_md()
+                .flex()
+                .items_center()
+                .gap_3()
+                .cursor_pointer()
+                .hover(|style| style.bg(rgba(0xffffff1c)))
+                .child(div().flex_1().min_w(px(0.)).truncate().child(label))
+                .child(div().w(px(14.)).text_color(rgb(ACCENT)).child(if selected {
+                    "✓"
+                } else {
+                    ""
+                }))
+        };
+        let pick = |track: Option<i64>| {
+            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.track_menu = None;
+                this.player
+                    .update(cx, |player, cx| player.select_track(kind, track, cx));
+                cx.notify();
+            })
+        };
+
+        let mut list = div().flex().flex_col();
+        // Subtitles can be switched off; there is always some audio.
+        if kind == "sub" {
+            list = list.child(
+                option("track-off".into(), "Off".into(), none_selected).on_click(pick(None)),
+            );
+        }
+        for track in tracks {
+            list = list.child(
+                option(
+                    format!("track-{}", track.id).into(),
+                    track.label,
+                    track.selected,
+                )
+                .on_click(pick(Some(track.id))),
+            );
+        }
+
+        div()
+            .id("track-menu")
+            .absolute()
+            .right(px(SEEK_PAD))
+            .bottom(px(TRACK_MENU_BOTTOM))
+            .w(px(280.))
+            .max_h(px(360.))
+            .overflow_y_scroll()
+            .restrict_scroll_to_axis()
+            .p_1()
+            .rounded_lg()
+            // Dark but see-through, so the picture stays visible behind.
+            .bg(rgba(0x0f1115c8))
+            .border_1()
+            .border_color(rgba(0xffffff26))
+            .shadow_lg()
+            .text_color(rgb(TEXT))
+            .occlude()
+            .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
+                this.track_menu = None;
+                this.menu_closed = Some((kind, Instant::now()));
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .px_3()
+                    .py_1p5()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(title),
+            )
+            .child(list)
+            .into_any_element()
+    }
+}
+
+pub(super) fn clock(seconds: f64) -> String {
+    let total = seconds.max(0.0) as u64;
+    let (h, m, s) = (total / 3600, total / 60 % 60, total % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}

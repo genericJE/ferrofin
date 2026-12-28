@@ -1,0 +1,652 @@
+//! The pages about one item: a film or an episode, a show, a season, an album.
+
+use super::playback::clock;
+use super::widgets::{
+    action_button, art_width, episode_label, lead_cell, list_row, play_art, poster, row_art,
+    runtime_cell, watched_badge, watched_tip,
+};
+use super::{ACCENT, AppView, CARD_GAP, CARD_W, Content, Kind, MUTED};
+use crate::api::{Client, Item};
+use crate::assets;
+use crate::downloads::State;
+use crate::library::{self, Loaded};
+use crate::tooltip::Tip;
+use gpui::{
+    AnyElement, App, ClickEvent, Context, Div, SharedString, Window, div, prelude::*, px, rgb,
+};
+
+/// How much of a season, a show or an album is downloaded.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Saved {
+    /// Files on disk.
+    saved: usize,
+    /// Running or queued.
+    waiting: usize,
+    total: usize,
+}
+
+impl Saved {
+    /// "2 of 6".
+    fn label(&self) -> String {
+        format!("{} of {}", self.saved, self.total)
+    }
+}
+
+impl AppView {
+    pub(super) fn open_item(&mut self, item: &Item, window: &mut Window, cx: &mut Context<Self>) {
+        let target = item.clone();
+        match item.kind.as_str() {
+            "Series" => {
+                let id = self.page(cx, Kind::Series, &item.name, Some(target.clone()));
+                let series_id = target.id.clone();
+                self.load(
+                    id,
+                    format!("series:{}", target.id),
+                    cx,
+                    move || {
+                        let content = Content {
+                            seasons: library::saved_seasons(&series_id)?,
+                            items: library::saved_episodes(&series_id, None)?,
+                            ..Content::default()
+                        };
+                        Some((None, content))
+                    },
+                    move |client| {
+                        let seasons = library::seasons(&client, &target.id)?;
+                        // Every episode: for the counts beside the seasons
+                        // and for playing the show from here.
+                        let episodes = library::episodes(&client, &target.id, None)?;
+                        let content = Content {
+                            seasons: seasons.data,
+                            items: episodes.data,
+                            ..Content::default()
+                        };
+                        Ok(Loaded {
+                            offline: seasons.offline || episodes.offline,
+                            data: (full_item(&client, &target), content),
+                        })
+                    },
+                );
+            }
+            "Season" => {
+                let id = self.page(cx, Kind::Season, &item.name, Some(target.clone()));
+                let season_id = target.id.clone();
+                let series_id = target.series_id.clone().unwrap_or_default();
+                let saved_in = series_id.clone();
+                self.load(
+                    id,
+                    format!("season:{}", target.id),
+                    cx,
+                    move || {
+                        let episodes = library::saved_episodes(&saved_in, Some(&season_id))?;
+                        Some((None, Content::of_items(episodes)))
+                    },
+                    move |client| {
+                        let episodes = library::episodes(&client, &series_id, Some(&target.id))?;
+                        Ok(episodes.map(|episodes| {
+                            let season = full_item(&client, &target);
+                            (season, Content::of_items(episodes))
+                        }))
+                    },
+                );
+            }
+            "MusicAlbum" => {
+                let id = self.page(cx, Kind::Album, &item.name, Some(target.clone()));
+                let album_id = target.id.clone();
+                self.load(
+                    id,
+                    format!("album:{}", target.id),
+                    cx,
+                    move || Some((None, Content::of_items(library::saved_album(&album_id)?))),
+                    move |client| {
+                        let tracks = library::album_tracks(&client, &target.id)?;
+                        Ok(tracks.map(|tracks| (None, Content::of_items(tracks))))
+                    },
+                );
+            }
+            "MusicArtist" => {
+                let id = self.page(cx, Kind::Grid, &item.name, Some(target.clone()));
+                self.load(
+                    id,
+                    format!("artist:{}", target.id),
+                    cx,
+                    || None,
+                    move |client| {
+                        let albums = client.artist_albums(&target.id)?;
+                        Ok(Loaded {
+                            data: (None, Content::of_items(albums)),
+                            offline: false,
+                        })
+                    },
+                );
+            }
+            "Audio" => self.play(vec![target], 0, false, window, cx),
+            _ if item.is_video() => {
+                self.page(cx, Kind::Detail, &item.name, Some(target));
+            }
+            _ => self.open_library(item, false, cx),
+        }
+        cx.notify();
+    }
+
+    /// How much of a set of episodes or tracks is downloaded.
+    pub(super) fn saved<'a>(&self, items: impl Iterator<Item = &'a Item>, cx: &App) -> Saved {
+        let downloads = self.downloads.read(cx);
+        let mut have = Saved::default();
+        for item in items {
+            have.total += 1;
+            match downloads.get(&item.id).map(|download| &download.state) {
+                Some(State::Done) => have.saved += 1,
+                Some(State::Active | State::Queued) => have.waiting += 1,
+                _ => {}
+            }
+        }
+        have
+    }
+
+    /// Goes up from an episode to its season, or from either to the show.
+    /// If that page is already open further down, returns to it instead
+    /// of opening it a second time.
+    fn open_parent(&mut self, parent: &Item, window: &mut Window, cx: &mut Context<Self>) {
+        let open = self.pages.iter().rposition(|page| {
+            matches!(page.kind, Kind::Series | Kind::Season)
+                && page.item.as_ref().is_some_and(|item| item.id == parent.id)
+        });
+        match open {
+            Some(index) => {
+                self.clear_player_error(cx);
+                self.pages.truncate(index + 1);
+                cx.notify();
+            }
+            None => self.open_item(parent, window, cx),
+        }
+    }
+
+    /// The path above an episode or a season, as links: the show, then for
+    /// an episode its season. `quiet` links only stand out when pointed at.
+    fn render_parents(&self, item: &Item, quiet: bool, cx: &mut Context<Self>) -> Option<Div> {
+        let (series, season) = parents(item);
+        let series = series?;
+        let link = |id: &'static str, parent: Item, cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .cursor_pointer()
+                .text_color(rgb(if quiet { MUTED } else { ACCENT }))
+                .hover(move |style| style.text_color(rgb(if quiet { ACCENT } else { 0x5cc8f0 })))
+                .child(parent.name.clone())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    // Not also a click on the row it may be in.
+                    cx.stop_propagation();
+                    this.open_parent(&parent, window, cx)
+                }))
+        };
+        let separator = || div().flex_none().text_color(rgb(MUTED)).child("›");
+        let mut path = div().flex().items_center().gap_2().child(
+            // The one to be cut short when there is little room.
+            link("parent-series", series, cx).min_w(px(0.)).truncate(),
+        );
+        if let Some(season) = season {
+            path = path
+                .child(separator())
+                .child(link("parent-season", season, cx).flex_none());
+        }
+        if let Some(episode) = episode_label(item) {
+            path = path
+                .child(separator())
+                .child(div().flex_none().text_color(rgb(MUTED)).child(episode));
+        }
+        Some(path)
+    }
+
+    /// An item's name, which opens its page, with links to what it belongs
+    /// to below. Tracks have no page, so theirs is only text.
+    pub(super) fn linked_name(&self, item: &Item, cx: &mut Context<Self>) -> (Div, Div) {
+        let target = item.clone();
+        let name = div()
+            .id("name")
+            .min_w(px(0.))
+            .truncate()
+            .child(item.name.clone())
+            .when(item.is_video(), |name| {
+                name.cursor_pointer()
+                    .hover(|style| style.text_color(rgb(ACCENT)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        // The library's copy knows what was watched since.
+                        let saved = library::saved_item(&target.id);
+                        this.open_item(saved.as_ref().unwrap_or(&target), window, cx)
+                    }))
+            });
+        let below = self.render_parents(item, true, cx).unwrap_or_else(|| {
+            div()
+                .text_color(rgb(MUTED))
+                .truncate()
+                .child(item.subtitle())
+        });
+        // In a row of its own, so that only the text itself is the link.
+        (div().flex().child(name), below)
+    }
+
+    /// What to play for an item opened from a list: the whole list, from
+    /// that item on. Otherwise just the item.
+    fn with_following(&self, item: &Item) -> (Vec<Item>, usize) {
+        let list = self.pages.iter().rev().nth(1);
+        let list = list.filter(|page| matches!(page.kind, Kind::Season | Kind::Series));
+        list.and_then(|page| {
+            let items = &page.content.items;
+            let index = items.iter().position(|other| other.id == item.id)?;
+            Some((items.clone(), index))
+        })
+        .unwrap_or_else(|| (vec![item.clone()], 0))
+    }
+
+    fn render_header(&self, item: &Item, client: &Client, cx: &mut Context<Self>) -> Div {
+        let height = if item.kind == "Episode" || item.is_square() {
+            180.
+        } else {
+            270.
+        };
+        let width = art_width(item, height);
+        let mut facts = Vec::new();
+        if let Some(year) = item.production_year {
+            facts.push(year.to_string());
+        }
+        if let Some(runtime) = item.runtime_secs() {
+            facts.push(format!("{} min", (runtime / 60.0).round()));
+        }
+        if let Some(rating) = &item.official_rating {
+            facts.push(rating.clone());
+        }
+        if let Some(rating) = item.community_rating {
+            facts.push(format!("★ {rating:.1}"));
+        }
+        // Episodes and seasons show where they belong as links instead.
+        let parents = self.render_parents(item, false, cx);
+        let subtitle = match item.kind.as_str() {
+            "Episode" | "MusicAlbum" if parents.is_none() => item.subtitle(),
+            _ => String::new(),
+        };
+        div()
+            .flex()
+            .gap_5()
+            .child(
+                poster(item, client, width, height, cx)
+                    // Always visible here: there is no card to hover.
+                    .children(watched_badge(item, None, cx)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(div().text_2xl().child(item.name.clone()))
+                    .children(parents)
+                    .when(!subtitle.is_empty(), |d| {
+                        d.child(div().text_color(rgb(MUTED)).child(subtitle))
+                    })
+                    .child(div().text_color(rgb(MUTED)).child(facts.join("  ·  ")))
+                    .when_some(item.overview.clone(), |d, overview| {
+                        d.child(div().max_w(px(720.)).line_clamp(8).child(overview))
+                    }),
+            )
+    }
+
+    pub(super) fn render_detail(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let (Some(item), Some(client)) = (
+            self.pages.last().and_then(|p| p.item.clone()),
+            self.client.clone(),
+        ) else {
+            return div().into_any_element();
+        };
+        let (queue, index) = self.with_following(&item);
+        let resume = item.resume_secs();
+        let mut actions = div().flex().items_center().gap_2().pt_2();
+        if resume > 10.0 {
+            let (queue, index) = (queue.clone(), index);
+            actions = actions.child(
+                action_button(
+                    "resume",
+                    assets::PLAY,
+                    format!("Resume from {}", clock(resume)),
+                    true,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.play(queue.clone(), index, true, window, cx)
+                })),
+            );
+        }
+        let play = if resume > 10.0 {
+            action_button("play", assets::PLAY, "Play from start", false)
+        } else {
+            action_button("play", assets::PLAY, "Play", true)
+        };
+        actions = actions
+            .child(play.on_click(cx.listener(move |this, _, window, cx| {
+                this.play(queue.clone(), index, false, window, cx)
+            })))
+            .child(self.download_controls(&item, cx));
+        div()
+            .id("detail")
+            .size_full()
+            .overflow_y_scroll()
+            .restrict_scroll_to_axis()
+            .track_scroll(&self.body_scroll)
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(self.render_header(&item, &client, cx))
+            .child(actions)
+            .into_any_element()
+    }
+
+    /// Series and album pages: a header plus a list of episodes or tracks.
+    pub(super) fn render_children(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(client) = self.client.clone() else {
+            return div().into_any_element();
+        };
+        let Some(page) = self.pages.last() else {
+            return div().into_any_element();
+        };
+        let Some(item) = page.item.clone() else {
+            return div().into_any_element();
+        };
+        let (items, seasons) = (page.content.items.clone(), page.content.seasons.clone());
+        let is_series = page.kind == Kind::Series;
+        let is_season = page.kind == Kind::Season;
+
+        let all = items.clone();
+        // A show plays on from its first episode not yet watched.
+        let start = if is_series {
+            all.iter().position(|e| !e.played()).unwrap_or(0)
+        } else {
+            0
+        };
+        // One download button per level: the page's own item, whole. It
+        // is there while it would still fetch something.
+        let have = self.saved(items.iter(), cx);
+        let begun = have.saved + have.waiting > 0;
+        let download = (!begun || have.saved + have.waiting < have.total).then(|| {
+            let what = if begun {
+                "the rest"
+            } else if is_series {
+                "series"
+            } else if is_season {
+                "season"
+            } else {
+                "album"
+            };
+            let whole = item.clone();
+            let label = format!("Download {what}");
+            action_button("download-all", assets::DOWNLOAD, label, false).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.downloads
+                        .update(cx, |downloads, cx| downloads.enqueue(&whole, cx))
+                },
+            ))
+        });
+        let status = if have.waiting > 0 {
+            Some(format!("Downloading  ·  {} saved", have.label()))
+        } else if begun && have.saved == have.total {
+            Some("Saved".to_string())
+        } else {
+            begun.then(|| format!("{} saved", have.label()))
+        };
+        let actions = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .pt_2()
+            .child(
+                action_button("play-all", assets::PLAY, "Play", true).on_click(cx.listener(
+                    move |this, _, window, cx| this.play(all.clone(), start, false, window, cx),
+                )),
+            )
+            .children(download)
+            .children(status.map(|status| div().pl_1().text_color(rgb(MUTED)).child(status)));
+
+        let column = div()
+            .id("children")
+            .size_full()
+            .overflow_y_scroll()
+            .restrict_scroll_to_axis()
+            .track_scroll(&self.body_scroll)
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(self.render_header(&item, &client, cx))
+            .child(actions);
+
+        // A show lists its seasons as poster cells; each opens its own
+        // page of episodes.
+        if is_series {
+            let mut list = div().flex().flex_wrap().gap(px(CARD_GAP)).pt_2();
+            for mut season in seasons {
+                season.series_name.get_or_insert_with(|| item.name.clone());
+                season.series_id.get_or_insert_with(|| item.id.clone());
+                // A season without art of its own shows the show's.
+                if season.series_primary_image_tag.is_none() {
+                    season.series_primary_image_tag = item.image_tags.get("Primary").cloned();
+                }
+                let art = poster(&season, &client, CARD_W, CARD_W * 1.5, cx);
+                let episodes: Vec<&Item> = items
+                    .iter()
+                    .filter(|episode| episode.season_id.as_deref() == Some(season.id.as_str()))
+                    .collect();
+                let count = match episodes.len() {
+                    1 => "1 episode".to_string(),
+                    count => format!("{count} episodes"),
+                };
+                let watched = !episodes.is_empty() && episodes.iter().all(|e| e.played());
+                let name = season.name.clone();
+                // The season's download button: an arrow until its episodes
+                // are queued, then how many are saved, then "Saved".
+                let have = self.saved(episodes.iter().copied(), cx);
+                let download = if have.total > 0 && have.saved == have.total {
+                    div().text_color(rgb(MUTED)).child("Saved")
+                } else if have.waiting > 0 {
+                    div().text_color(rgb(MUTED)).child(have.label())
+                } else {
+                    // A season saved in part says so on its button, which
+                    // then fetches only what is missing.
+                    let label = if have.saved > 0 {
+                        have.label()
+                    } else {
+                        String::new()
+                    };
+                    let downloads = self.downloads.clone();
+                    let whole = season.clone();
+                    div().child(
+                        action_button(
+                            format!("season-dl-{}", season.id),
+                            assets::DOWNLOAD,
+                            label,
+                            false,
+                        )
+                        .tip(if have.saved > 0 {
+                            "Download the rest"
+                        } else {
+                            "Download season"
+                        })
+                        .px_2()
+                        .py_1()
+                        .on_click(move |_, _, cx| {
+                            // Not also a click on the cell, which opens
+                            // the season.
+                            cx.stop_propagation();
+                            downloads.update(cx, |downloads, cx| downloads.enqueue(&whole, cx))
+                        }),
+                    )
+                };
+                list = list.child(
+                    div()
+                        .id(SharedString::from(format!("season-{}", season.id)))
+                        .w(px(CARD_W))
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_item(&season, window, cx)
+                        }))
+                        .child(art)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(div().flex_1().min_w(px(0.)).truncate().child(name))
+                                .when(watched, |line| {
+                                    line.child(div().text_color(rgb(ACCENT)).child("✓"))
+                                }),
+                        )
+                        // The count and the download button share a line of
+                        // fixed height, so cells line up whatever the button
+                        // currently says.
+                        .child(
+                            div()
+                                .h(px(28.))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .text_xs()
+                                .child(div().text_color(rgb(MUTED)).truncate().child(count))
+                                .child(div().flex_none().child(download)),
+                        ),
+                );
+            }
+            return column.child(list).into_any_element();
+        }
+
+        let mut list = div().flex().flex_col();
+        for (index, child) in items.iter().enumerate() {
+            let queue = items.clone();
+            let resume = child.resume_secs() > 10.0;
+            let played = child.played();
+            let state = if played {
+                "✓".to_string()
+            } else if let Some(fraction) = child.progress() {
+                format!("{:.0}%", fraction * 100.)
+            } else if child.is_video() {
+                // A faint mark to click for marking the episode watched.
+                "○".to_string()
+            } else {
+                String::new()
+            };
+            let toggle_id = child.id.clone();
+            let can_toggle = child.is_video();
+            // Episodes show their still; tracks share the album's cover
+            // above and get none.
+            let play = cx.listener(move |this, _: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                this.play(queue.clone(), index, resume, window, cx)
+            });
+            let row = list_row(format!("row-{}", child.id))
+                .group("row")
+                .cursor_pointer();
+            // An episode plays from its picture, and the rest of its row
+            // opens its page. A track has neither, so its row plays it.
+            let (row, art) = if child.kind == "Episode" {
+                let target = child.clone();
+                let art = play_art(row_art(child, &client, cx), "row")
+                    .id(SharedString::from(format!("play-{}", child.id)))
+                    .on_click(play);
+                let row = row.on_click(
+                    cx.listener(move |this, _, window, cx| this.open_item(&target, window, cx)),
+                );
+                (row, Some(art))
+            } else {
+                (row.on_click(play), None)
+            };
+            list = list.child(
+                row.child(lead_cell(
+                    child
+                        .index_number
+                        .map(|n| n.to_string())
+                        .unwrap_or_default(),
+                ))
+                .children(art)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate()
+                        .child(child.name.clone()),
+                )
+                // The columns right of the name have fixed widths, so the
+                // runtime stays put when the watched mark or the download
+                // button's label changes.
+                .child(
+                    div()
+                        .id(SharedString::from(format!("played-{}", child.id)))
+                        .w(px(44.))
+                        .flex_none()
+                        .flex()
+                        .justify_end()
+                        .text_color(rgb(if state == "○" { 0x4a5063 } else { ACCENT }))
+                        .child(state)
+                        // Clicking the mark toggles watched, without
+                        // also starting playback of the row.
+                        .when(can_toggle, |cell| {
+                            cell.tip(watched_tip(played))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.set_played(&toggle_id, !played, cx)
+                                }))
+                        }),
+                )
+                .child(runtime_cell(child))
+                .child(self.download_status(child, cx))
+                .child(self.download_action(child, cx)),
+            );
+        }
+        column.child(list).into_any_element()
+    }
+}
+
+/// The show and the season an episode or a season belongs to, as items
+/// that can be opened. They carry only what the child knows about them;
+/// their pages fetch the rest.
+pub(super) fn parents(item: &Item) -> (Option<Item>, Option<Item>) {
+    if !matches!(item.kind.as_str(), "Episode" | "Season") {
+        return (None, None);
+    }
+    let series = item.series_id.as_ref().map(|id| Item {
+        id: id.clone(),
+        name: item.series_name.clone().unwrap_or_else(|| "Show".into()),
+        kind: "Series".into(),
+        ..Item::default()
+    });
+    let season = match (item.kind.as_str(), &item.season_id) {
+        ("Episode", Some(id)) => Some(Item {
+            id: id.clone(),
+            name: match item.parent_index_number {
+                Some(0) => "Specials".into(),
+                Some(number) => format!("Season {number}"),
+                None => "Season".into(),
+            },
+            kind: "Season".into(),
+            series_id: item.series_id.clone(),
+            series_name: item.series_name.clone(),
+            index_number: item.parent_index_number,
+            ..Item::default()
+        }),
+        _ => None,
+    };
+    (series, season)
+}
+
+/// The complete item behind one that was opened from a link and so
+/// carries little more than its id and name. `None` if the item is
+/// already complete or cannot be fetched; the page then keeps what it has.
+fn full_item(client: &Client, item: &Item) -> Option<Item> {
+    let partial = item.image_tags.is_empty() && item.overview.is_none();
+    partial
+        .then(|| library::item(client, &item.id).ok())
+        .flatten()
+        .map(|loaded| loaded.data)
+}

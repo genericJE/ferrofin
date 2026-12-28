@@ -1,0 +1,659 @@
+//! The pieces that several pages are made of: buttons, posters, rows, menus and
+//! scroll bars.
+
+use super::detail::parents;
+use super::playback::clock;
+use super::{
+    ACCENT, AppView, CARD_W, EPISODE_ART, HOVER, ICON_BUTTON, MENU_REOPEN_GUARD, MUTED, PANEL,
+    SCROLL_THUMB_W, TEXT,
+};
+use crate::api::{Client, Item};
+use crate::assets;
+use crate::images;
+use crate::tooltip::Tip;
+use gpui::{
+    Along, Anchor, AnyElement, App, Axis, Bounds, ClickEvent, Context, DispatchPhase, Div,
+    HitboxBehavior, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels,
+    ScrollHandle, SharedString, Stateful, Window, anchored, canvas, deferred, div, fill, img,
+    prelude::*, px, relative, rgb, rgba, size, svg,
+};
+use std::cell::Cell;
+use std::rc::Rc;
+use std::time::Instant;
+
+/// Text and icons on top of the accent colour.
+const ON_ACCENT: u32 = 0x04121a;
+const TOGGLE_W: f32 = 40.;
+const TOGGLE_H: f32 = 22.;
+const TOGGLE_PAD: f32 = 3.;
+const DROPDOWN_MAX_H: f32 = 320.;
+/// A long page would otherwise leave a thumb too small to grab.
+const SCROLL_THUMB_MIN: f32 = 36.;
+/// The thumb at rest, under the pointer and while dragged: steps of the
+/// same blue grey as `HOVER`, so it stays quieter than any text.
+const SCROLL_THUMB: [u32; 3] = [0x2e3442, 0x414859, 0x565e72];
+
+/// Which scroll bar the pointer drags, and how far past the thumb's start
+/// it holds it. The page's own bar is 0; the rows of the home page follow.
+pub(super) type ScrollGrab = Rc<Cell<Option<(usize, Pixels)>>>;
+
+fn base_button(
+    id: impl Into<SharedString>,
+    content: impl IntoElement,
+    background: u32,
+    hovered: u32,
+) -> Stateful<Div> {
+    // gpui allows `hover` to be set only once per element, so both button
+    // flavours pass their colours in here instead of restyling each other.
+    div()
+        .id(id.into())
+        .px_3()
+        .py_1p5()
+        .rounded_md()
+        .bg(rgb(background))
+        .hover(move |s| s.bg(rgb(hovered)))
+        .cursor_pointer()
+        .flex_none()
+        .child(content)
+}
+
+pub(super) fn button(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Stateful<Div> {
+    base_button(id, label.into(), HOVER, 0x323848)
+}
+
+pub(super) fn primary(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+) -> Stateful<Div> {
+    prominent(id, label.into())
+}
+
+/// The look of a page's main button, whatever it contains.
+fn prominent(id: impl Into<SharedString>, content: impl IntoElement) -> Stateful<Div> {
+    base_button(id, content, ACCENT, 0x19b5ea)
+        .text_color(rgb(ON_ACCENT))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+}
+
+/// A button with an icon before its label, for what can be done with the
+/// item a page is about. `main` is for the one most likely wanted.
+pub(super) fn action_button(
+    id: impl Into<SharedString>,
+    icon: &'static str,
+    label: impl Into<SharedString>,
+    main: bool,
+) -> Stateful<Div> {
+    let label: SharedString = label.into();
+    let content = div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(
+            svg()
+                .path(icon)
+                .size(px(14.))
+                .flex_none()
+                .text_color(rgb(if main { ON_ACCENT } else { TEXT })),
+        )
+        .when(!label.is_empty(), |content| content.child(label));
+    if main {
+        prominent(id, content)
+    } else {
+        base_button(id, content, HOVER, 0x323848)
+    }
+}
+
+/// A button as high as one with a label, but showing an icon. The player's
+/// symbols are not written as text, as Windows draws those as emoji.
+pub(super) fn symbol_button(id: impl Into<SharedString>, icon: &'static str) -> Stateful<Div> {
+    let content = div()
+        .h(gpui::rems(1.618))
+        .flex()
+        .items_center()
+        .child(svg().path(icon).size(px(14.)).text_color(rgb(TEXT)));
+    base_button(id, content, HOVER, 0x323848)
+}
+
+/// A square button showing one of the icons from `assets` instead of a
+/// label; `tip` says what it does. The caller adds `on_click`.
+pub(super) fn icon_button(
+    id: impl Into<SharedString>,
+    icon: &'static str,
+    tip: impl Into<SharedString>,
+) -> Stateful<Div> {
+    div()
+        .id(id.into())
+        .tip(tip)
+        .size(px(ICON_BUTTON))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_md()
+        .bg(rgb(HOVER))
+        .hover(|style| style.bg(rgb(0x323848)))
+        .cursor_pointer()
+        .child(
+            svg()
+                .path(icon)
+                .size(px(ICON_BUTTON / 2.))
+                .text_color(rgb(TEXT)),
+        )
+}
+
+/// An on/off switch: a pill-shaped track with a knob that sits on the
+/// right and turns the track accent-coloured when `on`. It only draws the
+/// state it is given; the caller adds `on_click` and flips the value.
+pub(super) fn toggle(id: impl Into<SharedString>, on: bool) -> Stateful<Div> {
+    div()
+        .id(id.into())
+        .w(px(TOGGLE_W))
+        .h(px(TOGGLE_H))
+        .p(px(TOGGLE_PAD))
+        .flex_none()
+        .flex()
+        .items_center()
+        // The knob is the only child, so its side is just the alignment.
+        .when(on, |track| track.justify_end())
+        .rounded_full()
+        .bg(rgb(if on { ACCENT } else { 0x3a4050 }))
+        .hover(move |style| style.bg(rgb(if on { 0x19b5ea } else { 0x4a5063 })))
+        .cursor_pointer()
+        .child(
+            div()
+                .size(px(TOGGLE_H - 2. * TOGGLE_PAD))
+                .rounded_full()
+                .bg(rgb(0xffffff)),
+        )
+}
+
+pub(super) fn poster(item: &Item, client: &Client, width: f32, height: f32, cx: &mut App) -> Div {
+    let image = client
+        .image_url(item, images::POSTER_WIDTH)
+        .and_then(|url| images::get(&url, cx));
+    // Cropping to fill is fine for small differences in shape, not for an
+    // upright poster or a square cover in a wide frame, or the reverse.
+    let fit = if (item.is_square() && height > width) || (item.kind != "Episode" && width > height)
+    {
+        ObjectFit::Contain
+    } else {
+        ObjectFit::Cover
+    };
+    let frame = div()
+        .w(px(width))
+        .h(px(height))
+        .flex_none()
+        .relative()
+        .rounded_md()
+        .overflow_hidden()
+        .bg(rgb(PANEL))
+        .flex()
+        .items_center()
+        .justify_center();
+    let frame = match image {
+        Some(image) => frame.child(img(image).size_full().rounded_md().object_fit(fit)),
+        None => frame.child(
+            div()
+                .text_2xl()
+                .text_color(rgb(0x3a4050))
+                .child(item.name.chars().next().unwrap_or('?').to_string()),
+        ),
+    };
+    frame.when_some(item.progress(), |frame, fraction| {
+        frame.child(
+            div()
+                .absolute()
+                .bottom_0()
+                .left_0()
+                .h(px(4.))
+                .w(relative(fraction))
+                .bg(rgb(ACCENT)),
+        )
+    })
+}
+
+/// A scroll bar for what `handle` scrolls along `axis`, filling the strip
+/// that the caller places it in. It shows nothing while the content fits.
+/// The thumb can be dragged; a press beside it brings it there.
+pub(super) fn scroll_bar(
+    key: usize,
+    axis: Axis,
+    handle: ScrollHandle,
+    grab: ScrollGrab,
+) -> impl IntoElement + Styled {
+    canvas(
+        move |bounds, window, _| {
+            // Read here and not while rendering: the content has been laid
+            // out by now, so these are this frame's sizes.
+            let max = handle.max_offset().along(axis);
+            if max <= px(0.) || bounds.size.along(axis) <= px(0.) {
+                if grab.get().is_some_and(|(held, _)| held == key) {
+                    grab.set(None);
+                }
+                return None;
+            }
+            let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+            Some((handle, grab, max, hitbox))
+        },
+        move |bounds, state, window, _| {
+            let Some((handle, grab, max, hitbox)) = state else {
+                return;
+            };
+            let held = move |grab: &ScrollGrab| {
+                grab.get()
+                    .and_then(|(bar, held)| (bar == key).then_some(held))
+            };
+            // The strip may be longer than what scrolls: the page's bar
+            // runs past the title row as well.
+            let strip = bounds.size.along(axis);
+            let view = handle.bounds().size.along(axis);
+            let length = (strip * (view / (view + max))).max(px(SCROLL_THUMB_MIN).min(strip));
+            let travel = strip - length;
+            let origin = bounds.origin.along(axis);
+            let start = origin + travel * (-handle.offset().along(axis) / max).clamp(0., 1.);
+            let hovered = hitbox.is_hovered(window);
+            let shade = match (held(&grab).is_some(), hovered) {
+                (true, _) => 2,
+                (false, true) => 1,
+                (false, false) => 0,
+            };
+            let across = axis.invert();
+            let inset = (bounds.size.along(across) - px(SCROLL_THUMB_W)) / 2.;
+            let thumb = Bounds::new(
+                bounds
+                    .origin
+                    .apply_along(axis, |_| start)
+                    .apply_along(across, |edge| edge + inset),
+                size(px(SCROLL_THUMB_W), px(SCROLL_THUMB_W)).apply_along(axis, |_| length),
+            );
+            window.paint_quad(
+                fill(thumb, rgb(SCROLL_THUMB[shade])).corner_radii(px(SCROLL_THUMB_W / 2.)),
+            );
+
+            // Puts the thumb's start where the pointer holds it.
+            let follow = {
+                let (handle, grab) = (handle.clone(), grab.clone());
+                move |at: Pixels, window: &mut Window| {
+                    let (Some(held), true) = (held(&grab), travel > px(0.)) else {
+                        return;
+                    };
+                    let fraction = ((at - held - origin) / travel).clamp(0., 1.);
+                    handle.set_offset(handle.offset().apply_along(axis, |_| -(max * fraction)));
+                    window.refresh();
+                }
+            };
+            window.on_mouse_event({
+                let (grab, follow, hitbox) = (grab.clone(), follow.clone(), hitbox.clone());
+                move |event: &MouseDownEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Bubble
+                        || event.button != MouseButton::Left
+                        || !hitbox.is_hovered(window)
+                    {
+                        return;
+                    }
+                    let at = event.position.along(axis);
+                    // Beside the thumb, the press takes it by its middle.
+                    let held = if at >= start && at < start + length {
+                        at - start
+                    } else {
+                        length / 2.
+                    };
+                    grab.set(Some((key, held)));
+                    follow(at, window);
+                    cx.stop_propagation();
+                }
+            });
+            window.on_mouse_event({
+                let grab = grab.clone();
+                move |event: &MouseMoveEvent, phase, window, _| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    if held(&grab).is_none() {
+                        // For the thumb to light up under the pointer.
+                        if hitbox.is_hovered(window) != hovered {
+                            window.refresh();
+                        }
+                    } else if event.pressed_button == Some(MouseButton::Left) {
+                        follow(event.position.along(axis), window);
+                    } else {
+                        // The release happened where the window did not see it.
+                        grab.set(None);
+                        window.refresh();
+                    }
+                }
+            });
+            window.on_mouse_event(move |_: &MouseUpEvent, phase, window, _| {
+                if phase == DispatchPhase::Capture && held(&grab).is_some() {
+                    grab.set(None);
+                    window.refresh();
+                }
+            });
+        },
+    )
+    .absolute()
+}
+
+/// The box that a menu's entries go in. Long menus scroll inside it
+/// instead of running off the window.
+pub(super) fn menu_box(id: String, width: f32, max_height: f32) -> Stateful<Div> {
+    div()
+        .id(SharedString::from(id))
+        .w(px(width))
+        .max_h(px(max_height))
+        .overflow_y_scroll()
+        .restrict_scroll_to_axis()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .rounded_md()
+        .bg(rgb(0x1d212b))
+        .border_1()
+        .border_color(rgb(0x323848))
+        .shadow_lg()
+        // Clicks on the menu must not reach whatever lies underneath.
+        .occlude()
+}
+
+pub(super) fn watched_tip(played: bool) -> &'static str {
+    if played {
+        "Mark as unwatched"
+    } else {
+        "Mark as watched"
+    }
+}
+
+/// The round mark in a poster's corner that shows, and for films and
+/// episodes toggles, whether the item is watched. On an unwatched item it
+/// is an outline; with `hover_group` it only appears while that group (the
+/// card) is hovered, so grids are not littered with empty circles.
+pub(super) fn watched_badge(
+    item: &Item,
+    hover_group: Option<SharedString>,
+    cx: &mut Context<AppView>,
+) -> Option<AnyElement> {
+    let played = item.played();
+    let can_toggle = item.is_video();
+    if !played && !can_toggle {
+        return None;
+    }
+    let badge = div()
+        .id(SharedString::from(format!("watched-{}", item.id)))
+        .absolute()
+        .top_1()
+        .right_1()
+        .size(px(22.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .text_xs()
+        .child("✓");
+    let badge = if played {
+        badge.bg(rgb(ACCENT)).text_color(rgb(ON_ACCENT))
+    } else {
+        let outline = badge
+            .bg(rgba(0x000000a0))
+            .border_1()
+            .border_color(rgba(0xffffff70))
+            .text_color(rgba(0xffffffb0));
+        match hover_group {
+            Some(group) => outline
+                .opacity(0.)
+                .group_hover(group, |style| style.opacity(1.)),
+            None => outline,
+        }
+    };
+    if !can_toggle {
+        // A series or season: shown when watched, but not changed here.
+        return Some(badge.into_any_element());
+    }
+    let id = item.id.clone();
+    Some(
+        badge
+            .tip(watched_tip(played))
+            .cursor_pointer()
+            .hover(|style| style.border_color(rgb(ACCENT)))
+            // Toggle without also opening the card underneath.
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                this.set_played(&id, !played, cx)
+            }))
+            .into_any_element(),
+    )
+}
+
+/// A row in a list of things to play: the episodes of a season, the tracks
+/// of an album, the downloads. Its cells are the ones below, then the name.
+pub(super) fn list_row(id: String) -> Stateful<Div> {
+    div()
+        .id(SharedString::from(id))
+        .flex()
+        .items_center()
+        .gap_3()
+        .px_3()
+        .py_2()
+        .rounded_md()
+        .hover(|s| s.bg(rgb(HOVER)))
+}
+
+/// The narrow first cell of a row: a number, or the grip to drag it by.
+pub(super) fn lead_cell(label: impl Into<SharedString>) -> Div {
+    div()
+        .w(px(28.))
+        .flex_none()
+        .text_color(rgb(MUTED))
+        .child(label.into())
+}
+
+/// An item's name in a row, with what it belongs to below. The rows on the
+/// Downloads page show the same as links, see `linked_name`.
+pub(super) fn row_name(item: &Item) -> Div {
+    let below = match parents(item) {
+        (Some(series), Some(season)) => {
+            let episode = episode_label(item).map(|label| format!("  ›  {label}"));
+            let episode = episode.unwrap_or_default();
+            format!("{}  ›  {}{episode}", series.name, season.name)
+        }
+        _ => item.subtitle(),
+    };
+    div()
+        .flex_1()
+        .min_w(px(0.))
+        .flex()
+        .flex_col()
+        .child(div().truncate().child(item.name.clone()))
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(MUTED))
+                .truncate()
+                .child(below),
+        )
+}
+
+pub(super) fn episode_label(item: &Item) -> Option<String> {
+    let number = item.index_number.filter(|_| item.kind == "Episode")?;
+    Some(format!("Episode {number}"))
+}
+
+/// A row's picture with a play mark on it while the row, of the group
+/// `row`, is pointed at.
+pub(super) fn play_art(art: Div, row: &'static str) -> Div {
+    art.child(
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000080))
+            .opacity(0.)
+            .group_hover(row, |mark| mark.opacity(1.))
+            .child(
+                svg()
+                    .path(assets::PLAY)
+                    .size(px(22.))
+                    .text_color(rgb(0xffffff)),
+            ),
+    )
+}
+
+/// The picture in a row. Always as wide as an episode's still, so the
+/// names line up; posters and covers are shown whole within that.
+pub(super) fn row_art(item: &Item, client: &Client, cx: &mut App) -> Div {
+    poster(item, client, EPISODE_ART.0, EPISODE_ART.1, cx)
+}
+
+pub(super) fn runtime_cell(item: &Item) -> Div {
+    div()
+        .w(px(56.))
+        .flex_none()
+        .flex()
+        .justify_end()
+        .text_color(rgb(MUTED))
+        .child(item.runtime_secs().map(clock).unwrap_or_default())
+}
+
+/// Width of an item's picture at the given height: an episode's is a still
+/// in the shape of the screen, covers are square and posters upright.
+pub(super) fn art_width(item: &Item, height: f32) -> f32 {
+    if item.kind == "Episode" {
+        height * 16. / 9.
+    } else if item.is_square() {
+        height
+    } else {
+        height * 2. / 3.
+    }
+}
+
+pub(super) fn card(
+    item: &Item,
+    client: &Client,
+    square: bool,
+    cx: &mut Context<AppView>,
+) -> AnyElement {
+    let height = if square { CARD_W } else { CARD_W * 1.5 };
+    let target = item.clone();
+    let group = SharedString::from(format!("card-{}", item.id));
+    div()
+        .id(group.clone())
+        .group(group.clone())
+        .w(px(CARD_W))
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .cursor_pointer()
+        .hover(|s| s.opacity(0.8))
+        .on_click(
+            cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.open_item(&target, window, cx)
+            }),
+        )
+        .child(
+            poster(item, client, CARD_W, height, cx).children(watched_badge(item, Some(group), cx)),
+        )
+        .child(div().truncate().child(item.name.clone()))
+        .child(
+            div()
+                .h(px(16.))
+                .text_xs()
+                .text_color(rgb(MUTED))
+                .truncate()
+                .child(item.subtitle()),
+        )
+        .into_any_element()
+}
+
+impl AppView {
+    /// For the button of a menu: opens it, or closes it if it is open.
+    pub(super) fn toggle_menu(&mut self, id: &'static str, cx: &mut Context<Self>) {
+        // The press that closes an open menu (see `close_menu`) is followed by
+        // this click on the same button; do not reopen it then.
+        let just_closed = self
+            .menu_closed
+            .take()
+            .is_some_and(|(menu, at)| menu == id && at.elapsed() < MENU_REOPEN_GUARD);
+        self.open_menu = (!just_closed).then_some(id);
+        self.open_filter = None;
+        cx.notify();
+    }
+
+    /// For a press outside the open menu.
+    pub(super) fn close_menu(&mut self, id: &'static str, cx: &mut Context<Self>) {
+        self.open_menu = None;
+        self.menu_closed = Some((id, Instant::now()));
+        cx.notify();
+    }
+
+    /// A button showing the current choice that opens a menu of `options`
+    /// below it. Only one menu is open at a time; clicking outside closes it.
+    pub(super) fn dropdown<T: Copy + PartialEq + 'static>(
+        &self,
+        id: &'static str,
+        options: &'static [(&'static str, T)],
+        current: T,
+        on_pick: fn(&mut Self, T, &mut Context<Self>),
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let label = options
+            .iter()
+            .find(|(_, value)| *value == current)
+            .map_or("", |(label, _)| label);
+        let open = self.open_menu == Some(id);
+
+        // `button` already adds the label; the arrow goes at the far end.
+        let trigger = button(id, label)
+            .w(px(width))
+            .flex()
+            .justify_between()
+            .child(div().text_color(rgb(MUTED)).child("▾"))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_menu(id, cx)));
+
+        let wrapper = div().relative().flex_none().child(trigger);
+        if !open {
+            return wrapper;
+        }
+        let mut menu = menu_box(format!("{id}-menu"), width, DROPDOWN_MAX_H)
+            .p_1()
+            .on_mouse_down_out(cx.listener(move |this, _, _, cx| this.close_menu(id, cx)));
+        for (index, (label, value)) in options.iter().enumerate() {
+            let value = *value;
+            menu = menu.child(
+                div()
+                    .id(SharedString::from(format!("{id}-option-{index}")))
+                    .px_2()
+                    .py_1p5()
+                    .rounded_md()
+                    .flex()
+                    .justify_between()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(HOVER)))
+                    .child(*label)
+                    .when(value == current, |option| {
+                        option.child(div().text_color(rgb(ACCENT)).child("✓"))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_menu = None;
+                        on_pick(this, value, cx);
+                        cx.notify();
+                    })),
+            );
+        }
+        // `deferred` paints the menu above everything else on the page, and
+        // `anchored` keeps it inside the window if the button is near an edge.
+        wrapper.child(
+            div().absolute().left_0().top_full().mt_1().child(
+                deferred(
+                    anchored()
+                        .anchor(Anchor::TopLeft)
+                        .snap_to_window_with_margin(px(8.))
+                        .child(menu),
+                )
+                .with_priority(1),
+            ),
+        )
+    }
+}
