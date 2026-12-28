@@ -1,7 +1,7 @@
 //! A library, a folder or the results of a search as a grid of posters, with
 //! the menus that sort and filter it.
 
-use super::widgets::{card, menu_box};
+use super::widgets::{Shape, card, menu_box};
 use super::{AppView, CARD_GAP, Content, ICON_BUTTON, Kind, Page, SORTS_SETTING};
 use crate::api::{Item, Query};
 use crate::assets;
@@ -522,8 +522,7 @@ impl AppView {
                 let (Some(page), Some(client)) = (this.pages.last(), this.client.clone()) else {
                     return Vec::new();
                 };
-                let square = !page.content.items.is_empty()
-                    && page.content.items.iter().all(|i| i.is_square());
+                let shape = Shape::of(&page.content.items);
                 let rows: Vec<Vec<Item>> = range
                     .map(|row| {
                         let end = ((row + 1) * cols).min(shown.len());
@@ -539,7 +538,7 @@ impl AppView {
                             .flex()
                             .gap(px(CARD_GAP))
                             .pb(px(CARD_GAP))
-                            .children(row.iter().map(|item| card(item, &client, square, cx)))
+                            .children(row.iter().map(|item| card(item, &client, shape, cx)))
                     })
                     .collect()
             }),

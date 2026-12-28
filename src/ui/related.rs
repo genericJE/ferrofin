@@ -2,7 +2,8 @@
 //! takes a request of its own, some of them slow, so the page does not wait
 //! for them.
 
-use super::widgets::card;
+use super::playback::clock;
+use super::widgets::{Shape, card, card_with};
 use super::{AppView, Content, Sections};
 use crate::api::{Client, Item};
 use crate::text::tr;
@@ -21,12 +22,37 @@ fn rows(client: &Client, item: &Item) -> Sections {
             rows.push((tr(title).to_string(), items));
         }
     };
+    if item.is_video() || item.kind == "Series" {
+        add("Trailers", client.trailers(&item.id));
+        add("Extras", client.extras(&item.id));
+    }
     add("Collections", client.collections_with(&item.id));
-    // An episode's are those of its show, on whose page they are.
-    if item.kind != "Episode" {
+    // An episode's are those of its show, on whose page they are, and an
+    // extra's those of its film.
+    if item.kind != "Episode" && item.extra_type.is_none() {
         add("More like this", client.similar(&item.id));
     }
     rows
+}
+
+/// For something that comes with a film or show: what it is, and how long.
+fn extra(item: &Item) -> Option<String> {
+    let what = match item.extra_type.as_deref()? {
+        "Trailer" => tr("Trailer"),
+        "BehindTheScenes" => tr("Behind the scenes"),
+        "DeletedScene" => tr("Deleted scene"),
+        "Interview" => tr("Interview"),
+        "Featurette" => tr("Featurette"),
+        "Short" => tr("Short film"),
+        "Scene" => tr("Scene"),
+        "Clip" => tr("Clip"),
+        "Sample" => tr("Sample"),
+        _ => tr("Extra"),
+    };
+    Some(match item.runtime_secs() {
+        Some(runtime) => format!("{what}  ·  {}", clock(runtime)),
+        None => what.to_string(),
+    })
 }
 
 impl AppView {
@@ -73,8 +99,11 @@ impl AppView {
         let rows = page.related.sections.clone();
         let rows = rows.into_iter().enumerate();
         rows.map(|(index, (title, items))| {
-            let square = items.iter().all(|item| item.is_square());
-            let cards = items.iter().map(|item| card(item, &client, square, cx));
+            let shape = Shape::of(&items);
+            let cards = items.iter().map(|item| match extra(item) {
+                Some(what) => card_with(item, what, &client, shape, cx),
+                None => card(item, &client, shape, cx),
+            });
             let cards = cards.collect();
             self.item_row(FIRST_ROW + index, title, cards)
         })

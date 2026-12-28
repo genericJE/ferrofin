@@ -2,7 +2,7 @@
 //! and the page of each.
 
 use super::detail::in_full;
-use super::widgets::{ROW_GAP, card, card_with, row_title};
+use super::widgets::{ROW_GAP, Shape, card, card_with, row_title};
 use super::{AppView, CARD_W, Content, Kind, Sections};
 use crate::api::{Client, Details, Item, Person, Query, Unreachable};
 use crate::library::Loaded;
@@ -103,7 +103,9 @@ impl AppView {
             let Some((_, items)) = sections.iter().find(|(name, _)| name == title) else {
                 continue;
             };
-            let cards = items.iter().map(|item| card(item, &client, false, cx));
+            let cards = items
+                .iter()
+                .map(|item| card(item, &client, Shape::Upright, cx));
             let cards = cards.collect();
             let whole = works(&person.id, types);
             let name = person.name.clone();
@@ -137,7 +139,7 @@ impl AppView {
                 if index >= near {
                     item.image_tags.clear();
                 }
-                card_with(&item, part, &client, false, cx)
+                card_with(&item, part, &client, Shape::Upright, cx)
             });
         let cards = cards.collect();
         Some(self.item_row(CAST_ROW, tr("Cast and crew"), cards))

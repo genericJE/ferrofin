@@ -182,8 +182,7 @@ pub(super) fn poster(item: &Item, client: &Client, width: f32, height: f32, cx: 
         .and_then(|url| images::get(&url, cx));
     // Cropping to fill is fine for small differences in shape, not for an
     // upright poster or a square cover in a wide frame, or the reverse.
-    let fit = if (item.is_square() && height > width) || (item.kind != "Episode" && width > height)
-    {
+    let fit = if (item.is_square() && height > width) || (!item.is_wide() && width > height) {
         ObjectFit::Contain
     } else {
         ObjectFit::Cover
@@ -529,7 +528,7 @@ pub(super) fn runtime_cell(item: &Item) -> Div {
 /// Width of an item's picture at the given height: an episode's is a still
 /// in the shape of the screen, covers are square and posters upright.
 pub(super) fn art_width(item: &Item, height: f32) -> f32 {
-    if item.kind == "Episode" {
+    if item.is_wide() {
         height * 16. / 9.
     } else if item.is_square() {
         height
@@ -538,13 +537,45 @@ pub(super) fn art_width(item: &Item, height: f32) -> f32 {
     }
 }
 
+/// The shape of the pictures in a grid or a row of cards.
+#[derive(Clone, Copy)]
+pub(super) enum Shape {
+    /// Posters.
+    Upright,
+    /// Covers of albums.
+    Square,
+    /// Stills, in the shape of the screen.
+    Wide,
+}
+
+impl Shape {
+    /// The shape that suits what a row lists.
+    pub(super) fn of(items: &[Item]) -> Self {
+        if items.iter().all(|item| item.is_square()) {
+            Self::Square
+        } else if items.iter().all(|item| item.extra_type.is_some()) {
+            Self::Wide
+        } else {
+            Self::Upright
+        }
+    }
+
+    pub(super) fn size(self) -> (f32, f32) {
+        match self {
+            Self::Upright => (CARD_W, CARD_W * 1.5),
+            Self::Square => (CARD_W, CARD_W),
+            Self::Wide => (208., 117.),
+        }
+    }
+}
+
 pub(super) fn card(
     item: &Item,
     client: &Client,
-    square: bool,
+    shape: Shape,
     cx: &mut Context<AppView>,
 ) -> AnyElement {
-    card_with(item, item.subtitle(), client, square, cx)
+    card_with(item, item.subtitle(), client, shape, cx)
 }
 
 /// A card with `below` as the line under the item's name.
@@ -552,16 +583,16 @@ pub(super) fn card_with(
     item: &Item,
     below: String,
     client: &Client,
-    square: bool,
+    shape: Shape,
     cx: &mut Context<AppView>,
 ) -> AnyElement {
-    let height = if square { CARD_W } else { CARD_W * 1.5 };
+    let (width, height) = shape.size();
     let target = item.clone();
     let group = SharedString::from(format!("card-{}", item.id));
     div()
         .id(group.clone())
         .group(group.clone())
-        .w(px(CARD_W))
+        .w(px(width))
         .flex_none()
         .flex()
         .flex_col()
@@ -574,7 +605,7 @@ pub(super) fn card_with(
             }),
         )
         .child(
-            poster(item, client, CARD_W, height, cx).children(watched_badge(item, Some(group), cx)),
+            poster(item, client, width, height, cx).children(watched_badge(item, Some(group), cx)),
         )
         .child(div().truncate().child(item.name.clone()))
         .child(

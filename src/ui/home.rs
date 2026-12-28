@@ -1,6 +1,6 @@
 //! The home page: rows of what to go on with and of what is new.
 
-use super::widgets::{ROW_GAP, card, row_title};
+use super::widgets::{ROW_GAP, Shape, card, row_title};
 use super::{AppView, Content, Kind};
 use crate::library;
 use crate::text::tr;
@@ -46,8 +46,8 @@ impl AppView {
             // Room for the last row's scroll bar.
             .pb(px(ROW_GAP));
         for (index, (title, items)) in sections.into_iter().enumerate() {
-            let square = items.iter().all(|i| i.is_square());
-            let cards = items.iter().map(|item| card(item, &client, square, cx));
+            let shape = Shape::of(&items);
+            let cards = items.iter().map(|item| card(item, &client, shape, cx));
             let cards = cards.collect();
             column = column.child(self.card_row(index, row_title(title), cards));
         }

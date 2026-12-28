@@ -249,6 +249,10 @@ fn relative_path(item: &Item, extension: &str) -> PathBuf {
                 .join(album)
                 .join(format!("{track:02} {name}.{extension}"))
         }
+        // Every film's trailer may just be called "Trailer".
+        _ if item.extra_type.is_some() => {
+            Path::new("Other").join(format!("{name} {}.{extension}", sanitize(&item.id)))
+        }
         _ => Path::new("Other").join(format!("{name}.{extension}")),
     }
 }

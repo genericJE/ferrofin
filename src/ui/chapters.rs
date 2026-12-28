@@ -2,6 +2,7 @@
 
 use super::AppView;
 use super::playback::clock;
+use super::widgets::Shape;
 use crate::api::{Chapter, Item};
 use crate::images;
 use crate::text::{tr, tr_with};
@@ -10,8 +11,6 @@ use gpui::{Context, Div, ObjectFit, div, img, prelude::*, px, rgb};
 
 /// The number of the row on the item's page.
 const CHAPTER_ROW: usize = 1;
-/// Size of a chapter's picture, in the shape of the screen.
-const CHAPTER_ART: (f32, f32) = (208., 117.);
 
 impl AppView {
     /// The chapters of an item, if it has more than one. A click plays
@@ -28,7 +27,7 @@ impl AppView {
         if chapters.len() < 2 {
             return None;
         }
-        let (width, height) = CHAPTER_ART;
+        let (width, height) = Shape::Wide.size();
         let near = self.cards_near(CHAPTER_ROW, width);
         let cards = chapters.iter().enumerate().map(|(index, chapter)| {
             let tag = chapter.image_tag.as_ref().filter(|_| index < near);

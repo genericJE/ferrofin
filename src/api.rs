@@ -88,13 +88,15 @@ pub struct Item {
     pub status: Option<String>,
     pub end_date: Option<String>,
     pub has_subtitles: bool,
+    /// For what comes with a film or show: "Trailer", "DeletedScene", ...
+    pub extra_type: Option<String>,
 }
 
 impl Item {
     pub fn is_video(&self) -> bool {
         matches!(
             self.kind.as_str(),
-            "Movie" | "Episode" | "Video" | "MusicVideo"
+            "Movie" | "Episode" | "Video" | "MusicVideo" | "Trailer"
         )
     }
 
@@ -171,6 +173,11 @@ impl Item {
         }
     }
 
+    /// Whether its picture is a still in the shape of the screen.
+    pub fn is_wide(&self) -> bool {
+        self.kind == "Episode" || self.extra_type.is_some()
+    }
+
     pub fn is_square(&self) -> bool {
         matches!(
             self.kind.as_str(),
@@ -194,6 +201,8 @@ pub struct Details {
     pub production_locations: Vec<String>,
     /// The item on other sites, such as IMDb.
     pub external_urls: Vec<WebLink>,
+    /// Trailers on the web, mostly on YouTube.
+    pub remote_trailers: Vec<WebLink>,
     pub chapters: Vec<Chapter>,
 }
 
@@ -531,7 +540,7 @@ const FIELDS: &str =
     "Overview,PrimaryImageAspectRatio,ChildCount,Genres,DateCreated,DateLastMediaAdded";
 /// What `Details` needs on top.
 const DETAIL_FIELDS: &str =
-    "Taglines,Studios,Tags,People,ProductionLocations,ExternalUrls,Chapters";
+    "Taglines,Studios,Tags,People,ProductionLocations,ExternalUrls,Chapters,RemoteTrailers";
 
 /// Set when a request could not reach the server at all, cleared by the
 /// next one that does. While set, requests fail at once instead of each
@@ -759,6 +768,18 @@ impl Client {
     pub fn similar(&self, item_id: &str) -> Result<Vec<Item>> {
         let limit = [("limit", "16")];
         Ok(self.items(&format!("/Items/{item_id}/Similar"), &limit)?.0)
+    }
+
+    /// The trailers of an item that the server has as files.
+    pub fn trailers(&self, item_id: &str) -> Result<Vec<Item>> {
+        let user = [("userId", self.user_id.as_str())];
+        self.get(&format!("/Items/{item_id}/LocalTrailers"), &user)
+    }
+
+    /// What else comes with an item: scenes left out, interviews, ...
+    pub fn extras(&self, item_id: &str) -> Result<Vec<Item>> {
+        let user = [("userId", self.user_id.as_str())];
+        self.get(&format!("/Items/{item_id}/SpecialFeatures"), &user)
     }
 
     /// The collections that an item is in. Servers before 12 cannot say.

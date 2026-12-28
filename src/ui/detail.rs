@@ -7,7 +7,7 @@ use super::widgets::{
     runtime_cell, watched_badge, watched_tip,
 };
 use super::{AppView, CARD_GAP, CARD_W, Content, Kind, PageData};
-use crate::api::{Client, Details, Item, Named, Query, Unreachable};
+use crate::api::{Client, Details, Item, Named, Query, Unreachable, WebLink};
 use crate::assets;
 use crate::downloads::State;
 use crate::images;
@@ -55,6 +55,16 @@ enum Link {
     Item(Box<Item>),
     /// To a page on the web, opened in the browser.
     Web(String),
+}
+
+/// Links to pages on the web. The addresses come from the server, so
+/// nothing else is let through.
+fn web_pages(links: &[WebLink]) -> Vec<(String, Link)> {
+    let is_page = |url: &str| url.starts_with("https://") || url.starts_with("http://");
+    let links = links.iter().filter(|link| is_page(&link.url));
+    links
+        .map(|link| (link.name.clone(), Link::Web(link.url.clone())))
+        .collect()
 }
 
 impl AppView {
@@ -391,11 +401,14 @@ impl AppView {
                 .collect()
         };
         let tags = details.tags.iter();
-        // The addresses come from the server: nothing but web pages.
-        let sites = details
-            .external_urls
-            .iter()
-            .filter(|site| site.url.starts_with("https://") || site.url.starts_with("http://"));
+        let trailer = |link: &WebLink| WebLink {
+            name: match link.name.as_str() {
+                "" => tr("Trailer").to_string(),
+                name => name.to_string(),
+            },
+            ..link.clone()
+        };
+        let trailers: Vec<WebLink> = details.remote_trailers.iter().map(trailer).collect();
         let lines = [
             ("Genres", filed("GenreIds", &details.genre_items)),
             ("Directors", made("Director")),
@@ -406,12 +419,8 @@ impl AppView {
                 tags.map(|tag| (tag.clone(), Link::Query(alike("Tags", tag))))
                     .collect(),
             ),
-            (
-                "Links",
-                sites
-                    .map(|site| (site.name.clone(), Link::Web(site.url.clone())))
-                    .collect(),
-            ),
+            ("Trailers", web_pages(&trailers)),
+            ("Links", web_pages(&details.external_urls)),
         ];
         let mut credits = div().flex().flex_col().gap_1();
         for (label, links) in lines {
@@ -469,7 +478,7 @@ impl AppView {
         client: &Client,
         cx: &mut Context<Self>,
     ) -> Div {
-        let height = if item.kind == "Episode" || item.is_square() {
+        let height = if item.is_wide() || item.is_square() {
             180.
         } else {
             270.
@@ -953,6 +962,29 @@ fn saved_in_full(item_id: &str) -> (Option<Item>, Details) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn links_lead_only_to_web_pages() {
+        let link = |url: &str| WebLink {
+            name: "Somewhere".into(),
+            url: url.into(),
+        };
+        let links = [
+            "https://a.example",
+            "file:///etc/hosts",
+            "http://b.example",
+            "",
+        ];
+        let pages = web_pages(&links.map(link));
+        let pages: Vec<&str> = pages
+            .iter()
+            .map(|(_, link)| match link {
+                Link::Web(url) => url.as_str(),
+                _ => "",
+            })
+            .collect();
+        assert_eq!(pages, ["https://a.example", "http://b.example"]);
+    }
 
     #[test]
     fn shows_tell_the_years_they_ran() {
