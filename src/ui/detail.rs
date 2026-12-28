@@ -6,7 +6,7 @@ use super::widgets::{
     runtime_cell, watched_badge, watched_tip,
 };
 use super::{AppView, CARD_GAP, CARD_W, Content, Kind, PageData};
-use crate::api::{Client, Details, Item, Unreachable};
+use crate::api::{Client, Details, Item, Named, Person, Query, Unreachable};
 use crate::assets;
 use crate::downloads::State;
 use crate::images;
@@ -22,6 +22,8 @@ use gpui::{
 /// Height of the picture behind an item's page, and how much of it shows.
 const BACKDROP_H: f32 = 480.;
 const BACKDROP_OPACITY: f32 = 0.4;
+/// Width of what stands before the links to genres, studios and so on.
+const CREDIT_LABEL_W: f32 = 80.;
 /// The most room an item's drawn name may take.
 const LOGO_W: f32 = 320.;
 const LOGO_H: f32 = 90.;
@@ -346,6 +348,81 @@ impl AppView {
         }
     }
 
+    /// What an item is filed under, and who made it: a line of links for
+    /// each, to everything else that shares it.
+    fn render_credits(&self, item: &Item, details: &Details, cx: &mut Context<Self>) -> Div {
+        // Music has genres and tags of its own.
+        let types = if item.is_square() {
+            "MusicAlbum"
+        } else {
+            "Movie,Series"
+        };
+        let alike = |parameter, value: &str| Query::of_types(types).with(parameter, value);
+        let filed = |parameter, named: &[Named]| -> Vec<(String, Query)> {
+            let links = named.iter();
+            links
+                .map(|named| (named.name.clone(), alike(parameter, &named.id)))
+                .collect()
+        };
+        let made = |kind| filed("PersonIds", &people_as(kind, &details.people));
+        let tags = details.tags.iter();
+        let lines = [
+            ("Genres", filed("GenreIds", &details.genre_items)),
+            ("Directors", made("Director")),
+            ("Writers", made("Writer")),
+            ("Studios", filed("StudioIds", &details.studios)),
+            (
+                "Tags",
+                tags.map(|tag| (tag.clone(), alike("Tags", tag))).collect(),
+            ),
+        ];
+        let mut credits = div().flex().flex_col().gap_1();
+        for (label, links) in lines {
+            if links.is_empty() {
+                continue;
+            }
+            let last = links.len() - 1;
+            let links = links.into_iter().enumerate().map(|(index, (name, query))| {
+                let comma = if index < last { "," } else { "" };
+                let title = name.clone();
+                div()
+                    .flex()
+                    .child(
+                        div()
+                            .id((label, index))
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(rgb(theme().accent)))
+                            .child(name)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_query(&title, query.clone(), cx)
+                            })),
+                    )
+                    .child(comma)
+            });
+            credits = credits.child(
+                div()
+                    .flex()
+                    .child(
+                        div()
+                            .w(px(CREDIT_LABEL_W))
+                            .flex_none()
+                            .text_color(rgb(theme().muted))
+                            .child(tr(label)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_wrap()
+                            .gap_x_1()
+                            .children(links),
+                    ),
+            );
+        }
+        credits
+    }
+
     fn render_header(
         &self,
         item: &Item,
@@ -408,7 +485,8 @@ impl AppView {
                     })
                     .when_some(item.overview.clone(), |d, overview| {
                         d.child(div().max_w(px(720.)).line_clamp(8).child(overview))
-                    }),
+                    })
+                    .child(self.render_credits(item, details, cx)),
             )
     }
 
@@ -734,6 +812,21 @@ impl AppView {
     }
 }
 
+/// Those among an item's people who took part as `kind`. Someone who wrote
+/// both the book and the script is listed twice there, and here once.
+fn people_as(kind: &str, people: &[Person]) -> Vec<Named> {
+    let mut found: Vec<Named> = Vec::new();
+    for person in people.iter().filter(|person| person.kind == kind) {
+        if !found.iter().any(|named| named.id == person.id) {
+            found.push(Named {
+                id: person.id.clone(),
+                name: person.name.clone(),
+            });
+        }
+    }
+    found
+}
+
 /// The show and the season an episode or a season belongs to, as items
 /// that can be opened. They carry only what the child knows about them;
 /// their pages fetch the rest.
@@ -783,4 +876,28 @@ fn saved_in_full(item_id: &str) -> (Option<Item>, Details) {
     library::saved_full_item(item_id)
         .map(|full| (Some(full.item), full.details))
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn people_are_credited_once() {
+        let person = |id: &str, kind: &str| Person {
+            id: id.into(),
+            name: format!("Name of {id}"),
+            kind: kind.into(),
+        };
+        let people = [
+            person("a", "Actor"),
+            person("b", "Writer"),
+            person("a", "Writer"),
+            person("b", "Writer"),
+        ];
+        let writers = people_as("Writer", &people);
+        let ids: Vec<&str> = writers.iter().map(|named| named.id.as_str()).collect();
+        assert_eq!(ids, ["b", "a"]);
+        assert!(people_as("Director", &people).is_empty());
+    }
 }

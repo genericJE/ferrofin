@@ -185,6 +185,64 @@ impl Item {
 #[serde(default, rename_all = "PascalCase")]
 pub struct Details {
     pub taglines: Vec<String>,
+    pub genre_items: Vec<Named>,
+    pub studios: Vec<Named>,
+    pub tags: Vec<String>,
+    /// The cast, in the order of the credits, and then the crew.
+    pub people: Vec<Person>,
+}
+
+/// Someone who took part in an item, and as what.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct Person {
+    pub id: String,
+    pub name: String,
+    /// "Actor", "GuestStar", "Director", "Writer", ...
+    #[serde(rename = "Type")]
+    pub kind: String,
+}
+
+/// Which items to ask the server for.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Query {
+    parameters: Vec<(&'static str, String)>,
+}
+
+impl Query {
+    /// Items of these types, separated by commas, wherever they are.
+    pub fn of_types(types: &str) -> Self {
+        Self::default()
+            .with("IncludeItemTypes", types)
+            .with("Recursive", "true")
+    }
+
+    /// Narrows it down by one of the parameters of `/Items`.
+    pub fn with(mut self, parameter: &'static str, value: impl Into<String>) -> Self {
+        self.parameters.push((parameter, value.into()));
+        self
+    }
+
+    /// Tells it from every other query.
+    pub fn key(&self) -> String {
+        let parts = self.parameters.iter();
+        let parts: Vec<String> = parts
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect();
+        parts.join("&")
+    }
+}
+
+/// By name, as listings are unless they say otherwise.
+impl Default for Query {
+    fn default() -> Self {
+        Self {
+            parameters: vec![
+                ("SortBy", "SortName".into()),
+                ("SortOrder", "Ascending".into()),
+            ],
+        }
+    }
 }
 
 /// An item with its details, as the server sends one asked for by its id.
@@ -424,7 +482,7 @@ pub struct Client {
 const FIELDS: &str =
     "Overview,PrimaryImageAspectRatio,ChildCount,Genres,DateCreated,DateLastMediaAdded";
 /// What `Details` needs on top.
-const DETAIL_FIELDS: &str = "Taglines";
+const DETAIL_FIELDS: &str = "Taglines,Studios,Tags,People";
 
 /// Set when a request could not reach the server at all, cleared by the
 /// next one that does. While set, requests fail at once instead of each
@@ -635,6 +693,19 @@ impl Client {
         let _ = self.request("POST", "/Sessions/Logout").call();
     }
 
+    /// One page of what a query finds, and how many there are in all.
+    pub fn list(&self, query: &Query, start: usize, limit: usize) -> Result<(Vec<Item>, usize)> {
+        let (start, limit) = (start.to_string(), limit.to_string());
+        let mut parameters = vec![("StartIndex", start.as_str()), ("Limit", limit.as_str())];
+        parameters.extend(
+            query
+                .parameters
+                .iter()
+                .map(|(name, value)| (*name, value.as_str())),
+        );
+        self.items("/Items", &parameters)
+    }
+
     /// The user's libraries (Movies, Shows, Music, ...).
     pub fn views(&self) -> Result<Vec<Item>> {
         Ok(self.items("/UserViews", &[])?.0)
@@ -647,26 +718,14 @@ impl Client {
         start: usize,
         limit: usize,
     ) -> Result<(Vec<Item>, usize)> {
-        let start = start.to_string();
-        let limit = limit.to_string();
-        let mut query = vec![
-            ("ParentId", view.id.as_str()),
-            ("SortBy", "SortName"),
-            ("SortOrder", "Ascending"),
-            ("StartIndex", start.as_str()),
-            ("Limit", limit.as_str()),
-        ];
         let types = match view.collection_type.as_deref() {
             Some("movies") => Some("Movie"),
             Some("tvshows") => Some("Series"),
             Some("music") => Some("MusicAlbum"),
             _ => None,
         };
-        if let Some(types) = types {
-            query.push(("IncludeItemTypes", types));
-            query.push(("Recursive", "true"));
-        }
-        self.items("/Items", &query)
+        let query = types.map_or_else(Query::default, Query::of_types);
+        self.list(&query.with("ParentId", &view.id), start, limit)
     }
 
     /// Everything of the given types anywhere below `parent_id`, paged.
@@ -678,19 +737,8 @@ impl Client {
         start: usize,
         limit: usize,
     ) -> Result<(Vec<Item>, usize)> {
-        let start = start.to_string();
-        let limit = limit.to_string();
-        self.items(
-            "/Items",
-            &[
-                ("ParentId", parent_id),
-                ("IncludeItemTypes", types),
-                ("Recursive", "true"),
-                ("SortBy", "SortName"),
-                ("StartIndex", start.as_str()),
-                ("Limit", limit.as_str()),
-            ],
-        )
+        let query = Query::of_types(types).with("ParentId", parent_id);
+        self.list(&query, start, limit)
     }
 
     pub fn artist_albums(&self, artist_id: &str) -> Result<Vec<Item>> {
@@ -977,12 +1025,14 @@ mod tests {
             "RunTimeTicks": 10,
             "CommunityRating": 7,
             "Taglines": ["The sea remembers."],
+            "People": [{ "Name": "Ada Example", "Id": "p1", "Role": "Keeper", "Type": "Actor" }],
             "SomethingNew": { "Unknown": [1, 2] }
         }))
         .unwrap();
         assert_eq!(full.item.name, "Amber Tide");
         assert_eq!(full.item.community_rating, Some(7.0));
         assert_eq!(full.details.taglines, ["The sea remembers."]);
+        assert_eq!(full.details.people[0].kind, "Actor");
         let saved = serde_json::to_string(&full).unwrap();
         assert_eq!(serde_json::from_str::<FullItem>(&saved).unwrap(), full);
     }

@@ -3,7 +3,7 @@
 
 use super::widgets::{card, menu_box};
 use super::{AppView, CARD_GAP, Content, ICON_BUTTON, Kind, Page, SORTS_SETTING};
-use crate::api::Item;
+use crate::api::{Item, Query};
 use crate::assets;
 use crate::downloads::State;
 use crate::filter::{self, Filter, Watched};
@@ -13,14 +13,18 @@ use crate::store;
 use crate::text::{tr, tr_with};
 use crate::theme::theme;
 use crate::tooltip::Tip;
+use anyhow::Result;
 use gpui::{
     Anchor, AnyElement, App, Context, Div, MouseButton, ScrollHandle, ScrollStrategy, SharedString,
     Stateful, Window, anchored, deferred, div, prelude::*, px, rgb, svg, uniform_list,
 };
 use std::collections::HashSet;
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::Instant;
 
+/// How many items a grid asks for at a time.
+const GRID_PAGE: usize = 300;
 /// Choices for the watched state of a film, and of a show, for which the
 /// server does not say whether it was started.
 const WATCHED: [(&str, Watched); 3] = [
@@ -105,13 +109,55 @@ impl AppView {
             self.close_pages(cx);
         }
         let id = self.page(cx, Kind::Grid, &view.name, Some(view.clone()));
-        let view = view.clone();
-        let key = format!("library:{}", view.id);
+        let (saved, view) = (view.id.clone(), view.clone());
+        self.fill_grid(
+            id,
+            format!("library:{}", view.id),
+            cx,
+            move || library::saved_library(&saved),
+            move |start| library::library_page(&client, &view, start, GRID_PAGE),
+        );
+    }
+
+    /// Opens a page of everything a query finds. Only libraries are kept
+    /// for when the server cannot be reached.
+    pub(super) fn open_query(&mut self, title: &str, query: Query, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let id = self.page(cx, Kind::Grid, title, None);
+        self.fill_grid(
+            id,
+            format!("query:{}", query.key()),
+            cx,
+            || None,
+            move |start| {
+                let data = client.list(&query, start, GRID_PAGE)?;
+                Ok(Loaded {
+                    data,
+                    offline: false,
+                })
+            },
+        );
+    }
+
+    /// Fills a grid that is too long for one request: at once with what it
+    /// showed last time or with what is `saved`, and then with what `fetch`
+    /// gets, on background threads. `fetch` is told how many items it has
+    /// got so far, and says how many there are in all.
+    fn fill_grid(
+        &mut self,
+        id: u64,
+        key: String,
+        cx: &mut Context<Self>,
+        saved: impl FnOnce() -> Option<Vec<Item>> + Send + 'static,
+        fetch: impl Fn(usize) -> Result<Loaded<(Vec<Item>, usize)>> + Send + Sync + 'static,
+    ) {
         let mut known = self.show_remembered(id, &key);
+        let fetch = Arc::new(fetch);
         cx.spawn(async move |this, cx| {
             if !known {
-                let view_id = view.id.clone();
-                let saved = cx.background_spawn(async move { library::saved_library(&view_id) });
+                let saved = cx.background_spawn(async move { saved() });
                 if let Some(items) = saved.await {
                     known = true;
                     let data = (None, Content::of_items(items));
@@ -124,11 +170,11 @@ impl AppView {
             let mut all = Vec::new();
             loop {
                 let start = all.len();
-                let fetch = cx.background_spawn({
-                    let (client, view) = (client.clone(), view.clone());
-                    async move { library::library_page(&client, &view, start, 300) }
+                let page = cx.background_spawn({
+                    let fetch = fetch.clone();
+                    async move { fetch(start) }
                 });
-                let (items, total, offline) = match fetch.await {
+                let (items, total, offline) = match page.await {
                     Ok(loaded) => (loaded.data.0, loaded.data.1, loaded.offline),
                     Err(error) => {
                         let _ = this.update(cx, |this, cx| {
