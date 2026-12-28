@@ -2,14 +2,14 @@
 //! the menus that sort and filter it.
 
 use super::widgets::{MENU_ROW_H, Shape, card, menu_box, menu_row};
-use super::{AppView, CARD_GAP, Content, ICON_BUTTON, Kind, Page, SORTS_SETTING};
+use super::{AppView, CARD_GAP, Content, ICON_BUTTON, Kind, Page};
 use crate::api::Item;
 use crate::assets;
 use crate::downloads::State;
 use crate::filter::{self, Filter, Watched};
 use crate::library::{self, Loaded};
 use crate::sort::{Sort, SortBy};
-use crate::store;
+use crate::synced::{self, Synced};
 use crate::text::{tr, tr_with};
 use crate::theme::theme;
 use crate::tooltip::Tip;
@@ -295,7 +295,8 @@ impl AppView {
         let sort = self.sorts.entry(id).or_default();
         *sort = sort.pick(by);
         if let Ok(json) = serde_json::to_string(&self.sorts) {
-            store::set_setting(SORTS_SETTING, Some(&json));
+            synced::change(Synced::LibrarySorts, Some(&json));
+            self.send_settings(cx);
         }
         if let Some(page) = self.pages.last() {
             page.scroll.scroll_to_item(0, ScrollStrategy::Top);

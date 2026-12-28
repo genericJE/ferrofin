@@ -30,8 +30,7 @@ use crate::library::{self, Loaded};
 use crate::live::Live;
 use crate::player::{Player, PlayerEvent};
 use crate::preview::Preview;
-use crate::sort::Sort;
-use crate::store;
+use crate::synced::{self, Sorts};
 use crate::text::{tr, tr_with};
 use crate::theme::theme;
 use crate::tooltip::Tip;
@@ -59,8 +58,6 @@ const PAGE_PAD: f32 = 24.;
 const REMEMBERED_PAGES: usize = 60;
 /// How long the server may take to take in a changed watch state.
 const EDIT_GRACE: Duration = Duration::from_secs(5);
-/// Name of the setting that keeps how the libraries are sorted.
-const SORTS_SETTING: &str = "library_sorts";
 /// Side length of an icon button; matches the height of a text button.
 const ICON_BUTTON: f32 = 32.;
 /// A click this soon after its own press closed the menu is the same click.
@@ -211,7 +208,7 @@ pub struct AppView {
     /// app is closed.
     filters: HashMap<String, Filter>,
     /// How each library is sorted, by its id; kept for good.
-    sorts: HashMap<String, Sort>,
+    sorts: Sorts,
     next_page: u64,
     cols: usize,
     /// A background copy of the library into the database is running.
@@ -409,9 +406,7 @@ impl AppView {
             searching: None,
             search_edits: 0,
             filters: HashMap::new(),
-            sorts: store::setting(SORTS_SETTING)
-                .and_then(|json| serde_json::from_str(&json).ok())
-                .unwrap_or_default(),
+            sorts: synced::sorts(),
             next_page: 0,
             cols: 4,
             syncing: false,

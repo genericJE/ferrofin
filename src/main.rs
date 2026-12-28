@@ -37,6 +37,7 @@ mod preview;
 mod profile;
 mod sort;
 mod store;
+mod synced;
 mod text;
 mod text_layout;
 mod theme;

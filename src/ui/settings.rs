@@ -8,6 +8,7 @@ use crate::images;
 use crate::library;
 use crate::preview::{self, Preview};
 use crate::store;
+use crate::synced::{self, Synced};
 use crate::text::{tr, tr_with};
 use crate::theme::theme;
 use crate::tooltip::Tip;
@@ -133,7 +134,12 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         self.config.audio_language = code.map(String::from);
-        self.config.save_audio_language();
+        self.apply_audio_language(cx);
+        synced::change(Synced::AudioLanguage, code);
+        self.send_settings(cx);
+    }
+
+    pub(super) fn apply_audio_language(&mut self, cx: &mut Context<Self>) {
         let language = self.config.audio_language();
         self.player
             .update(cx, |player, _| player.set_audio_language(language));

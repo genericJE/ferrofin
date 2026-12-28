@@ -3,13 +3,15 @@
 
 use super::AppView;
 use super::widgets::primary;
-use crate::api::{self, Client, Unauthorized};
+use crate::api::{self, Client, Unauthorized, Unreachable};
 use crate::images;
 use crate::library;
 use crate::store;
+use crate::synced::{self, Synced};
 use crate::text::{tr, tr_with};
 use crate::theme::theme;
 use crate::token;
+use anyhow::Result;
 use gpui::{AnyElement, Context, div, prelude::*, px, rgb};
 use std::time::Duration;
 
@@ -139,6 +141,7 @@ impl AppView {
                             // Another server or account: its library differs.
                             store::clear_library();
                             store::set_setting("last_sync", None);
+                            synced::forget();
                         }
                         this.config.server = client.base.clone();
                         this.config.username = username.trim().to_string();
@@ -167,8 +170,42 @@ impl AppView {
 
         self.start_sync(false, cx);
         self.refresh_views(cx);
+        self.refresh_settings(cx);
         self.open_home(cx);
         self.listen(client, cx);
+    }
+
+    /// Has the server keep what was changed in the settings it holds.
+    pub(super) fn send_settings(&mut self, cx: &mut Context<Self>) {
+        self.exchange_settings(synced::send, cx);
+    }
+
+    /// Takes over the settings that the server holds for this account.
+    fn refresh_settings(&mut self, cx: &mut Context<Self>) {
+        self.exchange_settings(synced::refresh, cx);
+    }
+
+    fn exchange_settings(&mut self, exchange: fn(&Client) -> Result<bool>, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let work = cx.background_spawn(async move { exchange(&client) });
+        cx.spawn(async move |this, cx| match work.await {
+            Ok(false) => {}
+            Ok(true) => {
+                let _ = this.update(cx, |this, cx| {
+                    let language = store::setting(Synced::AudioLanguage.key());
+                    this.config.audio_language = language;
+                    this.apply_audio_language(cx);
+                    this.sorts = synced::sorts();
+                    cx.notify();
+                });
+            }
+            // What was changed here is sent the next time.
+            Err(error) if error.is::<Unreachable>() => {}
+            Err(error) => eprintln!("ferrofin: cannot exchange settings: {error}"),
+        })
+        .detach();
     }
 
     /// Loads the list of libraries shown in the sidebar.
@@ -246,6 +283,7 @@ impl AppView {
         images::forget_failures(cx);
         // Also sends watch progress recorded while offline.
         self.start_sync(false, cx);
+        self.refresh_settings(cx);
         self.refresh_views(cx);
         self.refresh_root(cx);
         cx.notify();

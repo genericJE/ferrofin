@@ -1,5 +1,6 @@
 use crate::api::{self, Language, Quality};
 use crate::store::{self, Session};
+use crate::synced::Synced;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -134,7 +135,7 @@ impl Config {
                 max_height: store::setting("download_max_height").and_then(|v| v.parse().ok()),
                 max_bitrate: store::setting("download_max_bitrate").and_then(|v| v.parse().ok()),
             },
-            audio_language: store::setting("audio_language"),
+            audio_language: store::setting(Synced::AudioLanguage.key()),
             subtitle_style: store::setting("subtitle_style")
                 .and_then(|json| serde_json::from_str(&json).ok())
                 .unwrap_or_default(),
@@ -188,10 +189,6 @@ impl Config {
 
     pub fn save_launch_paused(&self) {
         store::set_setting("launch_paused", self.launch_paused.then_some("1"));
-    }
-
-    pub fn save_audio_language(&self) {
-        store::set_setting("audio_language", self.audio_language.as_deref());
     }
 
     /// The preferred audio language, if one is set and still known.

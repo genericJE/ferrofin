@@ -492,6 +492,12 @@ pub fn language(code: &str) -> Option<&'static Language> {
     LANGUAGES.iter().find(|language| language.code == code)
 }
 
+/// Looks a language up by any of its codes.
+pub fn language_of(code: &str) -> Option<&'static Language> {
+    let mut languages = LANGUAGES.iter();
+    languages.find(|language| language.aliases.contains(&code))
+}
+
 /// The audio track to use for `language`: the first one in that language,
 /// preferring a regular track over a commentary. `None` if the file has
 /// no track in that language.
@@ -806,6 +812,33 @@ impl Client {
         }
         track(self.request("POST", path).send_json(body)).map_err(describe)?;
         Ok(())
+    }
+
+    /// The settings of the account that all of Jellyfin's apps go by.
+    pub fn user_configuration(&self) -> Result<Value> {
+        let mut user: Value = self.get("/Users/Me", &[])?;
+        Ok(user["Configuration"].take())
+    }
+
+    /// Replaces those settings, all of them.
+    pub fn save_user_configuration(&self, configuration: Value) -> Result<()> {
+        let path = format!("/Users/Configuration?userId={}", self.user_id);
+        self.post(&path, configuration)
+    }
+
+    /// What the server keeps of this account for this app alone.
+    pub fn display_preferences(&self) -> Result<Value> {
+        self.get(&self.preferences_path(), &[])
+    }
+
+    pub fn save_display_preferences(&self, preferences: Value) -> Result<()> {
+        self.post(&self.preferences_path(), preferences)
+    }
+
+    fn preferences_path(&self) -> String {
+        // The first part is what Jellyfin's own apps call theirs.
+        let user = &self.user_id;
+        format!("/DisplayPreferences/usersettings?userId={user}&client=ferrofin")
     }
 
     /// Sets the item's watched flag on the server.
