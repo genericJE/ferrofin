@@ -662,7 +662,7 @@ impl AppView {
                     .filter(|episode| episode.season_id.as_deref() == Some(season.id.as_str()))
                     .collect();
                 let count = match episodes.len() {
-                    1 => "1 episode".to_string(),
+                    1 => tr("1 episode").to_string(),
                     count => tr_with("{0} episodes", &[&count]),
                 };
                 let watched = !episodes.is_empty() && episodes.iter().all(|e| e.played());
