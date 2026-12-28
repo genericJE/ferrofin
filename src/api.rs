@@ -23,6 +23,20 @@ pub struct UserData {
     pub playback_position_ticks: i64,
     pub played: bool,
     pub played_percentage: Option<f64>,
+    pub is_favorite: bool,
+    pub play_count: i32,
+    pub last_played_date: Option<String>,
+    /// How many episodes of a show or season are left to watch.
+    pub unplayed_item_count: Option<i32>,
+}
+
+/// Something with a page of its own that an item only names: an artist, a
+/// studio, a genre.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct Named {
+    pub id: String,
+    pub name: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -44,21 +58,35 @@ pub struct Item {
     pub album: Option<String>,
     pub album_id: Option<String>,
     pub album_artist: Option<String>,
+    pub album_artists: Vec<Named>,
     pub artists: Vec<String>,
     pub image_tags: HashMap<String, String>,
     pub album_primary_image_tag: Option<String>,
     pub series_primary_image_tag: Option<String>,
     pub backdrop_image_tags: Vec<String>,
+    /// What the item belongs to that has a backdrop or a logo, for one that
+    /// has none itself.
     pub parent_backdrop_item_id: Option<String>,
+    pub parent_backdrop_image_tags: Vec<String>,
+    pub parent_logo_item_id: Option<String>,
+    pub parent_logo_image_tag: Option<String>,
     pub user_data: Option<UserData>,
     pub container: Option<String>,
     pub community_rating: Option<f64>,
+    /// Out of a hundred, unlike the community's, which is out of ten.
+    pub critic_rating: Option<f64>,
     pub official_rating: Option<String>,
     pub child_count: Option<i32>,
     pub genres: Vec<String>,
     /// When it was added to the library, and when it came out.
     pub date_created: Option<String>,
     pub premiere_date: Option<String>,
+    /// When the last episode was added to a show.
+    pub date_last_media_added: Option<String>,
+    /// "Continuing" or "Ended", for a show, and when it ended.
+    pub status: Option<String>,
+    pub end_date: Option<String>,
+    pub has_subtitles: bool,
 }
 
 impl Item {
@@ -375,7 +403,8 @@ pub struct Client {
     agent: ureq::Agent,
 }
 
-const FIELDS: &str = "Overview,PrimaryImageAspectRatio,ChildCount,Genres,DateCreated";
+const FIELDS: &str =
+    "Overview,PrimaryImageAspectRatio,ChildCount,Genres,DateCreated,DateLastMediaAdded";
 
 /// Set when a request could not reach the server at all, cleared by the
 /// next one that does. While set, requests fail at once instead of each
@@ -866,6 +895,39 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn items_load_as_the_server_and_as_earlier_versions_wrote_them() {
+        let show: Item = serde_json::from_value(json!({
+            "Id": "s1",
+            "Name": "Northern Line",
+            "Type": "Series",
+            "CriticRating": 84,
+            "Status": "Ended",
+            "DateLastMediaAdded": "2026-05-01T00:00:00Z",
+            "ParentLogoItemId": "s1",
+            "AlbumArtists": [{ "Name": "The Placeholders", "Id": "ar1" }],
+            "UserData": { "IsFavorite": true, "PlayCount": 3, "UnplayedItemCount": 7 },
+            "SomethingNew": { "Unknown": [1, 2] }
+        }))
+        .unwrap();
+        assert_eq!(show.critic_rating, Some(84.0));
+        assert_eq!(show.album_artists[0].id, "ar1");
+        let data = show.user_data.clone().unwrap();
+        assert!(data.is_favorite && !data.played);
+        assert_eq!((data.play_count, data.unplayed_item_count), (3, Some(7)));
+
+        // What is saved comes back the same.
+        let saved = serde_json::to_string(&show).unwrap();
+        assert_eq!(serde_json::from_str::<Item>(&saved).unwrap(), show);
+
+        // Saved before those fields were known.
+        let old = r#"{"Id":"m1","Name":"Amber Tide","Type":"Movie",
+            "UserData":{"PlaybackPositionTicks":10,"Played":true,"PlayedPercentage":null}}"#;
+        let old: Item = serde_json::from_str(old).unwrap();
+        assert!(old.played() && !old.user_data.unwrap().is_favorite);
+        assert!(old.album_artists.is_empty());
+    }
 
     #[test]
     fn progress_updates_watch_state() {
