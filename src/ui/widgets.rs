@@ -614,6 +614,17 @@ impl AppView {
         ((scrolled + 2. * page) / (width + CARD_GAP)).ceil() as usize
     }
 
+    /// Such a row on an item's page, with the room it needs there.
+    pub(super) fn item_row(
+        &mut self,
+        index: usize,
+        title: impl Into<SharedString>,
+        cards: Vec<AnyElement>,
+    ) -> Div {
+        let row = self.card_row(index, row_title(title), cards);
+        row.pt_3().pb(px(ROW_GAP))
+    }
+
     /// A row of cards that scrolls sideways, under its title. `index` tells
     /// it from the page's other rows. Its scroll bar lies below it, in the
     /// gap of `ROW_GAP` that the page has to leave.

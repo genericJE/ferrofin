@@ -140,8 +140,7 @@ impl AppView {
                 card_with(&item, part, &client, false, cx)
             });
         let cards = cards.collect();
-        let row = self.card_row(CAST_ROW, row_title(tr("Cast and crew")), cards);
-        Some(row.pt_3().pb(px(ROW_GAP)))
+        Some(self.item_row(CAST_ROW, tr("Cast and crew"), cards))
     }
 }
 

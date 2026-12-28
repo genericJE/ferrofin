@@ -9,6 +9,7 @@ mod grid;
 mod home;
 mod person;
 mod playback;
+mod related;
 mod search;
 mod session;
 mod settings;
@@ -126,6 +127,8 @@ struct Page {
     title: String,
     item: Option<Item>,
     content: Content,
+    /// Rows of items that have to do with the one the page is about.
+    related: Content,
     loading: bool,
     /// The content came from the local copy because the server is unreachable.
     offline: bool,
@@ -440,6 +443,7 @@ impl AppView {
             title: title.to_string(),
             item,
             content: Content::default(),
+            related: Content::default(),
             offline: false,
             error: None,
             scroll: UniformListScrollHandle::new(),
@@ -528,13 +532,7 @@ impl AppView {
                 return;
             }
         };
-        for item in data.0.iter_mut().chain(data.1.all_mut()) {
-            if let Some((at, state)) = self.edited.get(&item.id)
-                && *at + EDIT_GRACE > started
-            {
-                item.user_data = Some(state.clone());
-            }
-        }
+        self.keep_edits(&mut data, started);
         if let Some(page) = self.pages.iter_mut().find(|page| page.id == page_id) {
             let news = page.loading || page.offline != offline || page.error.is_some();
             page.loading = false;
@@ -545,6 +543,18 @@ impl AppView {
             }
         }
         self.remember(key, data);
+    }
+
+    /// Puts back what was marked watched since `started`, when the answer
+    /// in `data` was asked for: the server may not have known of it.
+    fn keep_edits(&self, data: &mut PageData, started: Instant) {
+        for item in data.0.iter_mut().chain(data.1.all_mut()) {
+            if let Some((at, state)) = self.edited.get(&item.id)
+                && *at + EDIT_GRACE > started
+            {
+                item.user_data = Some(state.clone());
+            }
+        }
     }
 
     fn remember(&mut self, key: String, data: PageData) {
@@ -561,16 +571,19 @@ impl AppView {
     /// Applies `change` to every copy of an item held by the open pages
     /// and those remembered.
     fn update_item(&mut self, item_id: &str, change: impl Fn(&mut Item)) {
-        let open = self
-            .pages
-            .iter_mut()
-            .map(|page| (&mut page.item, &mut page.content));
+        let open = self.pages.iter_mut().flat_map(|page| {
+            // They are about no item of their own.
+            [
+                (page.item.as_mut(), &mut page.content),
+                (None, &mut page.related),
+            ]
+        });
         let remembered = self
             .remembered
             .values_mut()
-            .map(|(_, (item, content))| (item, content));
+            .map(|(_, (item, content))| (item.as_mut(), content));
         for (about, content) in open.chain(remembered) {
-            for item in about.iter_mut().chain(content.all_mut()) {
+            for item in about.into_iter().chain(content.all_mut()) {
                 if item.id == item_id {
                     change(item);
                     if let Some(state) = &item.user_data {

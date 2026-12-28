@@ -755,6 +755,17 @@ impl Client {
         self.items("/Items", &parameters)
     }
 
+    /// Items like this one, as far as the server can tell.
+    pub fn similar(&self, item_id: &str) -> Result<Vec<Item>> {
+        let limit = [("limit", "16")];
+        Ok(self.items(&format!("/Items/{item_id}/Similar"), &limit)?.0)
+    }
+
+    /// The collections that an item is in. Servers before 12 cannot say.
+    pub fn collections_with(&self, item_id: &str) -> Result<Vec<Item>> {
+        Ok(self.items(&format!("/Items/{item_id}/Collections"), &[])?.0)
+    }
+
     /// The user's libraries (Movies, Shows, Music, ...).
     pub fn views(&self) -> Result<Vec<Item>> {
         Ok(self.items("/UserViews", &[])?.0)

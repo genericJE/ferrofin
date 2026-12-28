@@ -2,14 +2,13 @@
 
 use super::AppView;
 use super::playback::clock;
-use super::widgets::{ROW_GAP, row_title};
 use crate::api::{Chapter, Item};
 use crate::images;
 use crate::text::{tr, tr_with};
 use crate::theme::theme;
 use gpui::{Context, Div, ObjectFit, div, img, prelude::*, px, rgb};
 
-/// The number of the row on the item's page; the cast is number 0.
+/// The number of the row on the item's page.
 const CHAPTER_ROW: usize = 1;
 /// Size of a chapter's picture, in the shape of the screen.
 const CHAPTER_ART: (f32, f32) = (208., 117.);
@@ -75,7 +74,6 @@ impl AppView {
                 .into_any_element()
         });
         let cards = cards.collect();
-        let row = self.card_row(CHAPTER_ROW, row_title(tr("Chapters")), cards);
-        Some(row.pt_3().pb(px(ROW_GAP)))
+        Some(self.item_row(CHAPTER_ROW, tr("Chapters"), cards))
     }
 }

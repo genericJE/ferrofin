@@ -63,6 +63,7 @@ impl AppView {
         match item.kind.as_str() {
             "Series" => {
                 let id = self.page(cx, Kind::Series, &item.name, Some(target.clone()));
+                self.load_related(id, item, cx);
                 let series_id = target.id.clone();
                 self.load(
                     id,
@@ -122,6 +123,7 @@ impl AppView {
             }
             "MusicAlbum" => {
                 let id = self.page(cx, Kind::Album, &item.name, Some(target.clone()));
+                self.load_related(id, item, cx);
                 let album_id = target.id.clone();
                 self.load(
                     id,
@@ -161,6 +163,7 @@ impl AppView {
             "Audio" => self.play(vec![target], 0, false, window, cx),
             _ if item.is_video() => {
                 let id = self.page(cx, Kind::Detail, &item.name, Some(target.clone()));
+                self.load_related(id, item, cx);
                 let item_id = target.id.clone();
                 self.load(
                     id,
@@ -590,6 +593,7 @@ impl AppView {
             .child(actions)
             .children(chapters)
             .children(self.render_cast(&details.people, cx))
+            .children(self.render_related(cx))
             .into_any_element()
     }
 
@@ -775,6 +779,7 @@ impl AppView {
             return column
                 .child(list)
                 .children(self.render_cast(&details.people, cx))
+                .children(self.render_related(cx))
                 .into_any_element();
         }
 
@@ -865,7 +870,10 @@ impl AppView {
                 .child(self.download_action(child, cx)),
             );
         }
-        column.child(list).into_any_element()
+        column
+            .child(list)
+            .children(self.render_related(cx))
+            .into_any_element()
     }
 }
 
