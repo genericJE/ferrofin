@@ -192,6 +192,15 @@ pub struct Details {
     pub people: Vec<Person>,
     /// Where a film was made, or a person was born.
     pub production_locations: Vec<String>,
+    /// The item on other sites, such as IMDb.
+    pub external_urls: Vec<WebLink>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct WebLink {
+    pub name: String,
+    pub url: String,
 }
 
 /// Someone who took part in an item, and as what.
@@ -505,7 +514,7 @@ pub struct Client {
 const FIELDS: &str =
     "Overview,PrimaryImageAspectRatio,ChildCount,Genres,DateCreated,DateLastMediaAdded";
 /// What `Details` needs on top.
-const DETAIL_FIELDS: &str = "Taglines,Studios,Tags,People,ProductionLocations";
+const DETAIL_FIELDS: &str = "Taglines,Studios,Tags,People,ProductionLocations,ExternalUrls";
 
 /// Set when a request could not reach the server at all, cleared by the
 /// next one that does. While set, requests fail at once instead of each

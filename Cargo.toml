@@ -18,6 +18,8 @@ gpui = "0.3.0"
 # is a download of its own.
 gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
 image = "0.25"
+# For the time of day where the user is; gpui brings the same version along.
+jiff = "0.2"
 libmpv2-sys = { version = "4", optional = true }
 redb = "5.0.1"
 serde = { version = "1.0.230", features = ["derive"] }

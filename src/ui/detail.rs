@@ -12,13 +12,14 @@ use crate::assets;
 use crate::downloads::State;
 use crate::images;
 use crate::library::{self, Loaded};
-use crate::text::{tr, tr_with};
+use crate::text::{date, tr, tr_with};
 use crate::theme::theme;
 use crate::tooltip::Tip;
 use gpui::{
     AnyElement, App, ClickEvent, Context, Div, ObjectFit, SharedString, Window, div, img,
     linear_color_stop, linear_gradient, prelude::*, px, rgb,
 };
+use jiff::{SignedDuration, Zoned};
 
 /// Height of the picture behind an item's page, and how much of it shows.
 const BACKDROP_H: f32 = 480.;
@@ -52,6 +53,8 @@ enum Link {
     Query(Query),
     /// To a page of its own.
     Item(Box<Item>),
+    /// To a page on the web, opened in the browser.
+    Web(String),
 }
 
 impl AppView {
@@ -385,6 +388,11 @@ impl AppView {
                 .collect()
         };
         let tags = details.tags.iter();
+        // The addresses come from the server: nothing but web pages.
+        let sites = details
+            .external_urls
+            .iter()
+            .filter(|site| site.url.starts_with("https://") || site.url.starts_with("http://"));
         let lines = [
             ("Genres", filed("GenreIds", &details.genre_items)),
             ("Directors", made("Director")),
@@ -393,6 +401,12 @@ impl AppView {
             (
                 "Tags",
                 tags.map(|tag| (tag.clone(), Link::Query(alike("Tags", tag))))
+                    .collect(),
+            ),
+            (
+                "Links",
+                sites
+                    .map(|site| (site.name.clone(), Link::Web(site.url.clone())))
                     .collect(),
             ),
         ];
@@ -416,6 +430,7 @@ impl AppView {
                             .on_click(cx.listener(move |this, _, window, cx| match &link {
                                 Link::Query(query) => this.open_query(&title, query.clone(), cx),
                                 Link::Item(item) => this.open_item(item, window, cx),
+                                Link::Web(url) => cx.open_url(url),
                             })),
                     )
                     .child(comma)
@@ -463,8 +478,8 @@ impl AppView {
         } else {
             Vec::new()
         };
-        if let Some(year) = item.production_year.filter(|_| !is_person) {
-            facts.push(year.to_string());
+        if !is_person {
+            facts.extend(released(item));
         }
         if let Some(runtime) = item.runtime_secs() {
             facts.push(tr_with("{0} min", &[&(runtime / 60.0).round()]));
@@ -474,6 +489,16 @@ impl AppView {
         }
         if let Some(rating) = item.community_rating {
             facts.push(format!("★ {rating:.1}"));
+        }
+        if let Some(rating) = item.critic_rating {
+            facts.push(tr_with("Critics {0}%", &[&rating.round()]));
+        }
+        if item.is_video()
+            && let Some(runtime) = item.runtime_secs()
+        {
+            let left = (runtime - item.resume_secs()).max(0.);
+            let end = Zoned::now().saturating_add(SignedDuration::from_secs(left as i64));
+            facts.push(tr_with("Ends at {0}", &[&end.strftime("%H:%M")]));
         }
         // Episodes and seasons show where they belong as links instead.
         let parents = self.render_parents(item, false, cx);
@@ -842,6 +867,28 @@ impl AppView {
     }
 }
 
+/// When an item came out: the day of a film or an episode, the years a show
+/// ran, and otherwise the year.
+fn released(item: &Item) -> Option<String> {
+    let year = item.production_year;
+    match item.kind.as_str() {
+        "Movie" | "Episode" => item.premiere_date.as_deref().and_then(date),
+        "Series" => {
+            let began = year?;
+            let ended = item.end_date.as_deref().and_then(|end| end.get(..4));
+            match (item.status.as_deref(), ended) {
+                (Some("Continuing"), _) => Some(tr_with("{0} to today", &[&began])),
+                // All in one year.
+                (_, Some(ended)) if ended == began.to_string() => None,
+                (_, Some(ended)) => Some(format!("{began} – {ended}")),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+    .or_else(|| year.map(|year| year.to_string()))
+}
+
 /// The show and the season an episode or a season belongs to, as items
 /// that can be opened. They carry only what the child knows about them;
 /// their pages fetch the rest.
@@ -891,4 +938,28 @@ fn saved_in_full(item_id: &str) -> (Option<Item>, Details) {
     library::saved_full_item(item_id)
         .map(|full| (Some(full.item), full.details))
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shows_tell_the_years_they_ran() {
+        let show = |status: &str, end: Option<&str>| {
+            released(&Item {
+                kind: "Series".into(),
+                production_year: Some(2010),
+                status: Some(status.into()),
+                end_date: end.map(String::from),
+                ..Item::default()
+            })
+        };
+        let ended = show("Ended", Some("2016-03-01T00:00:00.0000000Z"));
+        assert_eq!(ended.as_deref(), Some("2010 – 2016"));
+        let one_year = show("Ended", Some("2010-12-01T00:00:00.0000000Z"));
+        assert_eq!(one_year.as_deref(), Some("2010"));
+        assert_eq!(show("Continuing", None).as_deref(), Some("2010 to today"));
+        assert_eq!(show("Ended", None).as_deref(), Some("2010"));
+    }
 }
