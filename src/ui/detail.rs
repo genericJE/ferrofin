@@ -239,7 +239,9 @@ impl AppView {
             matches!(page.kind, Kind::Series | Kind::Season)
                 && page.item.as_ref().is_some_and(|item| item.id == parent.id)
         });
-        match open {
+        // Those below the results of a search are only there to go back to.
+        let results = self.results_at();
+        match open.filter(|index| Some(*index) > results) {
             Some(index) => {
                 self.clear_player_error(cx);
                 self.pages.truncate(index + 1);

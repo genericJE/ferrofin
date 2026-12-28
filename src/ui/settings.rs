@@ -85,13 +85,17 @@ impl AppView {
     pub(super) fn open_settings(&mut self, cx: &mut Context<Self>) {
         self.close_pages(cx);
         self.page(cx, Kind::Settings, tr("Settings"), None);
-        // The subtitle preview runs a small player of its own, so it only
-        // exists while this page is open.
+        self.start_preview(cx);
+        self.refresh_stats(cx);
+        cx.notify();
+    }
+
+    /// The subtitle preview runs a small player of its own, so it only
+    /// exists while the settings are on screen.
+    pub(super) fn start_preview(&mut self, cx: &mut Context<Self>) {
         let preview = cx.new(|cx| Preview::new(&self.config.subtitle_style, cx));
         let redraw = cx.observe(&preview, |_, _, cx| cx.notify());
         self.preview = Some((preview, redraw));
-        self.refresh_stats(cx);
-        cx.notify();
     }
 
     /// Recounts saved items and poster files in the background.

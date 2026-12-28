@@ -45,6 +45,7 @@ use gpui::{
 };
 use item_menu::ItemMenu;
 use listing::Listing;
+use search::Search;
 use selectable::Selectable;
 use settings::Stats;
 use std::collections::HashMap;
@@ -201,8 +202,8 @@ pub struct AppView {
     /// Watch states changed here, and when. An answer the server was
     /// already preparing then does not know of them yet.
     edited: HashMap<String, (Instant, UserData)>,
-    /// What was searched for, if the first of `pages` shows its results.
-    searching: Option<String>,
+    /// The search whose results are among `pages`, if there is one.
+    searching: Option<Search>,
     /// Counts changes to the search field, so that only the last of
     /// several in quick succession is acted on.
     search_edits: usize,
@@ -662,7 +663,15 @@ impl AppView {
 
     fn back(&mut self, cx: &mut Context<Self>) {
         self.clear_player_error(cx);
-        if self.pages.len() > 1 {
+        if self.pages.len() < 2 {
+            return;
+        }
+        if self.results_at() == Some(self.pages.len() - 1) {
+            // Back from the results, what was searched for is done with.
+            self.search_edits += 1;
+            self.search.update(cx, |field, cx| field.reset(cx));
+            self.close_results(cx);
+        } else {
             self.pages.pop();
             cx.notify();
         }
