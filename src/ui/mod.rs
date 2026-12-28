@@ -16,6 +16,7 @@ mod person;
 mod playback;
 mod related;
 mod search;
+mod selectable;
 mod session;
 mod settings;
 mod toast;
@@ -44,6 +45,7 @@ use gpui::{
 };
 use item_menu::ItemMenu;
 use listing::Listing;
+use selectable::Selectable;
 use settings::Stats;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -226,6 +228,8 @@ pub struct AppView {
     track_menu: Option<&'static str>,
     /// What is open in front of the page.
     dialog: Option<Dialog>,
+    /// What is selected of the text in it.
+    dialog_text: Selectable,
     /// The menu open at the pointer.
     item_menu: Option<ItemMenu>,
     /// What was just done, and what will take the word on it away.
@@ -416,6 +420,7 @@ impl AppView {
             preview: None,
             subtitle_fonts,
             dialog: None,
+            dialog_text: Selectable::default(),
             item_menu: None,
             toast: None,
             open_menu: None,

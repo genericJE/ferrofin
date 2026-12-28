@@ -4,11 +4,12 @@ use super::AppView;
 use super::media_info::MediaInfo;
 use super::widgets::icon_button;
 use crate::assets;
+use crate::keys;
 use crate::text::tr;
 use crate::theme::theme;
 use gpui::{
-    AnyElement, Context, KeyDownEvent, MouseButton, SharedString, Window, anchored, deferred, div,
-    point, prelude::*, px, rgb, rgba,
+    AnyElement, ClipboardItem, Context, KeyDownEvent, MouseButton, MouseMoveEvent, Window,
+    anchored, deferred, div, point, prelude::*, px, rgb, rgba,
 };
 
 const DIALOG_W: f32 = 640.;
@@ -28,6 +29,7 @@ impl AppView {
     ) {
         self.open_menu = None;
         self.dialog = Some(dialog);
+        self.dialog_text.clear();
         // So that the escape key gets here.
         window.focus(&self.focus, cx);
         cx.notify();
@@ -39,9 +41,30 @@ impl AppView {
     }
 
     fn dialog_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if event.keystroke.key == "escape" {
-            cx.stop_propagation();
-            self.close_dialog(cx);
+        let command = event.keystroke.modifiers.secondary(cx);
+        match event.keystroke.key.as_str() {
+            "escape" => self.close_dialog(cx),
+            "c" if command => self.copy_dialog_text(cx),
+            "a" if command => self.select_dialog_text(cx),
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    fn copy_dialog_text(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = self.dialog_text.selected() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    fn select_dialog_text(&mut self, cx: &mut Context<Self>) {
+        self.dialog_text.select_all();
+        cx.notify();
+    }
+
+    fn drag_dialog_text(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog_text.drag(event) {
+            cx.notify();
         }
     }
 
@@ -51,8 +74,14 @@ impl AppView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let (title, body): (SharedString, _) = match self.dialog.as_ref()? {
-            Dialog::MediaInfo(info) => (info.title().into(), info.render(cx)),
+        let text = &self.dialog_text;
+        text.begin();
+        let (title, body) = match self.dialog.as_ref()? {
+            Dialog::MediaInfo(info) => {
+                // In the order they are read in.
+                let title = text.piece(info.title(), "\n\n");
+                (title, info.render(text, cx))
+            }
         };
         let room = window.viewport_size();
         let margin = px(2. * DIALOG_MARGIN);
@@ -67,7 +96,15 @@ impl AppView {
             .border_color(rgb(theme().raised))
             .shadow_lg()
             .occlude()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event, _, cx| {
+                    cx.stop_propagation();
+                    this.dialog_text.press(event);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(Self::drag_dialog_text))
             .child(
                 div()
                     .flex_none()
@@ -81,6 +118,7 @@ impl AppView {
                             .min_w(px(0.))
                             .truncate()
                             .text_lg()
+                            .cursor_text()
                             .child(title),
                     )
                     .child(
@@ -108,6 +146,11 @@ impl AppView {
             .occlude()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::dialog_key))
+            // On a Mac these come from the Edit menu.
+            .on_action(cx.listener(|this, _: &keys::Copy, _, cx| this.copy_dialog_text(cx)))
+            .on_action(cx.listener(|this, _: &keys::SelectAll, _, cx| this.select_dialog_text(cx)))
+            // Drawn past the edge of the panel, it goes on.
+            .on_mouse_move(cx.listener(Self::drag_dialog_text))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.close_dialog(cx)),

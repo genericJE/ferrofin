@@ -3,6 +3,7 @@
 
 use super::AppView;
 use super::dialog::Dialog;
+use super::selectable::Selectable;
 use super::widgets::tabs;
 use crate::api::{Item, MediaSource, MediaStream};
 use crate::languages;
@@ -59,6 +60,7 @@ impl AppView {
                     && info.item.id == id
                 {
                     info.sources = Some(sources.map(|loaded| loaded.data));
+                    this.dialog_text.clear();
                     cx.notify();
                 }
             });
@@ -69,6 +71,7 @@ impl AppView {
     fn pick_version(&mut self, version: usize, cx: &mut Context<Self>) {
         if let Some(Dialog::MediaInfo(info)) = &mut self.dialog {
             info.version = version;
+            self.dialog_text.clear();
             cx.notify();
         }
     }
@@ -79,8 +82,14 @@ impl MediaInfo {
         self.item.name.clone()
     }
 
-    pub(super) fn render(&self, cx: &mut Context<AppView>) -> AnyElement {
-        let note = |text: String| div().text_color(rgb(theme().muted)).child(text);
+    pub(super) fn render(&self, text: &Selectable, cx: &mut Context<AppView>) -> AnyElement {
+        let note = |note: String| {
+            let note = text.piece(note, "\n");
+            div()
+                .text_color(rgb(theme().muted))
+                .cursor_text()
+                .child(note)
+        };
         let sources = match &self.sources {
             None => return note(tr("Loading…").into()).into_any_element(),
             Some(Err(error)) => return note(error.to_string()).into_any_element(),
@@ -108,7 +117,13 @@ impl MediaInfo {
             ));
         }
         for group in groups(source) {
-            let facts = group.facts.into_iter().map(|(label, value)| {
+            let title = text.piece(group.title, "\n");
+            let last = group.facts.len().saturating_sub(1);
+            let facts = group.facts.into_iter().enumerate();
+            let facts = facts.map(|(index, (label, value))| {
+                // An empty line between the groups, when copied.
+                let end = if index == last { "\n\n" } else { "\n" };
+                let (label, value) = (text.piece(tr(label), ": "), text.piece(value, end));
                 div()
                     .flex()
                     .gap_3()
@@ -117,17 +132,23 @@ impl MediaInfo {
                             .w(px(LABEL_W))
                             .flex_none()
                             .text_color(rgb(theme().muted))
-                            .child(tr(label)),
+                            .cursor_text()
+                            .child(label),
                     )
                     // Wraps, as paths can be long.
-                    .child(div().flex_1().min_w(px(0.)).child(value))
+                    .child(div().flex_1().min_w(px(0.)).cursor_text().child(value))
             });
             body = body.child(
                 div()
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(group.title))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor_text()
+                            .child(title),
+                    )
                     .children(facts),
             );
         }
