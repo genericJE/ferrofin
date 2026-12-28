@@ -619,6 +619,37 @@ pub(super) fn card_with(
         .into_any_element()
 }
 
+/// A line of tabs, of which the one at `current` is shown.
+pub(super) fn tabs(
+    id: &'static str,
+    names: &[String],
+    current: usize,
+    on_pick: fn(&mut AppView, usize, &mut Context<AppView>),
+    cx: &mut Context<AppView>,
+) -> Div {
+    let tabs = names.iter().enumerate().map(|(index, name)| {
+        let shown = index == current;
+        let tab = div()
+            .id((id, index))
+            .pb_1()
+            .border_b_2()
+            .border_color(rgba(0x00000000))
+            .cursor_pointer()
+            .max_w(px(240.))
+            .truncate()
+            .child(name.clone());
+        if shown {
+            tab.border_color(rgb(theme().accent))
+        } else {
+            tab.text_color(rgb(theme().muted))
+                .hover(|tab| tab.text_color(rgb(theme().text)))
+                .on_click(cx.listener(move |this, _, _, cx| on_pick(this, index, cx)))
+        }
+    });
+    let tabs: Vec<_> = tabs.collect();
+    div().flex().flex_wrap().gap_4().children(tabs)
+}
+
 /// The title above a row of cards.
 pub(super) fn row_title(title: impl Into<SharedString>) -> Div {
     div().text_lg().child(title.into())

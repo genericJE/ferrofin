@@ -311,8 +311,22 @@ pub struct FullItem {
     pub details: Details,
 }
 
+/// One version of an item: a file, and what is in it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct MediaSource {
+    pub name: Option<String>,
+    pub path: Option<String>,
+    pub container: Option<String>,
+    /// In bytes.
+    pub size: Option<i64>,
+    /// In bits per second, as those of the streams are.
+    pub bitrate: Option<i64>,
+    pub media_streams: Vec<MediaStream>,
+}
+
 /// One track inside a media file: video, audio or subtitle.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct MediaStream {
     pub index: i32,
@@ -322,6 +336,18 @@ pub struct MediaStream {
     pub language: Option<String>,
     pub title: Option<String>,
     pub codec: Option<String>,
+    pub profile: Option<String>,
+    pub bit_rate: Option<i64>,
+    pub bit_depth: Option<i32>,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub aspect_ratio: Option<String>,
+    pub average_frame_rate: Option<f64>,
+    /// "SDR", "HDR10", "DOVI", ...
+    pub video_range_type: Option<String>,
+    pub channels: Option<u32>,
+    pub sample_rate: Option<i32>,
+    pub is_default: bool,
     pub is_forced: bool,
     /// Stored as its own file on the server, not inside the media file.
     pub is_external: bool,
@@ -478,6 +504,12 @@ pub fn pick_audio_stream(streams: &[MediaStream], language: &Language) -> Option
 #[serde(default, rename_all = "PascalCase")]
 struct StreamsResponse {
     media_streams: Vec<MediaStream>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "PascalCase")]
+struct SourcesResponse {
+    media_sources: Vec<MediaSource>,
 }
 
 #[derive(Deserialize, Default)]
@@ -984,6 +1016,12 @@ impl Client {
             "{}/Items/{item_id}/Images/Chapter/{index}?maxWidth=480&quality=80&tag={tag}",
             self.base
         )
+    }
+
+    /// The versions of an item, each with what is in its file.
+    pub fn media_sources(&self, item_id: &str) -> Result<Vec<MediaSource>> {
+        let response: SourcesResponse = self.single(item_id, "MediaSources")?;
+        Ok(response.media_sources)
     }
 
     /// The tracks inside an item's media file.

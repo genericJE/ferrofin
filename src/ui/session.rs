@@ -321,6 +321,7 @@ impl AppView {
         self.views.clear();
         self.remembered.clear();
         self.edited.clear();
+        self.dialog = None;
         self.close_pages(cx);
         self.show_video = false;
         cx.notify();

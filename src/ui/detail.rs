@@ -3,8 +3,8 @@
 use super::person::{credited, life};
 use super::playback::clock;
 use super::widgets::{
-    action_button, art_width, episode_label, lead_cell, list_row, play_art, poster, row_art,
-    runtime_cell, watched_badge, watched_tip,
+    action_button, art_width, episode_label, icon_button, lead_cell, list_row, play_art, poster,
+    row_art, runtime_cell, watched_badge, watched_tip,
 };
 use super::{AppView, CARD_GAP, CARD_W, Content, Kind, PageData};
 use crate::api::{Client, Details, Item, Named, Query, Unreachable, WebLink};
@@ -588,7 +588,13 @@ impl AppView {
             .child(play.on_click(cx.listener(move |this, _, window, cx| {
                 this.play(queue.clone(), index, false, window, cx)
             })))
-            .child(self.download_controls(&item, cx));
+            .child(self.download_controls(&item, cx))
+            .child(
+                icon_button("media-info", assets::INFO, tr("Media info")).on_click(cx.listener({
+                    let item = item.clone();
+                    move |this, _, window, cx| this.open_media_info(&item, window, cx)
+                })),
+            );
         div()
             .id("detail")
             .size_full()

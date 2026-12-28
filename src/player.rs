@@ -77,8 +77,9 @@ struct RawTrack {
 }
 
 /// The codec as people know it: "TrueHD", not "truehd".
-fn codec_name(codec: &str) -> String {
+pub fn codec_name(codec: &str) -> String {
     match codec {
+        "h264" => "H.264",
         "truehd" => "TrueHD",
         "eac3" => "E-AC-3",
         "ac3" => "AC-3",
@@ -101,7 +102,7 @@ fn codec_name(codec: &str) -> String {
     .to_string()
 }
 
-fn channel_layout(channels: u32) -> String {
+pub fn channel_layout(channels: u32) -> String {
     match channels {
         1 => "mono".into(),
         2 => "stereo".into(),

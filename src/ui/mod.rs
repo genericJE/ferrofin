@@ -4,9 +4,11 @@
 
 mod chapters;
 mod detail;
+mod dialog;
 mod download_list;
 mod grid;
 mod home;
+mod media_info;
 mod person;
 mod playback;
 mod related;
@@ -29,6 +31,7 @@ use crate::text::{tr, tr_with};
 use crate::theme::theme;
 use crate::tooltip::Tip;
 use anyhow::Result;
+use dialog::Dialog;
 use download_list::Dragging;
 use gpui::{
     AnyElement, App, Axis, Context, Entity, FocusHandle, MouseButton, NativeView,
@@ -213,6 +216,8 @@ pub struct AppView {
     subtitle_fonts: &'static [(&'static str, Option<&'static str>)],
     /// Which track menu is open in the video player: "sub" or "audio".
     track_menu: Option<&'static str>,
+    /// What is open in front of the page.
+    dialog: Option<Dialog>,
     /// Which dropdown menu is open, by its id.
     open_menu: Option<&'static str>,
     /// Which filter's choices are listed next to the filter menu.
@@ -399,6 +404,7 @@ impl AppView {
             track_menu: None,
             preview: None,
             subtitle_fonts,
+            dialog: None,
             open_menu: None,
             open_filter: None,
             filter_scroll: ScrollHandle::new(),
@@ -634,16 +640,18 @@ impl AppView {
         }
     }
 
-    /// Whether the pages are what the window shows, rather than the login
-    /// or a video.
+    /// Whether the pages are what the window shows, rather than the login,
+    /// a video or something in front of them.
     fn browsing(&self, cx: &App) -> bool {
         let video = self.show_video && self.player.read(cx).is_video();
-        self.client.is_some() && !self.restoring && !video
+        self.client.is_some() && !self.restoring && !video && self.dialog.is_none()
     }
 
     /// For the shortcut and the menu: one page back.
     pub fn go_back(&mut self, cx: &mut Context<Self>) {
-        if self.browsing(cx) {
+        if self.dialog.is_some() {
+            self.close_dialog(cx);
+        } else if self.browsing(cx) {
             self.back(cx);
         }
     }
@@ -999,6 +1007,7 @@ impl Render for AppView {
                 cx.listener(|this, _, _, cx| this.go_back(cx)),
             )
             .child(body)
+            .children(self.render_dialog(window, cx))
     }
 }
 

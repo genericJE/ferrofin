@@ -14,11 +14,13 @@ pub const PREVIOUS: &str = "icons/previous.svg";
 pub const ARROW_UP: &str = "icons/arrow-up.svg";
 pub const CLOSE: &str = "icons/close.svg";
 pub const FILTER: &str = "icons/filter.svg";
+pub const INFO: &str = "icons/info.svg";
 pub const SORT: &str = "icons/sort.svg";
 pub const DOWNLOAD: &str = "icons/download.svg";
 pub const RETRY: &str = "icons/retry.svg";
 
-const ICONS: [(&str, &[u8]); 12] = [
+const ICONS: [(&str, &[u8]); 13] = [
+    (INFO, include_bytes!("../assets/icons/info.svg")),
     (RETRY, include_bytes!("../assets/icons/retry.svg")),
     (DOWNLOAD, include_bytes!("../assets/icons/download.svg")),
     (SORT, include_bytes!("../assets/icons/sort.svg")),

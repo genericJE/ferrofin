@@ -3,7 +3,7 @@
 //! the same request is answered from there, so anything that was synced or
 //! seen before can still be browsed offline.
 
-use crate::api::{self, Client, Details, FullItem, Item, Unreachable};
+use crate::api::{self, Client, Details, FullItem, Item, MediaSource, Unreachable};
 use crate::images;
 use crate::store::{self, Pending, Placement};
 use crate::text::{tr, tr_with};
@@ -189,6 +189,16 @@ pub fn saved_full_item(item_id: &str) -> Option<FullItem> {
         full.item.user_data = listed.user_data;
     }
     Some(full)
+}
+
+/// The files of an item. Those looked at before are also known offline.
+pub fn media_sources(client: &Client, item_id: &str) -> Result<Loaded<Vec<MediaSource>>> {
+    let key = format!("media:{item_id}");
+    resolve(
+        client.media_sources(item_id),
+        |sources| cache_json(&key, sources),
+        || cached_json(&key),
+    )
 }
 
 pub fn seasons(client: &Client, series_id: &str) -> Result<Loaded<Vec<Item>>> {
