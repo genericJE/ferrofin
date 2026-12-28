@@ -9,6 +9,7 @@ mod download_list;
 mod grid;
 mod home;
 mod item_menu;
+mod listing;
 mod media_info;
 mod person;
 mod playback;
@@ -41,6 +42,7 @@ use gpui::{
     UniformListScrollHandle, Window, WindowBackgroundAppearance, div, prelude::*, px, rgb,
 };
 use item_menu::ItemMenu;
+use listing::Listing;
 use settings::Stats;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -135,6 +137,8 @@ struct Page {
     content: Content,
     /// Rows of items that have to do with the one the page is about.
     related: Content,
+    /// How to get more of what it lists, if that comes in parts.
+    listing: Option<Listing>,
     loading: bool,
     /// The content came from the local copy because the server is unreachable.
     offline: bool,
@@ -460,6 +464,7 @@ impl AppView {
             item,
             content: Content::default(),
             related: Content::default(),
+            listing: None,
             offline: false,
             error: None,
             scroll: UniformListScrollHandle::new(),

@@ -280,6 +280,13 @@ impl Query {
         self
     }
 
+    /// The types it is limited to.
+    pub fn types(&self) -> Option<&str> {
+        let types = |(name, _): &&(&str, String)| *name == "IncludeItemTypes";
+        let types = self.parameters.iter().find(types);
+        types.map(|(_, types)| types.as_str())
+    }
+
     /// Tells it from every other query.
     pub fn key(&self) -> String {
         let parts = self.parameters.iter();
@@ -300,6 +307,14 @@ impl Default for Query {
             ],
         }
     }
+}
+
+/// What the items of some types can be filtered by.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct FilterChoices {
+    pub genres: Vec<String>,
+    pub years: Vec<i32>,
 }
 
 /// An item with its details, as the server sends one asked for by its id.
@@ -794,6 +809,14 @@ impl Client {
                 .map(|(name, value)| (*name, value.as_str())),
         );
         self.items("/Items", &parameters)
+    }
+
+    /// The genres and years there are among items of the types that `query`
+    /// is limited to.
+    pub fn filter_choices(&self, query: &Query) -> Result<FilterChoices> {
+        let mut parameters = vec![("userId", self.user_id.as_str())];
+        parameters.extend(query.types().map(|types| ("includeItemTypes", types)));
+        self.get("/Items/Filters", &parameters)
     }
 
     /// Items like this one, as far as the server can tell.

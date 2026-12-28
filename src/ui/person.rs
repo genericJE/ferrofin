@@ -6,6 +6,7 @@ use super::widgets::{ROW_GAP, Shape, card, card_with, row_title};
 use super::{AppView, CARD_W, Content, Kind, Sections};
 use crate::api::{Client, Details, Item, Person, Query, Unreachable};
 use crate::library::Loaded;
+use crate::sort::{Sort, SortBy};
 use crate::text::{date, tr, tr_with};
 use crate::theme::theme;
 use anyhow::Result;
@@ -22,19 +23,22 @@ const ROW_ITEMS: usize = 50;
 /// The number of the row of people on an item's page.
 const CAST_ROW: usize = 0;
 
-/// Everything of a type that a person took part in, newest first.
+/// What a person took part in is listed newest first.
+const NEWEST_FIRST: Sort = Sort {
+    by: SortBy::Released,
+    reversed: false,
+};
+
+/// Everything of a type that a person took part in.
 fn works(person_id: &str, types: &str) -> Query {
-    Query::of_types(types)
-        .with("PersonIds", person_id)
-        .with("SortBy", "PremiereDate,ProductionYear,SortName")
-        .with("SortOrder", "Descending")
+    Query::of_types(types).with("PersonIds", person_id)
 }
 
 /// The rows of a person's page that have anything in them.
 fn rows(client: &Client, person_id: &str) -> Result<Loaded<Sections>> {
     let mut rows = Vec::new();
     for (title, types) in ROWS {
-        match client.list(&works(person_id, types), 0, ROW_ITEMS) {
+        match client.list(&NEWEST_FIRST.ask(works(person_id, types)), 0, ROW_ITEMS) {
             Ok((items, _)) if items.is_empty() => {}
             Ok((items, _)) => rows.push((title.to_string(), items)),
             Err(error) if error.is::<Unreachable>() => {
@@ -113,9 +117,9 @@ impl AppView {
                 .id(title)
                 .cursor_pointer()
                 .hover(|style| style.text_color(rgb(theme().accent)))
-                .on_click(
-                    cx.listener(move |this, _, _, cx| this.open_query(&name, whole.clone(), cx)),
-                );
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_query(&name, whole.clone(), NEWEST_FIRST, cx)
+                }));
             // The title is as wide as its text, not as the page.
             let title = div().flex().child(title);
             column = column.child(self.card_row(index, title, cards));

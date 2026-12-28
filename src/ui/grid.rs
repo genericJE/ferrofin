@@ -3,12 +3,12 @@
 
 use super::widgets::{MENU_ROW_H, Shape, card, menu_box, menu_row};
 use super::{AppView, CARD_GAP, Content, ICON_BUTTON, Kind, Page, SORTS_SETTING};
-use crate::api::{Item, Query};
+use crate::api::Item;
 use crate::assets;
 use crate::downloads::State;
 use crate::filter::{self, Filter, Watched};
 use crate::library::{self, Loaded};
-use crate::sort::SortBy;
+use crate::sort::{Sort, SortBy};
 use crate::store;
 use crate::text::{tr, tr_with};
 use crate::theme::theme;
@@ -51,6 +51,19 @@ const FILTER_LIST_W: f32 = 200.;
 const FILTER_LIST_MAX_H: f32 = 480.;
 /// The space around the rows, and between the two.
 const FILTER_PAD: f32 = 5.;
+
+/// The id of the filter button's menu.
+const FILTERS: &str = "filters";
+
+/// How a grid is sorted and filtered.
+struct Narrowing {
+    sort: Sort,
+    filter: Filter,
+    /// It lists shows only.
+    shows: bool,
+    /// The server does it rather than this computer.
+    by_server: bool,
+}
 
 /// One filter in the menu: its name, what is chosen, and the choices.
 struct FilterList {
@@ -114,28 +127,6 @@ impl AppView {
             cx,
             move || library::saved_library(&saved),
             move |start| library::library_page(&client, &view, start, GRID_PAGE),
-        );
-    }
-
-    /// Opens a page of everything a query finds. Only libraries are kept
-    /// for when the server cannot be reached.
-    pub(super) fn open_query(&mut self, title: &str, query: Query, cx: &mut Context<Self>) {
-        let Some(client) = self.client.clone() else {
-            return;
-        };
-        let id = self.page(cx, Kind::Grid, title, None);
-        self.fill_grid(
-            id,
-            format!("query:{}", query.key()),
-            cx,
-            || None,
-            move |start| {
-                let data = client.list(&query, start, GRID_PAGE)?;
-                Ok(Loaded {
-                    data,
-                    offline: false,
-                })
-            },
         );
     }
 
@@ -216,6 +207,25 @@ impl AppView {
         cx.notify();
     }
 
+    /// How what is on screen is sorted and filtered, if it can be.
+    fn narrowing(&self) -> Option<Narrowing> {
+        if let Some(listing) = &self.pages.last()?.listing {
+            return Some(Narrowing {
+                sort: listing.sort,
+                filter: listing.filter.clone(),
+                shows: listing.of_shows(),
+                by_server: true,
+            });
+        }
+        let view = self.filterable()?;
+        Some(Narrowing {
+            sort: self.sorts.get(&view.id).copied().unwrap_or_default(),
+            filter: self.filters.get(&view.id).cloned().unwrap_or_default(),
+            shows: view.collection_type.as_deref() == Some("tvshows"),
+            by_server: false,
+        })
+    }
+
     /// The library of films or shows on screen, which can be filtered and
     /// sorted.
     fn filterable(&self) -> Option<&Item> {
@@ -257,6 +267,9 @@ impl AppView {
     }
 
     fn change_filter(&mut self, change: impl FnOnce(&mut Filter), cx: &mut Context<Self>) {
+        if self.pages.last().is_some_and(|page| page.listing.is_some()) {
+            return self.change_listing(|listing| change(&mut listing.filter), cx);
+        }
         let Some(id) = self.filterable().map(|view| view.id.clone()) else {
             return;
         };
@@ -268,6 +281,9 @@ impl AppView {
     }
 
     fn change_sort(&mut self, by: SortBy, cx: &mut Context<Self>) {
+        if self.pages.last().is_some_and(|page| page.listing.is_some()) {
+            return self.change_listing(|listing| listing.sort = listing.sort.pick(by), cx);
+        }
         let Some(id) = self.filterable().map(|view| view.id.clone()) else {
             return;
         };
@@ -322,7 +338,12 @@ impl AppView {
                 button.bg(rgb(theme().hover))
             })
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle_menu(id, cx)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_menu(id, cx);
+                if id == FILTERS {
+                    this.fetch_choices(cx);
+                }
+            }))
             .child(svg().path(icon).size(px(18.)).text_color(rgb(if lit {
                 theme().accent
             } else {
@@ -368,9 +389,7 @@ impl AppView {
     /// arrow shows which way round the current order goes.
     pub(super) fn render_sort(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
         const ID: &str = "sort";
-        let view = self.filterable()?;
-        let sort = self.sorts.get(&view.id).copied().unwrap_or_default();
-        let shows = view.collection_type.as_deref() == Some("tvshows");
+        let Narrowing { sort, shows, .. } = self.narrowing()?;
         let button = self.library_button(ID, assets::SORT, "Sort", false, cx);
         if self.open_menu != Some(ID) {
             return Some(button);
@@ -401,9 +420,13 @@ impl AppView {
     /// The button at the top of a library of films or shows that opens
     /// the menu to filter it. It lights up while a filter is set.
     pub(super) fn render_filters(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
-        const ID: &str = "filters";
-        let view = self.filterable()?;
-        let filter = self.filters.get(&view.id).cloned().unwrap_or_default();
+        const ID: &str = FILTERS;
+        let Narrowing {
+            filter,
+            shows,
+            by_server,
+            ..
+        } = self.narrowing()?;
         let button = self.library_button(ID, assets::FILTER, "Filter", !filter.is_empty(), cx);
         if self.open_menu != Some(ID) {
             return Some(button);
@@ -411,16 +434,17 @@ impl AppView {
 
         // Offer what there is, and always the current choice, which may
         // not have been loaded yet.
-        let items = &self.pages.last()?.content.items;
+        let page = self.pages.last()?;
+        let items = &page.content.items;
+        let choices = page.listing.as_ref().and_then(|l| l.choices.clone());
+        let choices = choices.unwrap_or_default();
         let mut genres = filter::genres(items);
+        genres.extend(choices.genres);
         genres.extend(filter.genre.clone());
         let mut decades = filter::decades(items);
+        decades.extend(choices.years.into_iter().map(filter::decade));
         decades.extend(filter.decade);
-        let watched: &[_] = if view.collection_type.as_deref() == Some("tvshows") {
-            &WATCHED_SHOWS
-        } else {
-            &WATCHED
-        };
+        let watched: &[_] = if shows { &WATCHED_SHOWS } else { &WATCHED };
 
         let status = watched
             .iter()
@@ -487,7 +511,9 @@ impl AppView {
             .on_click(cx.listener(|this, _, _, cx| {
                 this.change_filter(|filter| filter.downloaded = !filter.downloaded, cx)
             }));
-        menu = menu.child(no_list(downloaded, cx));
+        if !by_server {
+            menu = menu.child(no_list(downloaded, cx));
+        }
         if !filter.is_empty() {
             let clear = menu_row("filter-clear".into(), tr("Clear filters"))
                 .text_color(rgb(theme().muted))
@@ -520,6 +546,8 @@ impl AppView {
                 let (Some(page), Some(client)) = (this.pages.last(), this.client.clone()) else {
                     return Vec::new();
                 };
+                // Close to the end: time for more, if it is loaded in parts.
+                let near_end = range.end + 2 >= shown.len().div_ceil(cols);
                 let shape = Shape::of(&page.content.items);
                 let rows: Vec<Vec<Item>> = range
                     .map(|row| {
@@ -530,6 +558,9 @@ impl AppView {
                             .collect()
                     })
                     .collect();
+                if near_end {
+                    this.list_more(cx);
+                }
                 rows.into_iter()
                     .map(|row| {
                         div()

@@ -1,7 +1,8 @@
 //! The order a library is listed in. Like the filters this works on the
-//! loaded items, so it is immediate and the same offline.
+//! loaded items, so it is immediate and the same offline. For listings too
+//! long to load whole it is the server that sorts.
 
-use crate::api::Item;
+use crate::api::{Item, Query};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 
@@ -38,6 +39,23 @@ impl Sort {
     /// everything else starts with the newest or best.
     pub fn ascending(self) -> bool {
         matches!(self.by, SortBy::Name | SortBy::Length) != self.reversed
+    }
+
+    /// Has the server sort what `query` finds, the way `apply` would.
+    pub fn ask(self, query: Query) -> Query {
+        let by = match self.by {
+            SortBy::Name => "SortName",
+            SortBy::Added => "DateCreated,SortName",
+            SortBy::Released => "PremiereDate,ProductionYear,SortName",
+            SortBy::Rating => "CommunityRating,SortName",
+            SortBy::Length => "Runtime,SortName",
+        };
+        let order = if self.ascending() {
+            "Ascending"
+        } else {
+            "Descending"
+        };
+        query.with("SortBy", by).with("SortOrder", order)
     }
 
     /// Orders `places`, which point into `items` and start out by name.

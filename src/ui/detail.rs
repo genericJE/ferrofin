@@ -13,6 +13,7 @@ use crate::assets;
 use crate::downloads::State;
 use crate::images;
 use crate::library::{self, Loaded};
+use crate::sort::Sort;
 use crate::text::{date, tr, tr_with};
 use crate::theme::theme;
 use crate::tooltip::Tip;
@@ -451,7 +452,9 @@ impl AppView {
                             .hover(|style| style.text_color(rgb(theme().accent)))
                             .child(name)
                             .on_click(cx.listener(move |this, _, window, cx| match &link {
-                                Link::Query(query) => this.open_query(&title, query.clone(), cx),
+                                Link::Query(query) => {
+                                    this.open_query(&title, query.clone(), Sort::default(), cx)
+                                }
                                 Link::Item(item) => this.open_item(item, window, cx),
                                 Link::Web(url) => cx.open_url(url),
                             })),

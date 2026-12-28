@@ -1,8 +1,9 @@
 //! Narrowing down a library that is already loaded: which of its films or
 //! shows to list. Works on the items alone, so it is immediate and the
-//! same offline.
+//! same offline. For listings too long to load whole the server is told
+//! what to leave out.
 
-use crate::api::Item;
+use crate::api::{Item, Query};
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -30,6 +31,30 @@ impl Filter {
         *self == Self::default()
     }
 
+    /// Has the server leave out what this does. It cannot know what is
+    /// downloaded.
+    pub fn ask(&self, mut query: Query) -> Query {
+        if let Some(genre) = &self.genre {
+            query = query.with("Genres", genre);
+        }
+        if let Some(start) = self.decade {
+            let years: Vec<String> = (start..start + 10).map(|year| year.to_string()).collect();
+            query = query.with("Years", years.join(","));
+        }
+        if let Some(rating) = self.rating {
+            query = query.with("MinCommunityRating", rating.to_string());
+        }
+        if let Some(watched) = self.watched {
+            let state = match watched {
+                Watched::No => "IsUnplayed",
+                Watched::Started => "IsResumable",
+                Watched::Yes => "IsPlayed",
+            };
+            query = query.with("Filters", state);
+        }
+        query
+    }
+
     /// Whether to list `item`; `downloaded` says if it, or any of a show's
     /// episodes, is saved on this computer.
     pub fn matches(&self, item: &Item, downloaded: bool) -> bool {
@@ -52,7 +77,7 @@ impl Filter {
     }
 }
 
-fn decade(year: i32) -> i32 {
+pub fn decade(year: i32) -> i32 {
     year.div_euclid(10) * 10
 }
 
@@ -104,6 +129,29 @@ mod tests {
         assert!(!filter.matches(&film, true));
         // Nothing is known about it, so it cannot be what was asked for.
         assert!(!filter.matches(&Item::default(), true));
+    }
+
+    #[test]
+    fn asking_the_server() {
+        let filter = Filter {
+            genre: Some("Drama".into()),
+            decade: Some(1990),
+            watched: Some(Watched::No),
+            rating: Some(7),
+            downloaded: false,
+        };
+        let key = filter.ask(Query::default()).key();
+        for part in [
+            "Genres=Drama",
+            "Years=1990,1991,",
+            ",1999&",
+            "Filters=IsUnplayed",
+            "MinCommunityRating=7",
+        ] {
+            assert!(key.contains(part), "{part} missing from {key}");
+        }
+        let nothing = Filter::default().ask(Query::default());
+        assert_eq!(nothing, Query::default());
     }
 
     #[test]
