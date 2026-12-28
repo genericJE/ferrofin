@@ -179,6 +179,23 @@ impl Item {
     }
 }
 
+/// What only an item's own page shows. Listings do without it: it would
+/// make them, and the saved copy of the library, several times as large.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct Details {
+    pub taglines: Vec<String>,
+}
+
+/// An item with its details, as the server sends one asked for by its id.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FullItem {
+    #[serde(flatten)]
+    pub item: Item,
+    #[serde(flatten)]
+    pub details: Details,
+}
+
 /// One track inside a media file: video, audio or subtitle.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
@@ -406,6 +423,8 @@ pub struct Client {
 
 const FIELDS: &str =
     "Overview,PrimaryImageAspectRatio,ChildCount,Genres,DateCreated,DateLastMediaAdded";
+/// What `Details` needs on top.
+const DETAIL_FIELDS: &str = "Taglines";
 
 /// Set when a request could not reach the server at all, cleared by the
 /// next one that does. While set, requests fail at once instead of each
@@ -688,29 +707,34 @@ impl Client {
             .0)
     }
 
-    /// One item by its id, e.g. the show an episode belongs to.
-    pub fn item(&self, item_id: &str) -> Result<Item> {
-        let fields = ("Fields", FIELDS);
-        let legacy: Result<Item> = self.get(
+    /// What the server says about one item. That is everything it knows,
+    /// whatever `fields` are asked for; old servers go by them.
+    fn single<T: DeserializeOwned>(&self, item_id: &str, fields: &str) -> Result<T> {
+        let fields = ("Fields", fields);
+        let legacy = self.get(
             &format!("/Users/{}/Items/{item_id}", self.user_id),
             &[fields],
         );
-        let item = match legacy {
-            Ok(item) => item,
-            Err(error) if error.is::<Unreachable>() || error.is::<Unauthorized>() => {
-                return Err(error);
+        match legacy {
+            Err(error) if !error.is::<Unreachable>() && !error.is::<Unauthorized>() => {
+                // Newer servers serve single items from this path instead.
+                self.get(
+                    &format!("/Items/{item_id}"),
+                    &[("userId", &self.user_id), fields],
+                )
             }
-            // Newer servers serve single items from this path instead.
-            Err(_) => self.get(
-                &format!("/Items/{item_id}"),
-                &[("userId", &self.user_id), fields],
-            )?,
-        };
+            answer => answer,
+        }
+    }
+
+    /// One item by its id, with everything its page shows.
+    pub fn full_item(&self, item_id: &str) -> Result<FullItem> {
+        let full: FullItem = self.single(item_id, &format!("{FIELDS},{DETAIL_FIELDS}"))?;
         // Anything else is not the item: better to keep what is known.
-        if item.id != item_id || item.name.is_empty() {
+        if full.item.id != item_id || full.item.name.is_empty() {
             bail!(tr("The server did not return the item asked for"));
         }
-        Ok(item)
+        Ok(full)
     }
 
     pub fn seasons(&self, series_id: &str) -> Result<Vec<Item>> {
@@ -800,24 +824,34 @@ impl Client {
         ))
     }
 
+    /// URL of the wide picture for behind an item's page, its own or that
+    /// of the show it belongs to.
+    pub fn backdrop_url(&self, item: &Item) -> Option<String> {
+        let (id, tag) = match item.backdrop_image_tags.first() {
+            Some(tag) => (&item.id, tag),
+            None => (
+                item.parent_backdrop_item_id.as_ref()?,
+                item.parent_backdrop_image_tags.first()?,
+            ),
+        };
+        Some(format!(
+            "{}/Items/{id}/Images/Backdrop/0?maxWidth=1280&quality=80&tag={tag}",
+            self.base
+        ))
+    }
+
+    /// URL of the item's name as its makers draw it.
+    pub fn logo_url(&self, item: &Item) -> Option<String> {
+        let tag = item.image_tags.get("Logo")?;
+        Some(format!(
+            "{}/Items/{}/Images/Logo?maxWidth=640&quality=90&tag={tag}",
+            self.base, item.id
+        ))
+    }
+
     /// The tracks inside an item's media file.
     pub fn media_streams(&self, item_id: &str) -> Result<Vec<MediaStream>> {
-        let fields = ("Fields", "MediaStreams");
-        let legacy: Result<StreamsResponse> = self.get(
-            &format!("/Users/{}/Items/{item_id}", self.user_id),
-            &[fields],
-        );
-        let response = match legacy {
-            Ok(response) => response,
-            Err(error) if error.is::<Unreachable>() || error.is::<Unauthorized>() => {
-                return Err(error);
-            }
-            // Newer servers serve single items from this path instead.
-            Err(_) => self.get(
-                &format!("/Items/{item_id}"),
-                &[("userId", &self.user_id), fields],
-            )?,
-        };
+        let response: StreamsResponse = self.single(item_id, "MediaStreams")?;
         Ok(response.media_streams)
     }
 
@@ -933,6 +967,24 @@ mod tests {
         let old: Item = serde_json::from_str(old).unwrap();
         assert!(old.played() && !old.user_data.unwrap().is_favorite);
         assert!(old.album_artists.is_empty());
+    }
+
+    #[test]
+    fn a_full_item_is_an_item_with_details() {
+        let full: FullItem = serde_json::from_value(json!({
+            "Id": "m1",
+            "Name": "Amber Tide",
+            "RunTimeTicks": 10,
+            "CommunityRating": 7,
+            "Taglines": ["The sea remembers."],
+            "SomethingNew": { "Unknown": [1, 2] }
+        }))
+        .unwrap();
+        assert_eq!(full.item.name, "Amber Tide");
+        assert_eq!(full.item.community_rating, Some(7.0));
+        assert_eq!(full.details.taglines, ["The sea remembers."]);
+        let saved = serde_json::to_string(&full).unwrap();
+        assert_eq!(serde_json::from_str::<FullItem>(&saved).unwrap(), full);
     }
 
     #[test]

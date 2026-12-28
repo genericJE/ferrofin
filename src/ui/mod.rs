@@ -12,7 +12,7 @@ mod session;
 mod settings;
 mod widgets;
 
-use crate::api::{self, Client, Item, Unauthorized, UserData};
+use crate::api::{self, Client, Details, Item, Unauthorized, UserData};
 use crate::config::Config;
 use crate::downloads::{Downloads, State};
 use crate::filter::Filter;
@@ -79,6 +79,8 @@ struct Content {
     items: Vec<Item>,
     sections: Vec<(String, Vec<Item>)>,
     seasons: Vec<Item>,
+    /// More about the item the page is for.
+    details: Details,
 }
 
 impl Content {
@@ -86,6 +88,14 @@ impl Content {
         Self {
             items,
             ..Self::default()
+        }
+    }
+
+    /// The content of an item's page.
+    fn about(details: Details, items: Vec<Item>) -> Self {
+        Self {
+            details,
+            ..Self::of_items(items)
         }
     }
 
@@ -815,6 +825,7 @@ impl AppView {
                 .w(px(SCROLL_BAR_W))
         });
         let player_error = self.player.read(cx).error.clone();
+        let backdrop = self.render_backdrop(cx);
 
         let content = div()
             .flex_1()
@@ -827,6 +838,8 @@ impl AppView {
             .px(px(PAGE_PAD))
             .pt_4()
             .gap_3()
+            // First, so that everything else is drawn over it.
+            .children(backdrop)
             .child(
                 div()
                     .flex()
@@ -982,6 +995,7 @@ mod tests {
             items: vec![item("a")],
             sections: vec![("Next up".into(), vec![item("b"), item("a")])],
             seasons: vec![item("c")],
+            ..Content::default()
         };
         let before = content.clone();
         for item in content.all_mut().filter(|item| item.id == "a") {

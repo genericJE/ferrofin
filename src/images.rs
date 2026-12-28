@@ -12,7 +12,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-const MAX_IMAGES: usize = 500;
+/// How much memory the decoded images may take, about 400 posters. A
+/// backdrop takes as much as six of them.
+const MAX_BYTES: usize = 256 * 1024 * 1024;
 const RETRY_FAILED: Duration = Duration::from_secs(30);
 
 /// Width requested for every poster and cover. One size everywhere means
@@ -30,6 +32,8 @@ enum Slot {
 pub struct Images {
     slots: HashMap<String, Slot>,
     order: VecDeque<String>,
+    /// The memory taken by the images that are ready.
+    bytes: usize,
 }
 
 impl Global for Images {}
@@ -124,6 +128,12 @@ fn fetch(url: &str) -> Option<RenderImage> {
     Some(RenderImage::new(smallvec::smallvec![Frame::new(rgba)]))
 }
 
+/// The memory a decoded image takes, at four bytes a pixel.
+fn size(image: &RenderImage) -> usize {
+    let size = image.size(0);
+    size.width.0.max(0) as usize * size.height.0.max(0) as usize * 4
+}
+
 /// Returns the image if it is already loaded; otherwise starts loading it and
 /// refreshes the windows once it arrives.
 pub fn get(url: &str, cx: &mut App) -> Option<Arc<RenderImage>> {
@@ -150,14 +160,16 @@ pub fn get(url: &str, cx: &mut App) -> Option<Arc<RenderImage>> {
             let mut evicted = Vec::new();
             match loaded {
                 Some(image) => {
+                    images.bytes += size(&image);
                     images
                         .slots
                         .insert(url.clone(), Slot::Ready(Arc::new(image)));
                     images.order.push_back(url);
-                    while images.order.len() > MAX_IMAGES {
+                    while images.bytes > MAX_BYTES && images.order.len() > 1 {
                         if let Some(old) = images.order.pop_front()
                             && let Some(Slot::Ready(image)) = images.slots.remove(&old)
                         {
+                            images.bytes -= size(&image);
                             evicted.push(image);
                         }
                     }

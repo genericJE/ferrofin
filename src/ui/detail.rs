@@ -5,17 +5,26 @@ use super::widgets::{
     action_button, art_width, episode_label, lead_cell, list_row, play_art, poster, row_art,
     runtime_cell, watched_badge, watched_tip,
 };
-use super::{AppView, CARD_GAP, CARD_W, Content, Kind};
-use crate::api::{Client, Item};
+use super::{AppView, CARD_GAP, CARD_W, Content, Kind, PageData};
+use crate::api::{Client, Details, Item, Unreachable};
 use crate::assets;
 use crate::downloads::State;
+use crate::images;
 use crate::library::{self, Loaded};
 use crate::text::{tr, tr_with};
 use crate::theme::theme;
 use crate::tooltip::Tip;
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Div, SharedString, Window, div, prelude::*, px, rgb,
+    AnyElement, App, ClickEvent, Context, Div, ObjectFit, SharedString, Window, div, img,
+    linear_color_stop, linear_gradient, prelude::*, px, rgb,
 };
+
+/// Height of the picture behind an item's page, and how much of it shows.
+const BACKDROP_H: f32 = 480.;
+const BACKDROP_OPACITY: f32 = 0.4;
+/// The most room an item's drawn name may take.
+const LOGO_W: f32 = 320.;
+const LOGO_H: f32 = 90.;
 
 /// How much of a season, a show or an album is downloaded.
 #[derive(Clone, Copy, Default)]
@@ -46,26 +55,30 @@ impl AppView {
                     format!("series:{}", target.id),
                     cx,
                     move || {
+                        let (item, details) = saved_in_full(&series_id);
                         let content = Content {
                             seasons: library::saved_seasons(&series_id)?,
                             items: library::saved_episodes(&series_id, None)?,
+                            details,
                             ..Content::default()
                         };
-                        Some((None, content))
+                        Some((item, content))
                     },
                     move |client| {
                         let seasons = library::seasons(&client, &target.id)?;
                         // Every episode: for the counts beside the seasons
                         // and for playing the show from here.
                         let episodes = library::episodes(&client, &target.id, None)?;
+                        let (item, details) = in_full(&client, &target.id);
                         let content = Content {
                             seasons: seasons.data,
                             items: episodes.data,
+                            details,
                             ..Content::default()
                         };
                         Ok(Loaded {
                             offline: seasons.offline || episodes.offline,
-                            data: (full_item(&client, &target), content),
+                            data: (item, content),
                         })
                     },
                 );
@@ -81,13 +94,14 @@ impl AppView {
                     cx,
                     move || {
                         let episodes = library::saved_episodes(&saved_in, Some(&season_id))?;
-                        Some((None, Content::of_items(episodes)))
+                        let (item, details) = saved_in_full(&season_id);
+                        Some((item, Content::about(details, episodes)))
                     },
                     move |client| {
                         let episodes = library::episodes(&client, &series_id, Some(&target.id))?;
                         Ok(episodes.map(|episodes| {
-                            let season = full_item(&client, &target);
-                            (season, Content::of_items(episodes))
+                            let (item, details) = in_full(&client, &target.id);
+                            (item, Content::about(details, episodes))
                         }))
                     },
                 );
@@ -99,10 +113,17 @@ impl AppView {
                     id,
                     format!("album:{}", target.id),
                     cx,
-                    move || Some((None, Content::of_items(library::saved_album(&album_id)?))),
+                    move || {
+                        let tracks = library::saved_album(&album_id)?;
+                        let (item, details) = saved_in_full(&album_id);
+                        Some((item, Content::about(details, tracks)))
+                    },
                     move |client| {
                         let tracks = library::album_tracks(&client, &target.id)?;
-                        Ok(tracks.map(|tracks| (None, Content::of_items(tracks))))
+                        Ok(tracks.map(|tracks| {
+                            let (item, details) = in_full(&client, &target.id);
+                            (item, Content::about(details, tracks))
+                        }))
                     },
                 );
             }
@@ -124,7 +145,29 @@ impl AppView {
             }
             "Audio" => self.play(vec![target], 0, false, window, cx),
             _ if item.is_video() => {
-                self.page(cx, Kind::Detail, &item.name, Some(target));
+                let id = self.page(cx, Kind::Detail, &item.name, Some(target.clone()));
+                let item_id = target.id.clone();
+                self.load(
+                    id,
+                    format!("item:{}", target.id),
+                    cx,
+                    move || {
+                        let full = library::saved_full_item(&item_id)?;
+                        Some((Some(full.item), Content::about(full.details, Vec::new())))
+                    },
+                    move |client| match library::full_item(&client, &target.id) {
+                        Ok(full) => Ok(full.map(|full| {
+                            (Some(full.item), Content::about(full.details, Vec::new()))
+                        })),
+                        // The page has enough to go by, and to play a
+                        // download from.
+                        Err(error) if error.is::<Unreachable>() => Ok(Loaded {
+                            data: PageData::default(),
+                            offline: true,
+                        }),
+                        Err(error) => Err(error),
+                    },
+                );
             }
             _ => self.open_library(item, false, cx),
         }
@@ -251,7 +294,65 @@ impl AppView {
         .unwrap_or_else(|| (vec![item.clone()], 0))
     }
 
-    fn render_header(&self, item: &Item, client: &Client, cx: &mut Context<Self>) -> Div {
+    /// The wide picture behind the page of an item. It stays where it is
+    /// while the page scrolls, faint enough to read text on.
+    pub(super) fn render_backdrop(&self, cx: &mut App) -> Option<Div> {
+        let page = self.pages.last()?;
+        if !matches!(
+            page.kind,
+            Kind::Detail | Kind::Series | Kind::Season | Kind::Album
+        ) {
+            return None;
+        }
+        let url = self.client.as_ref()?.backdrop_url(page.item.as_ref()?)?;
+        let image = images::get(&url, cx)?;
+        let background = rgb(theme().background);
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(BACKDROP_H))
+                // The picture covers more than this where shapes differ.
+                .overflow_hidden()
+                .child(
+                    img(image)
+                        .size_full()
+                        .object_fit(ObjectFit::Cover)
+                        .opacity(BACKDROP_OPACITY),
+                )
+                // It fades into the page towards the bottom.
+                .child(div().absolute().inset_0().bg(linear_gradient(
+                    180.,
+                    linear_color_stop(background.alpha(0.), 0.),
+                    linear_color_stop(background, 1.),
+                ))),
+        )
+    }
+
+    /// An item's name, large: as its makers draw it, where the server has
+    /// that, or else as text.
+    fn render_name(&self, item: &Item, client: &Client, cx: &mut App) -> Div {
+        let logo = client.logo_url(item).and_then(|url| images::get(&url, cx));
+        match logo {
+            Some(logo) => {
+                let size = logo.size(0);
+                let (width, height) = (size.width.0 as f32, size.height.0 as f32);
+                let scale = (LOGO_W / width).min(LOGO_H / height);
+                div().child(img(logo).w(px(width * scale)).h(px(height * scale)))
+            }
+            None => div().text_2xl().child(item.name.clone()),
+        }
+    }
+
+    fn render_header(
+        &self,
+        item: &Item,
+        details: &Details,
+        client: &Client,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let height = if item.kind == "Episode" || item.is_square() {
             180.
         } else {
@@ -292,7 +393,7 @@ impl AppView {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(div().text_2xl().child(item.name.clone()))
+                    .child(self.render_name(item, client, cx))
                     .children(parents)
                     .when(!subtitle.is_empty(), |d| {
                         d.child(div().text_color(rgb(theme().muted)).child(subtitle))
@@ -302,6 +403,9 @@ impl AppView {
                             .text_color(rgb(theme().muted))
                             .child(facts.join("  ·  ")),
                     )
+                    .when_some(details.taglines.first().cloned(), |d, tagline| {
+                        d.child(div().max_w(px(720.)).italic().child(tagline))
+                    })
                     .when_some(item.overview.clone(), |d, overview| {
                         d.child(div().max_w(px(720.)).line_clamp(8).child(overview))
                     }),
@@ -309,12 +413,13 @@ impl AppView {
     }
 
     pub(super) fn render_detail(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let (Some(item), Some(client)) = (
-            self.pages.last().and_then(|p| p.item.clone()),
-            self.client.clone(),
-        ) else {
+        let (Some(page), Some(client)) = (self.pages.last(), self.client.clone()) else {
             return div().into_any_element();
         };
+        let Some(item) = page.item.clone() else {
+            return div().into_any_element();
+        };
+        let details = page.content.details.clone();
         let (queue, index) = self.with_following(&item);
         let resume = item.resume_secs();
         let mut actions = div().flex().items_center().gap_2().pt_2();
@@ -351,7 +456,7 @@ impl AppView {
             .flex()
             .flex_col()
             .gap_3()
-            .child(self.render_header(&item, &client, cx))
+            .child(self.render_header(&item, &details, &client, cx))
             .child(actions)
             .into_any_element()
     }
@@ -368,6 +473,7 @@ impl AppView {
             return div().into_any_element();
         };
         let (items, seasons) = (page.content.items.clone(), page.content.seasons.clone());
+        let details = page.content.details.clone();
         let is_series = page.kind == Kind::Series;
         let is_season = page.kind == Kind::Season;
 
@@ -431,7 +537,7 @@ impl AppView {
             .flex()
             .flex_col()
             .gap_3()
-            .child(self.render_header(&item, &client, cx))
+            .child(self.render_header(&item, &details, &client, cx))
             .child(actions);
 
         // A show lists its seasons as poster cells; each opens its own
@@ -663,13 +769,18 @@ pub(super) fn parents(item: &Item) -> (Option<Item>, Option<Item>) {
     (series, season)
 }
 
-/// The complete item behind one that was opened from a link and so
-/// carries little more than its id and name. `None` if the item is
-/// already complete or cannot be fetched; the page then keeps what it has.
-fn full_item(client: &Client, item: &Item) -> Option<Item> {
-    let partial = item.image_tags.is_empty() && item.overview.is_none();
-    partial
-        .then(|| library::item(client, &item.id).ok())
-        .flatten()
-        .map(|loaded| loaded.data)
+/// The complete item a page is about, which may have been opened from a
+/// link that knows little more than its id and name, and its details. No
+/// item if it cannot be fetched; the page then keeps what it has.
+fn in_full(client: &Client, item_id: &str) -> (Option<Item>, Details) {
+    let full = library::full_item(client, item_id).ok();
+    full.map(|full| (Some(full.data.item), full.data.details))
+        .unwrap_or_default()
+}
+
+/// The same from what is saved on disk.
+fn saved_in_full(item_id: &str) -> (Option<Item>, Details) {
+    library::saved_full_item(item_id)
+        .map(|full| (Some(full.item), full.details))
+        .unwrap_or_default()
 }

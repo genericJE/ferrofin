@@ -3,7 +3,7 @@
 //! the same request is answered from there, so anything that was synced or
 //! seen before can still be browsed offline.
 
-use crate::api::{self, Client, Item, Unreachable};
+use crate::api::{self, Client, Details, FullItem, Item, Unreachable};
 use crate::images;
 use crate::store::{self, Pending, Placement};
 use crate::text::{tr, tr_with};
@@ -165,11 +165,30 @@ pub fn library_page(
     )
 }
 
-/// One item by its id: from the server, or the saved copy when it cannot
-/// be reached. The live copy is not saved; the listings it appears in
-/// keep the saved copy current.
-pub fn item(client: &Client, item_id: &str) -> Result<Loaded<Item>> {
-    resolve(client.item(item_id), |_| {}, || store::item(item_id))
+/// One item by its id, with its details. Kept for when the server cannot
+/// be reached, apart from the item as it appears in listings.
+pub fn full_item(client: &Client, item_id: &str) -> Result<Loaded<FullItem>> {
+    resolve(
+        client.full_item(item_id),
+        |full| cache_json(&format!("item:{item_id}"), full),
+        || saved_full_item(item_id),
+    )
+}
+
+pub fn saved_full_item(item_id: &str) -> Option<FullItem> {
+    let listed = store::item(item_id);
+    let Some(mut full) = cached_json::<FullItem>(&format!("item:{item_id}")) else {
+        // Its page was never opened: there are no details then.
+        return listed.map(|item| FullItem {
+            item,
+            details: Details::default(),
+        });
+    };
+    // Only the listed copy is told what was watched since.
+    if let Some(listed) = listed {
+        full.item.user_data = listed.user_data;
+    }
+    Some(full)
 }
 
 pub fn seasons(client: &Client, series_id: &str) -> Result<Loaded<Vec<Item>>> {
