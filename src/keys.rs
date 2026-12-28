@@ -3,6 +3,7 @@
 //!
 //! gpui binds nothing by itself: without this, not even cmd-q does anything.
 
+use crate::text::tr;
 use crate::ui::AppView;
 use gpui::{
     App, Context, KeyBinding, Menu, MenuItem, OsAction, SystemMenuType, Window, WindowHandle,
@@ -138,37 +139,37 @@ fn show_about() {}
 fn menus() -> Vec<Menu> {
     vec![
         Menu::new("Ferrofin").items([
-            MenuItem::action("About Ferrofin", About),
+            MenuItem::action(tr("About Ferrofin"), About),
             MenuItem::separator(),
-            MenuItem::action("Settings…", Settings),
+            MenuItem::action(tr("Settings…"), Settings),
             MenuItem::separator(),
             MenuItem::os_submenu("Services", SystemMenuType::Services),
             MenuItem::separator(),
-            MenuItem::action("Hide Ferrofin", Hide),
-            MenuItem::action("Hide Others", HideOthers),
-            MenuItem::action("Show All", ShowAll),
+            MenuItem::action(tr("Hide Ferrofin"), Hide),
+            MenuItem::action(tr("Hide Others"), HideOthers),
+            MenuItem::action(tr("Show All"), ShowAll),
             MenuItem::separator(),
-            MenuItem::action("Quit Ferrofin", Quit),
+            MenuItem::action(tr("Quit Ferrofin"), Quit),
         ]),
-        Menu::new("Edit").items([
-            MenuItem::os_action("Undo", Undo, OsAction::Undo),
-            MenuItem::os_action("Redo", Redo, OsAction::Redo),
+        Menu::new(tr("Edit")).items([
+            MenuItem::os_action(tr("Undo"), Undo, OsAction::Undo),
+            MenuItem::os_action(tr("Redo"), Redo, OsAction::Redo),
             MenuItem::separator(),
-            MenuItem::os_action("Cut", Cut, OsAction::Cut),
-            MenuItem::os_action("Copy", Copy, OsAction::Copy),
-            MenuItem::os_action("Paste", Paste, OsAction::Paste),
-            MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
+            MenuItem::os_action(tr("Cut"), Cut, OsAction::Cut),
+            MenuItem::os_action(tr("Copy"), Copy, OsAction::Copy),
+            MenuItem::os_action(tr("Paste"), Paste, OsAction::Paste),
+            MenuItem::os_action(tr("Select All"), SelectAll, OsAction::SelectAll),
         ]),
         // The Mac adds its own entry for full screen to a menu of this name.
-        Menu::new("View").items([
-            MenuItem::action("Back", Back),
-            MenuItem::action("Search", Search),
+        Menu::new(tr("View")).items([
+            MenuItem::action(tr("Back"), Back),
+            MenuItem::action(tr("Search"), Search),
         ]),
-        Menu::new("Window").items([
-            MenuItem::action("Minimize", Minimize),
-            MenuItem::action("Zoom", Zoom),
+        Menu::new(tr("Window")).items([
+            MenuItem::action(tr("Minimize"), Minimize),
+            MenuItem::action(tr("Zoom"), Zoom),
             MenuItem::separator(),
-            MenuItem::action("Close Window", CloseWindow),
+            MenuItem::action(tr("Close Window"), CloseWindow),
         ]),
     ]
 }

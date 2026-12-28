@@ -6,6 +6,7 @@ use super::{AppView, MENU_REOPEN_GUARD};
 use crate::api::Item;
 use crate::assets;
 use crate::player::{Player, Track};
+use crate::text::{tr, tr_with};
 use crate::theme::theme;
 use crate::tooltip::Tip;
 use gpui::{
@@ -77,14 +78,18 @@ impl AppView {
         self.config.volume = Some(volume);
         self.config.save_volume();
         self.osd = Some((
-            format!("Volume {volume:.0}%"),
+            tr_with("Volume {0}%", &[&volume.round()]),
             Instant::now() + Duration::from_secs(2),
         ));
     }
 
     fn cycle(&mut self, kind: &'static str, cx: &mut Context<Self>) {
         let label = self.player.update(cx, |player, _| player.cycle_track(kind));
-        let name = if kind == "sub" { "Subtitles" } else { "Audio" };
+        let name = if kind == "sub" {
+            tr("Subtitles")
+        } else {
+            tr("Audio")
+        };
         self.osd = Some((
             format!("{name}: {label}"),
             Instant::now() + Duration::from_secs(2),
@@ -204,7 +209,10 @@ impl AppView {
                                         .text_color(rgb(theme().muted))
                                         .truncate()
                                         .child(if local {
-                                            format!("{} · from download", track.item.subtitle())
+                                            tr_with(
+                                                "{0} · from download",
+                                                &[&track.item.subtitle()],
+                                            )
                                         } else {
                                             track.item.subtitle()
                                         }),
@@ -212,7 +220,7 @@ impl AppView {
                         )
                         .child(control(
                             symbol_button("np-prev", assets::PREVIOUS),
-                            "Previous",
+                            tr("Previous"),
                             |p, cx| p.skip(-1, cx),
                         ))
                         .child(control(
@@ -220,12 +228,12 @@ impl AppView {
                                 "np-toggle",
                                 if paused { assets::PLAY } else { assets::PAUSE },
                             ),
-                            if paused { "Play" } else { "Pause" },
+                            if paused { tr("Play") } else { tr("Pause") },
                             |p, cx| p.toggle_pause(cx),
                         ))
                         .child(control(
                             symbol_button("np-next", assets::NEXT),
-                            "Next",
+                            tr("Next"),
                             |p, cx| p.skip(1, cx),
                         ))
                         .child(
@@ -237,7 +245,7 @@ impl AppView {
                         )
                         .child(
                             button("np-quieter", "−")
-                                .tip("Quieter")
+                                .tip(tr("Quieter"))
                                 .bg(rgb(theme().panel))
                                 .on_click(
                                     cx.listener(|this, _, _, cx| this.change_volume(-5.0, cx)),
@@ -245,18 +253,18 @@ impl AppView {
                         )
                         .child(
                             button("np-louder", "+")
-                                .tip("Louder")
+                                .tip(tr("Louder"))
                                 .bg(rgb(theme().panel))
                                 .on_click(
                                     cx.listener(|this, _, _, cx| this.change_volume(5.0, cx)),
                                 ),
                         )
                         .when(video, |bar| {
-                            bar.child(button("np-video", "Show video").on_click(
+                            bar.child(button("np-video", tr("Show video")).on_click(
                                 cx.listener(|this, _, window, cx| this.show_video(window, cx)),
                             ))
                         })
-                        .child(control(button("np-stop", "✕"), "Stop", |p, cx| {
+                        .child(control(button("np-stop", "✕"), tr("Stop"), |p, cx| {
                             p.stop(cx)
                         })),
                 )
@@ -301,7 +309,7 @@ impl AppView {
                     t.item.name.clone()
                 };
                 if player.local {
-                    format!("{title} · from download")
+                    tr_with("{0} · from download", &[&title])
                 } else {
                     title
                 }
@@ -366,10 +374,10 @@ impl AppView {
                     .items_center()
                     .justify_center()
                     .text_color(rgb(theme().muted))
-                    .child("Loading…"),
+                    .child(tr("Loading…")),
             ),
         };
-        // Without a picture, "Loading…" says as much.
+        // Without a picture, tr("Loading…") says as much.
         if buffering && picture {
             root = root.child(
                 div()
@@ -384,7 +392,7 @@ impl AppView {
                             .py_1p5()
                             .rounded_md()
                             .bg(rgba(0x000000b0))
-                            .child("Buffering…"),
+                            .child(tr("Buffering…")),
                     ),
             );
         }
@@ -416,7 +424,7 @@ impl AppView {
                         .bg(rgba(0x00000090))
                         .child(
                             button("video-close", "←")
-                                .tip("Back")
+                                .tip(tr("Back"))
                                 .bg(rgba(0xffffff18))
                                 .on_click(
                                     cx.listener(|this, _, window, cx| this.close_video(window, cx)),
@@ -452,7 +460,7 @@ impl AppView {
                                 .gap_2()
                                 .child(control(
                                     button("v-back", "−10s"),
-                                    "Back 10 seconds",
+                                    tr("Back 10 seconds"),
                                     |p, cx| p.seek_by(-10.0, cx),
                                 ))
                                 .child(control(
@@ -460,17 +468,17 @@ impl AppView {
                                         "v-toggle",
                                         if paused { assets::PLAY } else { assets::PAUSE },
                                     ),
-                                    if paused { "Play" } else { "Pause" },
+                                    if paused { tr("Play") } else { tr("Pause") },
                                     |p, cx| p.toggle_pause(cx),
                                 ))
                                 .child(control(
                                     button("v-fwd", "+30s"),
-                                    "Forward 30 seconds",
+                                    tr("Forward 30 seconds"),
                                     |p, cx| p.seek_by(30.0, cx),
                                 ))
                                 .child(control(
                                     symbol_button("v-next", assets::NEXT),
-                                    "Next",
+                                    tr("Next"),
                                     |p, cx| p.skip(1, cx),
                                 ))
                                 .child(div().px_2().child(format!(
@@ -479,8 +487,8 @@ impl AppView {
                                     clock(duration)
                                 )))
                                 .child(div().flex_1())
-                                .child(self.track_menu_button("sub", "Subtitles", cx))
-                                .child(self.track_menu_button("audio", "Audio", cx))
+                                .child(self.track_menu_button("sub", tr("Subtitles"), cx))
+                                .child(self.track_menu_button("audio", tr("Audio"), cx))
                                 .child(
                                     icon_button(
                                         "v-full",
@@ -490,9 +498,9 @@ impl AppView {
                                             assets::FULLSCREEN
                                         },
                                         if fullscreen {
-                                            "Leave full screen"
+                                            tr("Leave full screen")
                                         } else {
-                                            "Full screen"
+                                            tr("Full screen")
                                         },
                                     )
                                     .bg(rgba(0xffffff18))
@@ -545,7 +553,11 @@ impl AppView {
     fn render_track_menu(&mut self, kind: &'static str, cx: &mut Context<Self>) -> AnyElement {
         let tracks = self.player.read(cx).tracks(kind);
         let none_selected = !tracks.iter().any(|track| track.selected);
-        let title = if kind == "sub" { "Subtitles" } else { "Audio" };
+        let title = if kind == "sub" {
+            tr("Subtitles")
+        } else {
+            tr("Audio")
+        };
 
         let option = |id: SharedString, label: String, selected: bool| {
             div()
@@ -579,7 +591,7 @@ impl AppView {
         // Subtitles can be switched off; there is always some audio.
         if kind == "sub" {
             list = list.child(
-                option("track-off".into(), "Off".into(), none_selected).on_click(pick(None)),
+                option("track-off".into(), tr("Off").into(), none_selected).on_click(pick(None)),
             );
         }
         for track in tracks {

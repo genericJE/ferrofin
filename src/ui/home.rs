@@ -3,6 +3,7 @@
 use super::widgets::{card, scroll_bar};
 use super::{AppView, CARD_GAP, Content, Kind, SCROLL_BAR_W};
 use crate::library;
+use crate::text::tr;
 use gpui::{AnyElement, Axis, Context, ScrollHandle, div, prelude::*, px};
 
 /// Between the sections of the home page; a row's scroll bar goes in it.
@@ -11,7 +12,7 @@ const HOME_GAP: f32 = 20.;
 impl AppView {
     pub(super) fn open_home(&mut self, cx: &mut Context<Self>) {
         self.close_pages(cx);
-        let id = self.page(cx, Kind::Home, "Home", None);
+        let id = self.page(cx, Kind::Home, tr("Home"), None);
         let data = |sections| {
             let content = Content {
                 sections,

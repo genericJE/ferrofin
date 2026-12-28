@@ -22,6 +22,7 @@ use crate::player::{Player, PlayerEvent};
 use crate::preview::Preview;
 use crate::sort::Sort;
 use crate::store;
+use crate::text::{tr, tr_with};
 use crate::theme::theme;
 use crate::tooltip::Tip;
 use anyhow::Result;
@@ -271,10 +272,10 @@ impl AppView {
             downloads.set_audio_language(audio_language)
         });
         let server =
-            cx.new(|cx| TextField::new("Server, e.g. http://192.168.1.10:8096", false, cx));
-        let username = cx.new(|cx| TextField::new("User name", false, cx));
-        let password = cx.new(|cx| TextField::new("Password", true, cx));
-        let search = cx.new(|cx| TextField::new("Search", false, cx).clearable());
+            cx.new(|cx| TextField::new(tr("Server, e.g. http://192.168.1.10:8096"), false, cx));
+        let username = cx.new(|cx| TextField::new(tr("User name"), false, cx));
+        let password = cx.new(|cx| TextField::new(tr("Password"), true, cx));
+        let search = cx.new(|cx| TextField::new(tr("Search"), false, cx).clearable());
         server.update(cx, |field, cx| field.set_text(&config.server, cx));
         username.update(cx, |field, cx| field.set_text(&config.username, cx));
 
@@ -691,11 +692,13 @@ impl AppView {
             .bg(rgb(theme().panel))
             .child(div().pb_2().child(self.search.clone()))
             .child(
-                entry("nav-home".into(), "Home".into()).on_click(cx.listener(|this, _, _, cx| {
-                    if !this.showing(&Kind::Home, None) {
-                        this.open_home(cx)
-                    }
-                })),
+                entry("nav-home".into(), tr("Home").into()).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        if !this.showing(&Kind::Home, None) {
+                            this.open_home(cx)
+                        }
+                    },
+                )),
             );
         for view in self.views.clone() {
             let label = view.name.clone();
@@ -715,9 +718,9 @@ impl AppView {
             .filter(|d| matches!(d.state, State::Active | State::Queued))
             .count();
         let downloads_label = if active > 0 {
-            format!("Downloads ({active})")
+            tr_with("Downloads ({0})", &[&active])
         } else {
-            "Downloads".to_string()
+            tr("Downloads").to_string()
         };
         sidebar
             .child(
@@ -737,7 +740,7 @@ impl AppView {
                         .pb_1()
                         .text_xs()
                         .text_color(rgb(theme().muted))
-                        .child("Saving library for offline…"),
+                        .child(tr("Saving library for offline…")),
                 )
             })
             .child(
@@ -749,7 +752,7 @@ impl AppView {
                     .child(self.config.username.clone()),
             )
             .child(
-                entry("nav-settings".into(), "Settings".into())
+                entry("nav-settings".into(), tr("Settings").into())
                     .text_color(rgb(theme().muted))
                     .on_click(cx.listener(|this, _, _, cx| {
                         if !this.showing(&Kind::Settings, None) {
@@ -758,7 +761,7 @@ impl AppView {
                     })),
             )
             .child(
-                entry("nav-logout".into(), "Sign out".into())
+                entry("nav-logout".into(), tr("Sign out").into())
                     .text_color(rgb(theme().muted))
                     .on_click(cx.listener(|this, _, _, cx| this.logout(cx))),
             )
@@ -831,13 +834,13 @@ impl AppView {
                     .gap_3()
                     .when(self.pages.len() > 1, |header| {
                         header.child(
-                            button("back", "←").tip("Back")
+                            button("back", "←").tip(tr("Back"))
                                 .on_click(cx.listener(|this, _, _, cx| this.back(cx))),
                         )
                     })
                     .child(div().text_xl().truncate().child(title))
                     .when(loading, |header| {
-                        header.child(div().text_color(rgb(theme().muted)).child("Loading…"))
+                        header.child(div().text_color(rgb(theme().muted)).child(tr("Loading…")))
                     })
                     .when(offline, |header| {
                         header.child(
@@ -848,7 +851,7 @@ impl AppView {
                                 .bg(rgb(theme().notice))
                                 .text_xs()
                                 .text_color(rgb(theme().on_notice))
-                                .child("Offline: saved copy"),
+                                .child(tr("Offline: saved copy")),
                         )
                     })
                     .child(div().flex_1())
@@ -873,12 +876,12 @@ impl AppView {
                         .bg(rgb(theme().notice))
                         .text_color(rgb(theme().on_notice))
                         .child(div().flex_1().child(
-                            "No connection to the server. Showing saved data; downloads still play.",
+                            tr("No connection to the server. Showing saved data; downloads still play."),
                         ))
                         .child(
                             button(
                                 "retry-connection",
-                                if checking { "Checking…" } else { "Retry" },
+                                if checking { tr("Checking…") } else { tr("Retry") },
                             )
                             .text_color(rgb(theme().text))
                             .on_click(cx.listener(|this, _, _, cx| this.retry_connection(cx))),
@@ -892,7 +895,7 @@ impl AppView {
                 content.child(div().text_color(rgb(theme().error)).child(error))
             })
             .when(is_list && !loading && count == 0, |content| {
-                content.child(div().text_color(rgb(theme().muted)).child("Nothing here."))
+                content.child(div().text_color(rgb(theme().muted)).child(tr("Nothing here.")))
             })
             .child(div().flex_1().min_h(px(0.)).child(body))
             // Last, so that the page is laid out when the bar reads its

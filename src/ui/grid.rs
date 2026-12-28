@@ -10,6 +10,7 @@ use crate::filter::{self, Filter, Watched};
 use crate::library::{self, Loaded};
 use crate::sort::SortBy;
 use crate::store;
+use crate::text::{tr, tr_with};
 use crate::theme::theme;
 use crate::tooltip::Tip;
 use gpui::{
@@ -266,7 +267,7 @@ impl AppView {
     ) -> Div {
         let button = div()
             .id(id)
-            .tip(tip)
+            .tip(tr(tip))
             .size(px(ICON_BUTTON))
             .flex()
             .items_center()
@@ -338,7 +339,7 @@ impl AppView {
             }
             let arrow = if sort.ascending() { "↑" } else { "↓" };
             menu = menu.child(
-                filter_row(format!("sort-{label}"), label)
+                filter_row(format!("sort-{label}"), tr(label))
                     .when(by == sort.by, |row| {
                         row.child(
                             div()
@@ -379,10 +380,10 @@ impl AppView {
 
         let status = watched
             .iter()
-            .map(|(label, value)| (label.to_string(), *value));
+            .map(|(label, value)| (tr(label).to_string(), *value));
         let ratings = RATINGS.iter().map(|least| (format!("{least}+"), *least));
         let decades = decades.into_iter().rev();
-        let decades = decades.map(|start| (format!("{start}s"), start));
+        let decades = decades.map(|start| (tr_with("{0}s", &[&start]), start));
         let genres = genres.into_iter().map(|genre| (genre.clone(), genre));
         let lists = [
             FilterList::new("Status", status, &filter.watched, |f| &mut f.watched, cx),
@@ -400,7 +401,7 @@ impl AppView {
             let is_open = self.open_filter == Some(title);
             let place = list.chosen.as_ref().map(|(place, _)| *place);
             menu = menu.child(
-                filter_row(format!("filter-{title}"), title)
+                filter_row(format!("filter-{title}"), tr(title))
                     .when(is_open, |row| row.bg(rgb(theme().hover)))
                     .children(list.chosen.clone().map(|(_, chosen)| {
                         div()
@@ -437,14 +438,14 @@ impl AppView {
                 }
             }))
         };
-        let downloaded = filter_row("filter-downloaded".into(), "Downloaded")
+        let downloaded = filter_row("filter-downloaded".into(), tr("Downloaded"))
             .when(filter.downloaded, |row| row.child(check_mark()))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.change_filter(|filter| filter.downloaded = !filter.downloaded, cx)
             }));
         menu = menu.child(no_list(downloaded, cx));
         if !filter.is_empty() {
-            let clear = filter_row("filter-clear".into(), "Clear filters")
+            let clear = filter_row("filter-clear".into(), tr("Clear filters"))
                 .text_color(rgb(theme().muted))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.change_filter(|filter| *filter = Filter::default(), cx)

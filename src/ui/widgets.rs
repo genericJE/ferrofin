@@ -7,6 +7,7 @@ use super::{AppView, CARD_W, EPISODE_ART, ICON_BUTTON, MENU_REOPEN_GUARD, SCROLL
 use crate::api::{Client, Item};
 use crate::assets;
 use crate::images;
+use crate::text::{tr, tr_with};
 use crate::theme::theme;
 use crate::tooltip::Tip;
 use gpui::{
@@ -360,9 +361,9 @@ pub(super) fn menu_box(id: String, width: f32, max_height: f32) -> Stateful<Div>
 
 pub(super) fn watched_tip(played: bool) -> &'static str {
     if played {
-        "Mark as unwatched"
+        tr("Mark as unwatched")
     } else {
-        "Mark as watched"
+        tr("Mark as watched")
     }
 }
 
@@ -479,7 +480,7 @@ pub(super) fn row_name(item: &Item) -> Div {
 
 pub(super) fn episode_label(item: &Item) -> Option<String> {
     let number = item.index_number.filter(|_| item.kind == "Episode")?;
-    Some(format!("Episode {number}"))
+    Some(tr_with("Episode {0}", &[&number]))
 }
 
 /// A row's picture with a play mark on it while the row, of the group
@@ -610,7 +611,7 @@ impl AppView {
         let open = self.open_menu == Some(id);
 
         // `button` already adds the label; the arrow goes at the far end.
-        let trigger = button(id, label)
+        let trigger = button(id, tr(label))
             .w(px(width))
             .flex()
             .justify_between()
@@ -636,7 +637,7 @@ impl AppView {
                     .justify_between()
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(theme().hover)))
-                    .child(*label)
+                    .child(tr(label))
                     .when(value == current, |option| {
                         option.child(div().text_color(rgb(theme().accent)).child("✓"))
                     })

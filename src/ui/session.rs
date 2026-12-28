@@ -7,6 +7,7 @@ use crate::api::{self, Client, Unauthorized};
 use crate::images;
 use crate::library;
 use crate::store;
+use crate::text::{tr, tr_with};
 use crate::theme::theme;
 use crate::token;
 use gpui::{AnyElement, Context, div, prelude::*, px, rgb};
@@ -43,7 +44,7 @@ impl AppView {
                     Ok(None) => {}
                     Err(error) => {
                         this.login_error =
-                            Some(format!("Could not read the saved session: {error}"))
+                            Some(tr_with("Could not read the saved session: {0}", &[&error]))
                     }
                 }
                 cx.notify();
@@ -113,7 +114,7 @@ impl AppView {
         let username = self.username.read(cx).text().to_string();
         let password = self.password.read(cx).text().to_string();
         if server.trim().is_empty() || username.trim().is_empty() {
-            self.login_error = Some("Enter a server address and a user name.".into());
+            self.login_error = Some(tr("Enter a server address and a user name.").into());
             cx.notify();
             return;
         }
@@ -301,7 +302,7 @@ impl AppView {
     pub(super) fn session_expired(&mut self, cx: &mut Context<Self>) {
         if self.client.is_some() {
             self.leave(cx);
-            self.login_error = Some("Your session has expired. Please sign in again.".into());
+            self.login_error = Some(tr("Your session has expired. Please sign in again.").into());
         }
     }
 
@@ -340,7 +341,7 @@ impl AppView {
                     .flex()
                     .flex_col()
                     .gap_3()
-                    .child(div().text_xl().child("Connect to Jellyfin"))
+                    .child(div().text_xl().child(tr("Connect to Jellyfin")))
                     .child(self.server.clone())
                     .child(self.username.clone())
                     .child(self.password.clone())
@@ -351,9 +352,9 @@ impl AppView {
                         primary(
                             "login",
                             if self.busy {
-                                "Signing in…"
+                                tr("Signing in…")
                             } else {
-                                "Sign in"
+                                tr("Sign in")
                             },
                         )
                         .flex()

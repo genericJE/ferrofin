@@ -2,6 +2,7 @@
 
 use super::{AppView, Kind};
 use crate::library;
+use crate::text::{tr, tr_with};
 use gpui::{Context, ScrollStrategy, prelude::*};
 use std::time::Duration;
 
@@ -46,7 +47,7 @@ impl AppView {
         } else {
             self.pages.clear();
             self.searching = Some(term.clone());
-            self.page(cx, Kind::Grid, "Search", None)
+            self.page(cx, Kind::Grid, tr("Search"), None)
         };
         let Some(client) = self.client.clone() else {
             return;
@@ -65,7 +66,7 @@ impl AppView {
                 let Some(page) = this.pages.iter_mut().find(|p| p.id == id) else {
                     return;
                 };
-                page.title = format!("Results for \"{term}\"");
+                page.title = tr_with("Results for \"{0}\"", &[&term]);
                 page.loading = false;
                 page.error = None;
                 page.content.items.clear();

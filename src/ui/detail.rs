@@ -10,6 +10,7 @@ use crate::api::{Client, Item};
 use crate::assets;
 use crate::downloads::State;
 use crate::library::{self, Loaded};
+use crate::text::{tr, tr_with};
 use crate::theme::theme;
 use crate::tooltip::Tip;
 use gpui::{
@@ -29,7 +30,7 @@ pub(super) struct Saved {
 impl Saved {
     /// "2 of 6".
     fn label(&self) -> String {
-        format!("{} of {}", self.saved, self.total)
+        tr_with("{0} of {1}", &[&self.saved, &self.total])
     }
 }
 
@@ -262,7 +263,7 @@ impl AppView {
             facts.push(year.to_string());
         }
         if let Some(runtime) = item.runtime_secs() {
-            facts.push(format!("{} min", (runtime / 60.0).round()));
+            facts.push(tr_with("{0} min", &[&(runtime / 60.0).round()]));
         }
         if let Some(rating) = &item.official_rating {
             facts.push(rating.clone());
@@ -323,7 +324,7 @@ impl AppView {
                 action_button(
                     "resume",
                     assets::PLAY,
-                    format!("Resume from {}", clock(resume)),
+                    tr_with("Resume from {0}", &[&clock(resume)]),
                     true,
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -332,9 +333,9 @@ impl AppView {
             );
         }
         let play = if resume > 10.0 {
-            action_button("play", assets::PLAY, "Play from start", false)
+            action_button("play", assets::PLAY, tr("Play from start"), false)
         } else {
-            action_button("play", assets::PLAY, "Play", true)
+            action_button("play", assets::PLAY, tr("Play"), true)
         };
         actions = actions
             .child(play.on_click(cx.listener(move |this, _, window, cx| {
@@ -382,18 +383,17 @@ impl AppView {
         let have = self.saved(items.iter(), cx);
         let begun = have.saved + have.waiting > 0;
         let download = (!begun || have.saved + have.waiting < have.total).then(|| {
-            let what = if begun {
-                "the rest"
+            let label = if begun {
+                "Download the rest"
             } else if is_series {
-                "series"
+                "Download series"
             } else if is_season {
-                "season"
+                "Download season"
             } else {
-                "album"
+                "Download album"
             };
             let whole = item.clone();
-            let label = format!("Download {what}");
-            action_button("download-all", assets::DOWNLOAD, label, false).on_click(cx.listener(
+            action_button("download-all", assets::DOWNLOAD, tr(label), false).on_click(cx.listener(
                 move |this, _, _, cx| {
                     this.downloads
                         .update(cx, |downloads, cx| downloads.enqueue(&whole, cx))
@@ -401,11 +401,11 @@ impl AppView {
             ))
         });
         let status = if have.waiting > 0 {
-            Some(format!("Downloading  ·  {} saved", have.label()))
+            Some(tr_with("Downloading  ·  {0} saved", &[&have.label()]))
         } else if begun && have.saved == have.total {
-            Some("Saved".to_string())
+            Some(tr("Saved").to_string())
         } else {
-            begun.then(|| format!("{} saved", have.label()))
+            begun.then(|| tr_with("{0} saved", &[&have.label()]))
         };
         let actions = div()
             .flex()
@@ -413,7 +413,7 @@ impl AppView {
             .gap_2()
             .pt_2()
             .child(
-                action_button("play-all", assets::PLAY, "Play", true).on_click(cx.listener(
+                action_button("play-all", assets::PLAY, tr("Play"), true).on_click(cx.listener(
                     move |this, _, window, cx| this.play(all.clone(), start, false, window, cx),
                 )),
             )
@@ -452,7 +452,7 @@ impl AppView {
                     .collect();
                 let count = match episodes.len() {
                     1 => "1 episode".to_string(),
-                    count => format!("{count} episodes"),
+                    count => tr_with("{0} episodes", &[&count]),
                 };
                 let watched = !episodes.is_empty() && episodes.iter().all(|e| e.played());
                 let name = season.name.clone();
@@ -460,7 +460,7 @@ impl AppView {
                 // are queued, then how many are saved, then "Saved".
                 let have = self.saved(episodes.iter().copied(), cx);
                 let download = if have.total > 0 && have.saved == have.total {
-                    div().text_color(rgb(theme().muted)).child("Saved")
+                    div().text_color(rgb(theme().muted)).child(tr("Saved"))
                 } else if have.waiting > 0 {
                     div().text_color(rgb(theme().muted)).child(have.label())
                 } else {
@@ -481,9 +481,9 @@ impl AppView {
                             false,
                         )
                         .tip(if have.saved > 0 {
-                            "Download the rest"
+                            tr("Download the rest")
                         } else {
-                            "Download season"
+                            tr("Download season")
                         })
                         .px_2()
                         .py_1()
@@ -637,7 +637,10 @@ pub(super) fn parents(item: &Item) -> (Option<Item>, Option<Item>) {
     }
     let series = item.series_id.as_ref().map(|id| Item {
         id: id.clone(),
-        name: item.series_name.clone().unwrap_or_else(|| "Show".into()),
+        name: item
+            .series_name
+            .clone()
+            .unwrap_or_else(|| tr("Show").into()),
         kind: "Series".into(),
         ..Item::default()
     });
@@ -645,9 +648,9 @@ pub(super) fn parents(item: &Item) -> (Option<Item>, Option<Item>) {
         ("Episode", Some(id)) => Some(Item {
             id: id.clone(),
             name: match item.parent_index_number {
-                Some(0) => "Specials".into(),
-                Some(number) => format!("Season {number}"),
-                None => "Season".into(),
+                Some(0) => tr("Specials").into(),
+                Some(number) => tr_with("Season {0}", &[&number]),
+                None => tr("Season").into(),
             },
             kind: "Season".into(),
             series_id: item.series_id.clone(),

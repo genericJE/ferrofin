@@ -11,6 +11,7 @@ use crate::assets;
 use crate::config::SpeedUnit;
 use crate::downloads::{self, State};
 use crate::store;
+use crate::text::{tr, tr_with};
 use crate::theme::theme;
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Context, Div, DragMoveEvent, SharedString, Stateful,
@@ -79,7 +80,7 @@ pub(super) struct Dragging {
 impl AppView {
     pub(super) fn open_downloads(&mut self, cx: &mut Context<Self>) {
         self.close_pages(cx);
-        self.page(cx, Kind::Downloads, "Downloads", None);
+        self.page(cx, Kind::Downloads, tr("Downloads"), None);
         cx.notify();
     }
 
@@ -207,25 +208,28 @@ impl AppView {
     fn download_label(&self, item: &Item, cx: &App) -> Option<(String, u32)> {
         let download = self.downloads.read(cx).get(&item.id)?;
         Some(match &download.state {
-            State::Queued => ("Queued".into(), theme().muted),
+            State::Queued => (tr("Queued").into(), theme().muted),
             State::Active => (
                 format!("{:.0}%", download.fraction() * 100.),
                 theme().accent,
             ),
-            State::Done => ("Saved".into(), theme().muted),
-            State::Failed(error) => (format!("Failed: {error}"), theme().muted),
+            State::Done => (tr("Saved").into(), theme().muted),
+            State::Failed(error) => (tr_with("Failed: {0}", &[error]), theme().muted),
         })
     }
 
     fn retry_button(&self, item: &Item, cx: &mut Context<Self>) -> Stateful<Div> {
         let item = item.clone();
-        icon_button(format!("dl-retry-{}", item.id), assets::RETRY, "Try again").on_click(
-            cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                this.downloads
-                    .update(cx, |downloads, cx| downloads.enqueue(&item, cx))
-            }),
+        icon_button(
+            format!("dl-retry-{}", item.id),
+            assets::RETRY,
+            tr("Try again"),
         )
+        .on_click(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            this.downloads
+                .update(cx, |downloads, cx| downloads.enqueue(&item, cx))
+        }))
     }
 
     /// The download controls on an item's own page: a button to download
@@ -236,7 +240,7 @@ impl AppView {
         let Some((label, color)) = self.download_label(item, cx) else {
             let target = item.clone();
             return controls.child(
-                action_button("download", assets::DOWNLOAD, "Download", false).on_click(
+                action_button("download", assets::DOWNLOAD, tr("Download"), false).on_click(
                     cx.listener(move |this, _, _, cx| {
                         this.downloads
                             .update(cx, |downloads, cx| downloads.enqueue(&target, cx))
@@ -301,11 +305,11 @@ impl AppView {
         let state = self.downloads.read(cx).get(&item.id).map(|d| &d.state);
         let remove = state.is_some();
         let (icon, tip) = match state {
-            None => (assets::DOWNLOAD, "Download"),
-            Some(State::Queued) => (assets::CLOSE, "Remove from the queue"),
-            Some(State::Active) => (assets::CLOSE, "Cancel the download"),
-            Some(State::Done) => (assets::CLOSE, "Delete the download"),
-            Some(State::Failed(_)) => (assets::CLOSE, "Remove"),
+            None => (assets::DOWNLOAD, tr("Download")),
+            Some(State::Queued) => (assets::CLOSE, tr("Remove from the queue")),
+            Some(State::Active) => (assets::CLOSE, tr("Cancel the download")),
+            Some(State::Done) => (assets::CLOSE, tr("Delete the download")),
+            Some(State::Failed(_)) => (assets::CLOSE, tr("Remove")),
         };
         let item = item.clone();
         icon_button(format!("dl-{}", item.id), icon, tip).on_click(cx.listener(
@@ -347,110 +351,109 @@ impl AppView {
         let bars = speed_bars(downloads.speeds());
         // The running download: its picture and name, how fast it comes
         // in, and the buttons to cancel and to pause it.
-        let graph = activity.map(|activity| {
-            let item = &activity.item;
-            let art = poster(item, &client, art_width(item, GRAPH_ART_H), GRAPH_ART_H, cx)
-                // In a narrow window the picture gives way to the graph.
-                .flex_shrink_1();
-            let (name, below) = self.linked_name(item, cx);
-            let title = div()
-                .flex()
-                .gap_4()
-                .child(
+        let graph =
+            activity.map(|activity| {
+                let item = &activity.item;
+                let art = poster(item, &client, art_width(item, GRAPH_ART_H), GRAPH_ART_H, cx)
+                    // In a narrow window the picture gives way to the graph.
+                    .flex_shrink_1();
+                let (name, below) = self.linked_name(item, cx);
+                let title =
                     div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .child(name.text_xl())
-                        .child(below),
-                )
-                .child(
-                    div()
-                        .flex_none()
                         .flex()
-                        .flex_col()
-                        .items_end()
-                        .child(speed_label(activity.speed, unit))
+                        .gap_4()
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(rgb(theme().muted))
-                                .child(format!("Peak {}", speed_label(activity.peak, unit))),
-                        ),
-                );
-            let graph = div()
-                .h(px(100.))
-                .flex()
-                .items_end()
-                .gap(px(2.))
-                .border_b_1()
-                .border_color(rgb(theme().hover))
-                .children(bars);
-            let progress = progress_label(&activity);
-            // The pause is for the whole queue: it stops this download
-            // where it is and keeps the rest from starting.
-            let (icon, tip) = if paused {
-                (assets::PLAY, "Resume")
-            } else {
-                (assets::PAUSE, "Pause")
-            };
-            let controls = div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .child(progress_bar(activity.fraction).flex_1())
-                .child(
-                    div()
-                        .flex_none()
-                        .text_color(rgb(theme().muted))
-                        .child(format!("{:.0}%", activity.fraction * 100.)),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_color(rgb(theme().muted))
-                        .child(if paused {
-                            format!("Paused  ·  {progress}")
-                        } else {
-                            progress
-                        }),
-                )
-                .child(self.download_action(item, cx))
-                .child(
-                    icon_button("downloads-pause", icon, tip).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.downloads
-                                .update(cx, |downloads, cx| downloads.set_paused(!paused, cx))
-                        },
-                    )),
-                );
-            div()
-                .flex_none()
-                .mb_3()
-                .p_4()
-                .rounded_lg()
-                .bg(rgb(theme().panel))
-                // A waiting row dropped here is downloaded now.
-                .drag_over::<QueueDrag>(|style, _, _, _| style.bg(rgb(theme().drop_target)))
-                .on_drop(cx.listener(|this, drag: &QueueDrag, _, cx| {
-                    this.dragging = None;
-                    this.downloads
-                        .update(cx, |downloads, cx| downloads.start_now(&drag.item.id, cx))
-                }))
-                .flex()
-                .gap_4()
-                .child(art)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(310.))
-                        .flex()
-                        .flex_col()
-                        .justify_between()
-                        .child(title)
-                        .child(graph)
-                        .child(controls),
-                )
-        });
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(name.text_xl())
+                                .child(below),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .flex_col()
+                                .items_end()
+                                .child(speed_label(activity.speed, unit))
+                                .child(div().text_xs().text_color(rgb(theme().muted)).child(
+                                    tr_with("Peak {0}", &[&speed_label(activity.peak, unit)]),
+                                )),
+                        );
+                let graph = div()
+                    .h(px(100.))
+                    .flex()
+                    .items_end()
+                    .gap(px(2.))
+                    .border_b_1()
+                    .border_color(rgb(theme().hover))
+                    .children(bars);
+                let progress = progress_label(&activity);
+                // The pause is for the whole queue: it stops this download
+                // where it is and keeps the rest from starting.
+                let (icon, tip) = if paused {
+                    (assets::PLAY, tr("Resume"))
+                } else {
+                    (assets::PAUSE, tr("Pause"))
+                };
+                let controls = div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(progress_bar(activity.fraction).flex_1())
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(rgb(theme().muted))
+                            .child(format!("{:.0}%", activity.fraction * 100.)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(rgb(theme().muted))
+                            .child(if paused {
+                                tr_with("Paused  ·  {0}", &[&progress])
+                            } else {
+                                progress
+                            }),
+                    )
+                    .child(self.download_action(item, cx))
+                    .child(
+                        icon_button("downloads-pause", icon, tip).on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                this.downloads
+                                    .update(cx, |downloads, cx| downloads.set_paused(!paused, cx))
+                            },
+                        )),
+                    );
+                div()
+                    .flex_none()
+                    .mb_3()
+                    .p_4()
+                    .rounded_lg()
+                    .bg(rgb(theme().panel))
+                    // A waiting row dropped here is downloaded now.
+                    .drag_over::<QueueDrag>(|style, _, _, _| style.bg(rgb(theme().drop_target)))
+                    .on_drop(cx.listener(|this, drag: &QueueDrag, _, cx| {
+                        this.dragging = None;
+                        this.downloads
+                            .update(cx, |downloads, cx| downloads.start_now(&drag.item.id, cx))
+                    }))
+                    .flex()
+                    .gap_4()
+                    .child(art)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(310.))
+                            .flex()
+                            .flex_col()
+                            .justify_between()
+                            .child(title)
+                            .child(graph)
+                            .child(controls),
+                    )
+            });
         let mut column = div()
             .id("downloads")
             .size_full()
@@ -487,7 +490,7 @@ impl AppView {
         };
         for (index, (item, state, fraction)) in queue.into_iter().chain(rest).enumerate() {
             if index == queued && (queued > 0 || current.is_some()) {
-                done_rows.push(heading("Downloaded".to_string()).into_any_element());
+                done_rows.push(heading(tr("Downloaded").to_string()).into_any_element());
             }
             if dragging.as_ref().is_some_and(|d| d.id == item.id) {
                 continue; // It is under the pointer.
@@ -499,7 +502,7 @@ impl AppView {
             // `download_status` says the rest: queued or saved.
             let status = match &state {
                 State::Queued if begun => Some(format!("{:.0}%", fraction * 100.)),
-                State::Failed(error) => Some(format!("Failed: {error}")),
+                State::Failed(error) => Some(tr_with("Failed: {0}", &[error])),
                 _ => None,
             };
             let grip = if state == State::Queued { "≡" } else { "" };
@@ -565,7 +568,7 @@ impl AppView {
                         // columns line up.
                         .child(if state == State::Queued {
                             let id = item.id.clone();
-                            icon_button(format!("dlnow-{id}"), assets::ARROW_UP, "Download now")
+                            icon_button(format!("dlnow-{id}"), assets::ARROW_UP, tr("Download now"))
                                 .opacity(0.)
                                 .group_hover("dlrow", |style| style.opacity(1.))
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -607,14 +610,16 @@ impl AppView {
             queue_rows.insert(dragging.slot.min(queue_rows.len()), gap.into_any_element());
         }
         if queued > 0 {
-            column = column.child(heading(format!("Queue ({queued})"))).child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .flex_col()
-                    .on_drag_move(cx.listener(Self::queue_dragged))
-                    .children(queue_rows),
-            );
+            column = column
+                .child(heading(tr_with("Queue ({0})", &[&queued])))
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .on_drag_move(cx.listener(Self::queue_dragged))
+                        .children(queue_rows),
+                );
         }
         column = column.children(done_rows);
         column.into_any_element()
@@ -632,9 +637,9 @@ impl AppView {
         let activity = downloads.activity()?;
         let unit = self.config.speed_unit;
         let state = if downloads.paused() {
-            "Paused"
+            tr("Paused")
         } else {
-            "Downloading"
+            tr("Downloading")
         };
         let bars = speed_bars(downloads.speeds());
         let progress = progress_label(&activity);
@@ -663,7 +668,7 @@ impl AppView {
                         .child(div().text_xs().text_color(rgb(theme().muted)).child(
                             match activity.others {
                                 0 => state.to_string(),
-                                others => format!("{state}, {others} more to go"),
+                                others => tr_with("{0}, {1} more to go", &[&state, &others]),
                             },
                         ))
                         .child(div().truncate().child(activity.item.name))
@@ -694,7 +699,7 @@ impl AppView {
                             div()
                                 .text_xs()
                                 .text_color(rgb(theme().muted))
-                                .child(format!("Peak {}", speed_label(activity.peak, unit))),
+                                .child(tr_with("Peak {0}", &[&speed_label(activity.peak, unit)])),
                         ),
                 )
                 .into_any_element(),
@@ -753,15 +758,14 @@ fn progress_bar(fraction: f32) -> Div {
 
 /// How much of the running downloads has arrived, as "85 of 160 MB".
 fn progress_label(activity: &downloads::Activity) -> String {
-    let megabytes = |bytes: u64| bytes as f64 / 1_048_576.0;
+    let megabytes = |bytes: u64| (bytes as f64 / 1_048_576.0).round();
     if activity.total > 0 {
-        format!(
-            "{:.0} of {:.0} MB",
-            megabytes(activity.done),
-            megabytes(activity.total)
+        tr_with(
+            "{0} of {1} MB",
+            &[&megabytes(activity.done), &megabytes(activity.total)],
         )
     } else {
-        format!("{:.0} MB", megabytes(activity.done))
+        tr_with("{0} MB", &[&megabytes(activity.done)])
     }
 }
 

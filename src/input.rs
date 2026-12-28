@@ -13,6 +13,7 @@
 use crate::assets;
 use crate::keys;
 use crate::line_edit::{LineEdit, Motion};
+use crate::text::tr;
 use crate::theme::theme;
 use crate::tooltip::Tip;
 use gpui::{
@@ -787,7 +788,7 @@ impl Render for TextField {
                 field.child(
                     div()
                         .id("field-clear")
-                        .tip("Clear")
+                        .tip(tr("Clear"))
                         .group("field-clear")
                         .flex_none()
                         .size(px(20.))

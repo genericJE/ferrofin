@@ -1,5 +1,6 @@
 //! Blocking Jellyfin REST client. Call it from a background thread.
 
+use crate::text::{tr, tr_with};
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -439,7 +440,7 @@ pub struct Unauthorized;
 
 impl std::fmt::Display for Unauthorized {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("The server no longer accepts this session.")
+        f.write_str(tr("The server no longer accepts this session."))
     }
 }
 
@@ -452,7 +453,7 @@ pub struct Unreachable(String);
 
 impl std::fmt::Display for Unreachable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Cannot reach the server ({}).", self.0)
+        f.write_str(&tr_with("Cannot reach the server ({0}).", &[&self.0]))
     }
 }
 
@@ -474,15 +475,20 @@ fn track<T>(result: Result<T, ureq::Error>) -> Result<T, ureq::Error> {
 }
 
 fn offline_error() -> anyhow::Error {
-    anyhow::Error::new(Unreachable("no connection".to_string()))
+    anyhow::Error::new(Unreachable(tr("no connection").to_string()))
 }
 
 pub fn describe(err: ureq::Error) -> anyhow::Error {
     match err {
         ureq::Error::Status(401, _) => anyhow::Error::new(Unauthorized),
-        ureq::Error::Status(code, resp) => anyhow!("Server answered {code} {}", resp.status_text()),
+        ureq::Error::Status(code, resp) => {
+            anyhow!(tr_with(
+                "Server answered {0} {1}",
+                &[&code, &resp.status_text()]
+            ))
+        }
         ureq::Error::Transport(t) => anyhow::Error::new(Unreachable(
-            t.message().unwrap_or("connection failed").to_string(),
+            t.message().unwrap_or(tr("connection failed")).to_string(),
         )),
     }
 }
@@ -506,21 +512,21 @@ impl Client {
             .set("Authorization", &client.auth_header())
             .send_json(json!({ "Username": username, "Pw": password }))
             .map_err(|error| match error {
-                ureq::Error::Status(401, _) => anyhow!("Wrong user name or password."),
+                ureq::Error::Status(401, _) => anyhow!(tr("Wrong user name or password.")),
                 ureq::Error::Status(404, _) => {
-                    anyhow!("No Jellyfin server answered at that address.")
+                    anyhow!(tr("No Jellyfin server answered at that address."))
                 }
                 other => describe(other),
             })?
             .into_json()?;
         client.token = response["AccessToken"]
             .as_str()
-            .ok_or_else(|| anyhow!("Server sent no access token"))?
+            .ok_or_else(|| anyhow!(tr("Server sent no access token")))?
             .to_string();
         OFFLINE.store(false, Ordering::Relaxed);
         client.user_id = response["User"]["Id"]
             .as_str()
-            .ok_or_else(|| anyhow!("Server sent no user id"))?
+            .ok_or_else(|| anyhow!(tr("Server sent no user id")))?
             .to_string();
         Ok(client)
     }
@@ -702,7 +708,7 @@ impl Client {
         };
         // Anything else is not the item: better to keep what is known.
         if item.id != item_id || item.name.is_empty() {
-            bail!("The server did not return the item asked for");
+            bail!(tr("The server did not return the item asked for"));
         }
         Ok(item)
     }

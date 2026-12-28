@@ -6,6 +6,7 @@
 use crate::api::{self, Client, Item, Unreachable};
 use crate::images;
 use crate::store::{self, Pending, Placement};
+use crate::text::{tr, tr_with};
 use anyhow::Result;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -87,12 +88,15 @@ pub fn views(client: &Client) -> Result<Loaded<Vec<Item>>> {
 pub fn home(client: &Client) -> Result<Loaded<Sections>> {
     let live = (|| {
         let mut sections = vec![
-            ("Continue watching".to_string(), client.resume()?),
-            ("Next up".to_string(), client.next_up().unwrap_or_default()),
+            (tr("Continue watching").to_string(), client.resume()?),
+            (
+                tr("Next up").to_string(),
+                client.next_up().unwrap_or_default(),
+            ),
         ];
         for view in client.views()? {
             if let Ok(latest) = client.latest(&view.id) {
-                sections.push((format!("Latest in {}", view.name), latest));
+                sections.push((tr_with("Latest in {0}", &[&view.name]), latest));
             }
         }
         sections.retain(|(_, items)| !items.is_empty());
@@ -311,10 +315,10 @@ pub fn last_sync() -> Option<i64> {
 pub fn ago(timestamp: i64) -> String {
     let seconds = (now() - timestamp).max(0);
     match seconds {
-        0..60 => "just now".into(),
-        60..3600 => format!("{} min ago", seconds / 60),
-        3600..86400 => format!("{} h ago", seconds / 3600),
-        _ => format!("{} days ago", seconds / 86400),
+        0..60 => tr("just now").into(),
+        60..3600 => tr_with("{0} min ago", &[&(seconds / 60)]),
+        3600..86400 => tr_with("{0} h ago", &[&(seconds / 3600)]),
+        _ => tr_with("{0} days ago", &[&(seconds / 86400)]),
     }
 }
 

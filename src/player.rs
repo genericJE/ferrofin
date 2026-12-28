@@ -11,6 +11,7 @@ use crate::gpu_video::VideoView;
 use crate::languages;
 use crate::library;
 use crate::mpv::{Mpv, MpvEvent};
+use crate::text::{tr, tr_with};
 use gpui::{
     AppContext, Context, Entity, EventEmitter, FutureExt, Pixels, RenderImage, Size, Task, Window,
 };
@@ -161,15 +162,15 @@ fn track_label(track: &RawTrack) -> String {
         }
     }
     let mut label = if parts.is_empty() {
-        "Unknown".to_string()
+        tr("Unknown").to_string()
     } else {
         parts.join(" · ")
     };
     if track.forced {
-        label.push_str(" (forced)");
+        label.push_str(tr(" (forced)"));
     }
     if track.hearing_impaired {
-        label.push_str(" (SDH)");
+        label.push_str(tr(" (SDH)"));
     }
     label
 }
@@ -201,9 +202,9 @@ fn distinguish(mut labels: Vec<String>, hints: &[Vec<String>]) -> Vec<String> {
 }
 
 /// Sort key that orders labels alphabetically without regard to case, with
-/// "Unknown" after everything that has a name.
+/// tr("Unknown") after everything that has a name.
 fn sort_key(label: &str) -> (bool, String) {
-    (label.starts_with("Unknown"), label.to_lowercase())
+    (label.starts_with(tr("Unknown")), label.to_lowercase())
 }
 
 /// Numbers labels that occur more than once: "Spanish (1)", "Spanish (2)".
@@ -490,9 +491,9 @@ impl Player {
                     self.load_current(0.0, cx);
                 }
                 None => {
-                    self.error = Some(format!(
-                        "\"{}\" is not downloaded and the server cannot be reached.",
-                        track.item.name
+                    self.error = Some(tr_with(
+                        "\"{0}\" is not downloaded and the server cannot be reached.",
+                        &[&track.item.name],
                     ));
                     self.active = false;
                     self.clear_frame(cx);
@@ -670,9 +671,9 @@ impl Player {
                 hints.extend(field("codec").map(|codec| codec_name(&codec)));
             }
             for (name, hint) in [
-                ("default", "default"),
-                ("visual-impaired", "audio description"),
-                ("dependent", "dependent"),
+                ("default", tr("default")),
+                ("visual-impaired", tr("audio description")),
+                ("dependent", tr("dependent")),
             ] {
                 if flag(name) {
                     hints.push(hint.to_string());
@@ -773,10 +774,10 @@ impl Player {
         let property = if kind == "sub" { "sid" } else { "aid" };
         let language = format!("current-tracks/{kind}/lang");
         match mpv.get_string(property).as_deref() {
-            None | Some("no") => "off".into(),
+            None | Some("no") => tr("off").into(),
             Some(id) => mpv
                 .get_string(&language)
-                .unwrap_or_else(|| format!("track {id}")),
+                .unwrap_or_else(|| tr_with("track {0}", &[&id])),
         }
     }
 
@@ -802,7 +803,7 @@ impl Player {
                     }
                 }
                 MpvEvent::Failed => {
-                    self.error = Some("Playback failed".into());
+                    self.error = Some(tr("Playback failed").into());
                     self.active = false;
                     self.clear_frame(cx);
                     cx.notify();

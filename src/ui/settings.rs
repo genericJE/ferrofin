@@ -8,6 +8,7 @@ use crate::images;
 use crate::library;
 use crate::preview::{self, Preview};
 use crate::store;
+use crate::text::{tr, tr_with};
 use crate::theme::theme;
 use crate::tooltip::Tip;
 use gpui::{
@@ -82,7 +83,7 @@ pub(super) struct Stats {
 impl AppView {
     pub(super) fn open_settings(&mut self, cx: &mut Context<Self>) {
         self.close_pages(cx);
-        self.page(cx, Kind::Settings, "Settings", None);
+        self.page(cx, Kind::Settings, tr("Settings"), None);
         // The subtitle preview runs a small player of its own, so it only
         // exists while this page is open.
         let preview = cx.new(|cx| Preview::new(&self.config.subtitle_style, cx));
@@ -238,7 +239,7 @@ impl AppView {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Use this folder".into()),
+            prompt: Some(tr("Use this folder").into()),
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = picked.await
@@ -275,7 +276,7 @@ impl AppView {
                 .p_4()
                 .rounded_lg()
                 .bg(rgb(theme().panel))
-                .child(div().text_lg().child(title))
+                .child(div().text_lg().child(tr(title)))
         };
         // One setting: what it is, its current value, and its buttons.
         let row = |label: &'static str, value: String| {
@@ -288,7 +289,7 @@ impl AppView {
                         .w(px(150.))
                         .flex_none()
                         .text_color(rgb(theme().muted))
-                        .child(label),
+                        .child(tr(label)),
                 )
                 .child(div().flex_1().min_w(px(0.)).truncate().child(value))
         };
@@ -330,8 +331,8 @@ impl AppView {
                 .text_color(rgb(theme().muted))
                 .child(match preview {
                     Some((Some(frame), _)) => img(frame).size_full().into_any_element(),
-                    Some((None, true)) => "Loading preview…".into_any_element(),
-                    _ => "Preview needs playback support".into_any_element(),
+                    Some((None, true)) => tr("Loading preview…").into_any_element(),
+                    _ => tr("Preview needs playback support").into_any_element(),
                 }),
         );
         let subtitles = section("Subtitles")
@@ -385,7 +386,7 @@ impl AppView {
             )))
             .when(style != SubtitleStyle::default(), |section| {
                 section.child(div().flex().justify_end().child(
-                    button("subtitle-reset", "Reset to defaults").on_click(cx.listener(
+                    button("subtitle-reset", tr("Reset to defaults")).on_click(cx.listener(
                         |this, _, _, cx| {
                             this.update_subtitle_style(cx, |style| {
                                 *style = SubtitleStyle::default()
@@ -441,23 +442,25 @@ impl AppView {
         let download_dir = self.config.download_dir().to_string_lossy().into_owned();
         let (saved, synced, posters) = match &self.stats {
             Some(stats) => (
-                format!("{} items", stats.items),
+                tr_with("{0} items", &[&stats.items]),
                 match stats.last_sync {
                     Some(when) => library::ago(when),
-                    None => "never".to_string(),
+                    None => tr("never").to_string(),
                 },
-                format!(
-                    "{} files, {:.1} MB",
-                    stats.posters,
-                    stats.poster_bytes as f64 / 1_048_576.0
+                tr_with(
+                    "{0} files, {1} MB",
+                    &[
+                        &stats.posters,
+                        &format!("{:.1}", stats.poster_bytes as f64 / 1_048_576.0),
+                    ],
                 ),
             ),
             None => ("…".into(), "…".into(), "…".into()),
         };
         let sync_label = if self.syncing {
-            "Syncing…"
+            tr("Syncing…")
         } else {
-            "Sync now"
+            tr("Sync now")
         };
 
         div()
@@ -477,7 +480,7 @@ impl AppView {
                         section("Account")
                             .child(row("Server", self.config.server.clone()))
                             .child(row("User", self.config.username.clone()).child(
-                                button("settings-logout", "Sign out").on_click(
+                                button("settings-logout", tr("Sign out")).on_click(
                                     cx.listener(|this, _, _, cx| this.logout(cx)),
                                 ),
                             )),
@@ -487,13 +490,13 @@ impl AppView {
                             .child(row("Audio language", String::new()).child(audio_languages))
                             .child(
                             row("Volume", format!("{volume:.0}%"))
-                                .child(button("settings-quieter", "−").tip("Quieter").on_click(cx.listener(
+                                .child(button("settings-quieter", "−").tip(tr("Quieter")).on_click(cx.listener(
                                     |this, _, _, cx| {
                                         this.change_volume(-5.0, cx);
                                         cx.notify();
                                     },
                                 )))
-                                .child(button("settings-louder", "+").tip("Louder").on_click(cx.listener(
+                                .child(button("settings-louder", "+").tip(tr("Louder")).on_click(cx.listener(
                                     |this, _, _, cx| {
                                         this.change_volume(5.0, cx);
                                         cx.notify();
@@ -506,11 +509,11 @@ impl AppView {
                         section("Downloads")
                             .child(
                                 row("Save to", download_dir)
-                                    .child(button("settings-dir", "Change…").on_click(
+                                    .child(button("settings-dir", tr("Change…")).on_click(
                                         cx.listener(|this, _, _, cx| this.choose_download_dir(cx)),
                                     ))
                                     .when(custom_dir, |row| {
-                                        row.child(button("settings-dir-reset", "Use default").on_click(
+                                        row.child(button("settings-dir-reset", tr("Use default")).on_click(
                                             cx.listener(|this, _, _, cx| {
                                                 this.set_download_dir(None, cx)
                                             }),
@@ -534,7 +537,7 @@ impl AppView {
                         section("Offline library")
                             .child(
                                 row("Saved", saved).child(
-                                    button("settings-clear-library", "Clear").on_click(
+                                    button("settings-clear-library", tr("Clear")).on_click(
                                         cx.listener(|this, _, _, cx| this.clear_saved_library(cx)),
                                     ),
                                 ),
@@ -548,12 +551,12 @@ impl AppView {
                                 )),
                             ))
                             .child(row("Posters on disk", posters).child(
-                                button("settings-clear-posters", "Clear").on_click(
+                                button("settings-clear-posters", tr("Clear")).on_click(
                                     cx.listener(|this, _, _, cx| this.clear_posters(cx)),
                                 ),
                             ))
                             .child(div().text_xs().text_color(rgb(theme().muted)).child(
-                                "The library is copied automatically when the saved copy is older than six hours.",
+                                tr("The library is copied automatically when the saved copy is older than six hours."),
                             )),
                     )
                     .child(
