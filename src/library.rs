@@ -3,7 +3,7 @@
 //! the same request is answered from there, so anything that was synced or
 //! seen before can still be browsed offline.
 
-use crate::api::{self, Client, Details, FullItem, Item, MediaSource, Unreachable};
+use crate::api::{self, Client, Details, FullItem, Item, MediaSource, PlaySession, Unreachable};
 use crate::images;
 use crate::store::{self, Pending, Placement};
 use crate::text::{tr, tr_with};
@@ -245,19 +245,25 @@ fn save_progress(item_id: &str, seconds: f64, duration: f64) {
 
 /// Sends one item's watch state: the watched flag first, then the stop
 /// position, so that a position recorded after a mark survives it.
-fn send(client: &Client, item_id: &str, pending: Pending) -> Result<()> {
+/// `session` is that of a playback which just ended.
+fn send(
+    client: &Client,
+    item_id: &str,
+    pending: Pending,
+    session: Option<&PlaySession>,
+) -> Result<()> {
     if let Some(played) = pending.played {
         client.set_played(item_id, played)?;
     }
     if let Some(seconds) = pending.seconds {
-        client.report_stop(item_id, seconds)?;
+        client.report_stop(item_id, seconds, session)?;
     }
     Ok(())
 }
 
 /// Sends `pending` now, or queues it if the server cannot be reached.
-fn send_or_queue(client: &Client, item_id: &str, pending: Pending) {
-    match send(client, item_id, pending) {
+fn send_or_queue(client: &Client, item_id: &str, pending: Pending, session: Option<&PlaySession>) {
+    match send(client, item_id, pending, session) {
         // The server is up to date; nothing older needs sending.
         Ok(()) => store::pending_remove(item_id),
         Err(error) if error.is::<Unreachable>() => queue(item_id, pending),
@@ -294,13 +300,14 @@ pub fn record_progress(
     duration: f64,
     paused: bool,
     stopped: bool,
+    session: Option<&PlaySession>,
 ) {
     save_progress(item_id, seconds, duration);
     if stopped {
-        send_or_queue(client, item_id, stop_state(seconds, duration));
+        send_or_queue(client, item_id, stop_state(seconds, duration), session);
         return;
     }
-    match client.report_progress(item_id, seconds, paused) {
+    match client.report_progress(item_id, seconds, paused, session) {
         Ok(()) => {}
         Err(error) if error.is::<Unreachable>() => store::pending_position(item_id, seconds),
         Err(_) => {}
@@ -321,13 +328,13 @@ pub fn set_played(client: &Client, item_id: &str, played: bool) {
         seconds: None,
         played: Some(played),
     };
-    send_or_queue(client, item_id, pending);
+    send_or_queue(client, item_id, pending, None);
 }
 
 /// Sends the watch state that could not be sent when it was recorded.
 pub fn flush_pending(client: &Client) {
     for (item_id, pending) in store::pending_all() {
-        match send(client, &item_id, pending) {
+        match send(client, &item_id, pending, None) {
             Err(error) if error.is::<Unreachable>() => break,
             // Sent, or refused for good (the item may be gone): drop it.
             _ => store::pending_remove(&item_id),

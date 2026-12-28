@@ -33,6 +33,7 @@ mod mpv;
 mod mpv;
 mod player;
 mod preview;
+mod profile;
 mod sort;
 mod store;
 mod text;

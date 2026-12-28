@@ -3,7 +3,7 @@
 //! UI paints as ordinary gpui images. Where `gpu_video` is set, mpv draws
 //! them itself instead, into a view that the UI puts beneath its controls.
 
-use crate::api::{self, Client, Item, Language};
+use crate::api::{self, Client, Item, Language, PlaySession};
 use crate::config::SubtitleStyle;
 use crate::downloads::Downloads;
 #[cfg(gpu_video)]
@@ -254,6 +254,11 @@ pub struct Player {
     mpv: Option<Arc<Mpv>>,
     client: Option<Client>,
     downloads: Entity<Downloads>,
+    /// What the server knows the current playback by. It has none until the
+    /// server has answered, nor when playing a downloaded file.
+    session: Option<PlaySession>,
+    /// Counts the tracks started, to tell a late answer for an earlier one.
+    starts: usize,
     /// The current track is playing from its downloaded file.
     pub local: bool,
     pub error: Option<String>,
@@ -341,6 +346,8 @@ impl Player {
             mpv,
             client: None,
             downloads,
+            session: None,
+            starts: 0,
             local: false,
             unavailable: error.clone(),
             error,
@@ -529,12 +536,42 @@ impl Player {
         mpv.wake();
 
         self.last_report = Instant::now();
-        if let Some(client) = self.client.clone() {
-            let id = track.item.id.clone();
-            cx.background_spawn(async move { client.report_start(&id, start) })
-                .detach();
-        }
+        self.session = None;
+        self.starts += 1;
+        self.report_start(&track.item.id, start, cx);
         cx.notify();
+    }
+
+    /// Tells the server that a track started. The session to report on is
+    /// asked for first; playback has begun without waiting for that.
+    fn report_start(&mut self, item_id: &str, start: f64, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let (id, starts) = (item_id.to_string(), self.starts);
+        let session = (!self.local).then(|| {
+            let (client, id) = (client.clone(), id.clone());
+            cx.background_spawn(async move { client.playback_info(&id) })
+        });
+        cx.spawn(async move |this, cx| {
+            let session = match session {
+                // Reporting works without one too, as with older versions.
+                Some(session) => session.await.ok().flatten(),
+                None => None,
+            };
+            let _ = this.update(cx, |this, cx| {
+                // Its end was reported already, and must stay the last word.
+                if this.starts != starts || !this.active {
+                    return;
+                }
+                this.session = session.clone();
+                cx.background_spawn(
+                    async move { client.report_start(&id, start, session.as_ref()) },
+                )
+                .detach();
+            });
+        })
+        .detach();
     }
 
     /// Playback of the current track ends here: save the position, send
@@ -543,13 +580,15 @@ impl Player {
         if let (Some(track), Some(client)) = (self.current(), self.client.clone()) {
             let id = track.item.id.clone();
             let (position, duration) = (self.position, self.duration);
+            let session = self.session.take();
             cx.emit(PlayerEvent::Progress {
                 item_id: id.clone(),
                 seconds: position,
                 duration,
             });
             cx.background_spawn(async move {
-                library::record_progress(&client, &id, position, duration, false, true)
+                let session = session.as_ref();
+                library::record_progress(&client, &id, position, duration, false, true, session)
             })
             .detach();
         }
@@ -853,10 +892,14 @@ impl Player {
             self.last_report = Instant::now();
             if let (Some(track), Some(client)) = (self.current(), self.client.clone()) {
                 let id = track.item.id.clone();
+                let session = self.session.clone();
                 // Also saved locally each time, so a crash or power loss
                 // costs at most a few seconds of progress.
                 cx.background_spawn(async move {
-                    library::record_progress(&client, &id, position, duration, paused, false)
+                    let session = session.as_ref();
+                    library::record_progress(
+                        &client, &id, position, duration, paused, false, session,
+                    )
                 })
                 .detach();
             }

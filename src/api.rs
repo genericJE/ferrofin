@@ -1,5 +1,6 @@
 //! Blocking Jellyfin REST client. Call it from a background thread.
 
+use crate::profile;
 use crate::text::{tr, tr_with};
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -330,6 +331,8 @@ pub struct FullItem {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct MediaSource {
+    /// The item's own id for one of the versions, others for the rest.
+    pub id: String,
     pub name: Option<String>,
     pub path: Option<String>,
     pub container: Option<String>,
@@ -525,6 +528,34 @@ struct StreamsResponse {
 #[serde(default, rename_all = "PascalCase")]
 struct SourcesResponse {
     media_sources: Vec<MediaSource>,
+}
+
+/// What the server says when asked how an item can be played.
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "PascalCase")]
+struct PlaybackResponse {
+    media_sources: Vec<MediaSource>,
+    play_session_id: Option<String>,
+}
+
+/// What the server knows one playback by, from its start to its end.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlaySession {
+    pub id: String,
+    /// The version of the item that plays.
+    pub source_id: String,
+}
+
+impl PlaybackResponse {
+    fn session(self, item_id: &str) -> Option<PlaySession> {
+        // The stream is that of the item's own file, wherever it is listed.
+        let own = self.media_sources.iter().find(|s| s.id == item_id);
+        let source = own.or(self.media_sources.first())?;
+        Some(PlaySession {
+            source_id: source.id.clone(),
+            id: self.play_session_id?,
+        })
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -1102,32 +1133,77 @@ impl Client {
         format!("{}/{kind}/{}/stream?static=true", self.base, item.id)
     }
 
-    fn report(&self, path: &str, item_id: &str, secs: f64, paused: bool) -> Result<()> {
-        self.post(
-            path,
-            json!({
-                "ItemId": item_id,
-                "PositionTicks": (secs.max(0.0) * TICKS_PER_SECOND) as i64,
-                "IsPaused": paused,
-                "CanSeek": true,
-                "PlayMethod": "DirectPlay",
-            }),
-        )
+    /// Tells the server that an item is about to be streamed and what this
+    /// app can play, and gets the session to report on. `None` if the
+    /// server knows of no file for it.
+    pub fn playback_info(&self, item_id: &str) -> Result<Option<PlaySession>> {
+        if is_offline() {
+            return Err(offline_error());
+        }
+        let request = self
+            .request("POST", &format!("/Items/{item_id}/PlaybackInfo"))
+            .query("userId", &self.user_id);
+        let body = json!({
+            "UserId": self.user_id,
+            "MaxStreamingBitrate": profile::MAX_BITRATE,
+            "DeviceProfile": profile::device_profile(),
+        });
+        let response = track(request.send_json(body)).map_err(describe)?;
+        let response: PlaybackResponse = response.into_json()?;
+        Ok(response.session(item_id))
     }
 
-    pub fn report_start(&self, item_id: &str, secs: f64) {
-        let _ = self.report("/Sessions/Playing", item_id, secs, false);
+    fn report(
+        &self,
+        path: &str,
+        item_id: &str,
+        secs: f64,
+        paused: bool,
+        session: Option<&PlaySession>,
+    ) -> Result<()> {
+        self.post(path, playback_report(item_id, secs, paused, session))
     }
 
-    pub fn report_progress(&self, item_id: &str, secs: f64, paused: bool) -> Result<()> {
-        self.report("/Sessions/Playing/Progress", item_id, secs, paused)
+    pub fn report_start(&self, item_id: &str, secs: f64, session: Option<&PlaySession>) {
+        let _ = self.report("/Sessions/Playing", item_id, secs, false, session);
+    }
+
+    pub fn report_progress(
+        &self,
+        item_id: &str,
+        secs: f64,
+        paused: bool,
+        session: Option<&PlaySession>,
+    ) -> Result<()> {
+        let path = "/Sessions/Playing/Progress";
+        self.report(path, item_id, secs, paused, session)
     }
 
     /// Tells the server where playback stopped, which is what sets the
     /// resume position there.
-    pub fn report_stop(&self, item_id: &str, secs: f64) -> Result<()> {
-        self.report("/Sessions/Playing/Stopped", item_id, secs, false)
+    pub fn report_stop(
+        &self,
+        item_id: &str,
+        secs: f64,
+        session: Option<&PlaySession>,
+    ) -> Result<()> {
+        self.report("/Sessions/Playing/Stopped", item_id, secs, false, session)
     }
+}
+
+fn playback_report(item_id: &str, secs: f64, paused: bool, session: Option<&PlaySession>) -> Value {
+    let mut report = json!({
+        "ItemId": item_id,
+        "PositionTicks": (secs.max(0.0) * TICKS_PER_SECOND) as i64,
+        "IsPaused": paused,
+        "CanSeek": true,
+        "PlayMethod": "DirectPlay",
+    });
+    if let Some(session) = session {
+        report["PlaySessionId"] = json!(session.id);
+        report["MediaSourceId"] = json!(session.source_id);
+    }
+    report
 }
 
 #[cfg(test)]
@@ -1193,6 +1269,25 @@ mod tests {
         assert_eq!(full.details.people[0].kind, "Actor");
         let saved = serde_json::to_string(&full).unwrap();
         assert_eq!(serde_json::from_str::<FullItem>(&saved).unwrap(), full);
+    }
+
+    #[test]
+    fn reports_name_the_session_of_the_items_own_file() {
+        let response: PlaybackResponse = serde_json::from_value(json!({
+            "MediaSources": [{ "Id": "m1b" }, { "Id": "m1", "SupportsDirectPlay": true }],
+            "PlaySessionId": "abc",
+        }))
+        .unwrap();
+        let session = response.session("m1").unwrap();
+        assert_eq!(session.source_id, "m1");
+        let report = playback_report("m1", 2.0, false, Some(&session));
+        assert_eq!(report["PlaySessionId"], "abc");
+        assert_eq!(report["MediaSourceId"], "m1");
+        assert_eq!(report["PositionTicks"], 20_000_000);
+        // A downloaded file plays without one.
+        let report = playback_report("m1", 2.0, false, None);
+        assert!(report.get("PlaySessionId").is_none());
+        assert!(PlaybackResponse::default().session("m1").is_none());
     }
 
     #[test]
