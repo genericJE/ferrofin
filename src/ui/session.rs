@@ -1,8 +1,8 @@
 //! Signing in and out, and what follows the connection to the server coming and
 //! going.
 
+use super::AppView;
 use super::widgets::primary;
-use super::{AppView, Kind};
 use crate::api::{self, Client, Unauthorized};
 use crate::images;
 use crate::library;
@@ -168,10 +168,11 @@ impl AppView {
         self.start_sync(false, cx);
         self.refresh_views(cx);
         self.open_home(cx);
+        self.listen(client, cx);
     }
 
     /// Loads the list of libraries shown in the sidebar.
-    fn refresh_views(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn refresh_views(&mut self, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -241,19 +242,12 @@ impl AppView {
 
     /// The server answered again after being unreachable: send what was
     /// held back and refresh what is on screen.
-    fn came_online(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn came_online(&mut self, cx: &mut Context<Self>) {
         images::forget_failures(cx);
         // Also sends watch progress recorded while offline.
         self.start_sync(false, cx);
         self.refresh_views(cx);
-        if self.pages.len() == 1 {
-            let page = &self.pages[0];
-            match (&page.kind, page.item.clone()) {
-                (Kind::Home, _) => self.open_home(cx),
-                (Kind::Grid, Some(view)) => self.open_library(&view, true, cx),
-                _ => {}
-            }
-        }
+        self.refresh_root(cx);
         cx.notify();
     }
 
@@ -317,6 +311,7 @@ impl AppView {
         self.config.save_session();
         self.save_token(cx);
         self.client = None;
+        self.live = None;
         self.login_error = None;
         self.views.clear();
         self.remembered.clear();

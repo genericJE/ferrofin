@@ -3,7 +3,9 @@
 //! the same request is answered from there, so anything that was synced or
 //! seen before can still be browsed offline.
 
-use crate::api::{self, Client, Details, FullItem, Item, MediaSource, PlaySession, Unreachable};
+use crate::api::{
+    self, Client, Details, FullItem, Item, MediaSource, PlaySession, Unreachable, UserData,
+};
 use crate::images;
 use crate::store::{self, Pending, Placement};
 use crate::text::{tr, tr_with};
@@ -319,6 +321,14 @@ pub fn record_progress(
 pub fn record_progress_for_later(item_id: &str, seconds: f64, duration: f64) {
     save_progress(item_id, seconds, duration);
     queue(item_id, stop_state(seconds, duration));
+}
+
+/// Takes over a watch state that the server has told of, unless it has yet
+/// to be told of a newer one.
+pub fn take_in(item_id: &str, state: &UserData) {
+    if store::pending(item_id).is_none() {
+        store::update_item(item_id, |item| item.user_data = Some(state.clone()));
+    }
 }
 
 /// Marks an item watched or unwatched by hand, locally and on the server.

@@ -744,6 +744,23 @@ impl Client {
         Ok(client)
     }
 
+    pub fn device_id(&self) -> &str {
+        &self.device_id
+    }
+
+    /// Tells the server what this app can do. It cannot be controlled from
+    /// other devices yet, so none is offered that.
+    pub fn announce(&self) -> Result<()> {
+        let capabilities = json!({
+            "PlayableMediaTypes": ["Audio", "Video"],
+            "SupportedCommands": [],
+            "SupportsMediaControl": false,
+            "SupportsPersistentIdentifier": true,
+            "DeviceProfile": profile::device_profile(),
+        });
+        self.post("/Sessions/Capabilities/Full", capabilities)
+    }
+
     pub fn auth_header(&self) -> String {
         let device = std::env::consts::OS;
         let mut header = format!(

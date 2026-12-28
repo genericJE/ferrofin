@@ -600,6 +600,10 @@ pub fn pending_played(item_id: &str, played: bool) {
     });
 }
 
+pub fn pending(item_id: &str) -> Option<Pending> {
+    serde_json::from_str(&get(PENDING, item_id)?).ok()
+}
+
 pub fn pending_remove(item_id: &str) {
     put(PENDING, item_id, None);
 }

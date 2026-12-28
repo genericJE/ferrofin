@@ -10,6 +10,11 @@ impl AppView {
     pub(super) fn open_home(&mut self, cx: &mut Context<Self>) {
         self.close_pages(cx);
         let id = self.page(cx, Kind::Home, tr("Home"), None);
+        self.load_home(id, cx);
+        cx.notify();
+    }
+
+    pub(super) fn load_home(&mut self, id: u64, cx: &mut Context<Self>) {
         let data = |sections| {
             let content = Content {
                 sections,
@@ -24,7 +29,6 @@ impl AppView {
             move || library::saved_home().map(data),
             move |client| Ok(library::home(&client)?.map(data)),
         );
-        cx.notify();
     }
 
     pub(super) fn render_home(&mut self, cx: &mut Context<Self>) -> AnyElement {

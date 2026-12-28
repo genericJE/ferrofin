@@ -26,6 +26,7 @@ mod keys;
 mod languages;
 mod library;
 mod line_edit;
+mod live;
 #[cfg(feature = "mpv")]
 mod mpv;
 #[cfg(not(feature = "mpv"))]

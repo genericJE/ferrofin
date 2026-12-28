@@ -113,13 +113,17 @@ impl FilterList {
 
 impl AppView {
     pub(super) fn open_library(&mut self, view: &Item, root: bool, cx: &mut Context<Self>) {
-        let Some(client) = self.client.clone() else {
-            return;
-        };
         if root {
             self.close_pages(cx);
         }
         let id = self.page(cx, Kind::Grid, &view.name, Some(view.clone()));
+        self.load_library(id, view, cx);
+    }
+
+    pub(super) fn load_library(&mut self, id: u64, view: &Item, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
         let (saved, view) = (view.id.clone(), view.clone());
         self.fill_grid(
             id,
@@ -142,7 +146,8 @@ impl AppView {
         saved: impl FnOnce() -> Option<Vec<Item>> + Send + 'static,
         fetch: impl Fn(usize) -> Result<Loaded<(Vec<Item>, usize)>> + Send + Sync + 'static,
     ) {
-        let mut known = self.show_remembered(id, &key);
+        let filled = |page: &Page| page.id == id && !page.content.items.is_empty();
+        let mut known = self.show_remembered(id, &key) || self.pages.iter().any(filled);
         let fetch = Arc::new(fetch);
         cx.spawn(async move |this, cx| {
             if !known {

@@ -12,6 +12,9 @@ mpv = ["dep:libmpv2-sys"]
 
 [dependencies]
 anyhow = "1.0.105"
+# Carries what the server says of itself to the app; gpui brings the same
+# version along.
+async-channel = "2.5"
 dirs = "7.0.0"
 gpui = "0.3.0"
 # With runtime_shaders, building does not need Apple's Metal Toolchain, which
@@ -25,6 +28,9 @@ redb = "5.0.1"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 smallvec = "1.16.7"
+# For the connection the server says things on by itself. Its certificates
+# are those ureq goes by.
+tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 # For moving the caret by whole characters and words; gpui brings the same
 # version along.
 unicode-segmentation = "1.14"

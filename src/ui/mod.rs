@@ -11,6 +11,7 @@ mod home;
 mod item_menu;
 mod listing;
 mod media_info;
+mod news;
 mod person;
 mod playback;
 mod related;
@@ -26,6 +27,7 @@ use crate::downloads::{Downloads, State};
 use crate::filter::Filter;
 use crate::input::{FieldEvent, TextField};
 use crate::library::{self, Loaded};
+use crate::live::Live;
 use crate::player::{Player, PlayerEvent};
 use crate::preview::Preview;
 use crate::sort::Sort;
@@ -188,6 +190,8 @@ pub struct AppView {
     restoring: bool,
     saving_token: bool,
     busy: bool,
+    /// The connection the server tells of changes over, and who listens.
+    live: Option<(Live, Task<()>)>,
     views: Vec<Item>,
     pages: Vec<Page>,
     /// What pages opened earlier listed, by the key given to `load`, each
@@ -396,6 +400,7 @@ impl AppView {
             restoring: false,
             saving_token: false,
             busy: false,
+            live: None,
             views: Vec::new(),
             pages: Vec::new(),
             remembered: HashMap::new(),
@@ -592,6 +597,18 @@ impl AppView {
     /// Applies `change` to every copy of an item held by the open pages
     /// and those remembered.
     fn update_item(&mut self, item_id: &str, change: impl Fn(&mut Item)) {
+        let mut edit = None;
+        self.each_copy(item_id, |item| {
+            change(item);
+            edit = item.user_data.clone().or(edit.take());
+        });
+        if let Some(state) = edit {
+            self.edited
+                .insert(item_id.to_string(), (Instant::now(), state));
+        }
+    }
+
+    fn each_copy(&mut self, item_id: &str, mut change: impl FnMut(&mut Item)) {
         let open = self.pages.iter_mut().flat_map(|page| {
             // They are about no item of their own.
             [
@@ -607,10 +624,6 @@ impl AppView {
             for item in about.into_iter().chain(content.all_mut()) {
                 if item.id == item_id {
                     change(item);
-                    if let Some(state) = &item.user_data {
-                        let edit = (Instant::now(), state.clone());
-                        self.edited.insert(item.id.clone(), edit);
-                    }
                 }
             }
         }
