@@ -36,9 +36,44 @@ pub fn tr_with(text: &'static str, values: &[&dyn Display]) -> String {
     filled
 }
 
+const MONTHS: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
+/// The day in one of the server's times, such as
+/// "1961-04-02T00:00:00.0000000Z", written out.
+pub fn date(time: &str) -> Option<String> {
+    let mut parts = time.split('T').next()?.splitn(3, '-');
+    let year: i32 = parts.next()?.parse().ok()?;
+    let month: usize = parts.next()?.parse().ok()?;
+    let day: u32 = parts.next()?.parse().ok()?;
+    let month = tr(MONTHS.get(month.checked_sub(1)?)?);
+    Some(tr_with("{0} {1} {2}", &[&day, &month, &year]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dates_are_written_out() {
+        let written = date("1961-04-02T00:00:00.0000000Z");
+        assert_eq!(written.as_deref(), Some("2 April 1961"));
+        assert_eq!(date("1961-13-02T00:00:00Z"), None);
+        assert_eq!(date("1961-00-02"), None);
+        assert_eq!(date("soon"), None);
+    }
 
     #[test]
     fn values_go_where_their_number_is() {

@@ -3,7 +3,10 @@
 
 use super::detail::parents;
 use super::playback::clock;
-use super::{AppView, CARD_W, EPISODE_ART, ICON_BUTTON, MENU_REOPEN_GUARD, SCROLL_THUMB_W};
+use super::{
+    AppView, CARD_GAP, CARD_W, EPISODE_ART, ICON_BUTTON, MENU_REOPEN_GUARD, SCROLL_BAR_W,
+    SCROLL_THUMB_W,
+};
 use crate::api::{Client, Item};
 use crate::assets;
 use crate::images;
@@ -23,6 +26,8 @@ use std::time::Instant;
 const TOGGLE_W: f32 = 40.;
 const TOGGLE_H: f32 = 22.;
 const TOGGLE_PAD: f32 = 3.;
+/// Between a page's rows of cards; a row's scroll bar goes in it.
+pub(super) const ROW_GAP: f32 = 20.;
 const DROPDOWN_MAX_H: f32 = 320.;
 /// A long page would otherwise leave a thumb too small to grab.
 const SCROLL_THUMB_MIN: f32 = 36.;
@@ -539,6 +544,17 @@ pub(super) fn card(
     square: bool,
     cx: &mut Context<AppView>,
 ) -> AnyElement {
+    card_with(item, item.subtitle(), client, square, cx)
+}
+
+/// A card with `below` as the line under the item's name.
+pub(super) fn card_with(
+    item: &Item,
+    below: String,
+    client: &Client,
+    square: bool,
+    cx: &mut Context<AppView>,
+) -> AnyElement {
     let height = if square { CARD_W } else { CARD_W * 1.5 };
     let target = item.clone();
     let group = SharedString::from(format!("card-{}", item.id));
@@ -567,12 +583,67 @@ pub(super) fn card(
                 .text_xs()
                 .text_color(rgb(theme().muted))
                 .truncate()
-                .child(item.subtitle()),
+                .child(below),
         )
         .into_any_element()
 }
 
+/// The title above a row of cards.
+pub(super) fn row_title(title: impl Into<SharedString>) -> Div {
+    div().text_lg().child(title.into())
+}
+
 impl AppView {
+    /// Where the page's row of cards number `index` is scrolled to.
+    pub(super) fn row_scroll(&mut self, index: usize) -> ScrollHandle {
+        let Some(page) = self.pages.last_mut() else {
+            return ScrollHandle::new();
+        };
+        if page.rows.len() <= index {
+            page.rows.resize_with(index + 1, ScrollHandle::new);
+        }
+        page.rows[index].clone()
+    }
+
+    /// A row of cards that scrolls sideways, under its title. `index` tells
+    /// it from the page's other rows. Its scroll bar lies below it, in the
+    /// gap of `ROW_GAP` that the page has to leave.
+    pub(super) fn card_row(
+        &mut self,
+        index: usize,
+        title: impl IntoElement,
+        cards: Vec<AnyElement>,
+    ) -> Div {
+        let scroll = self.row_scroll(index);
+        let bar = scroll_bar(
+            index + 1,
+            Axis::Horizontal,
+            scroll.clone(),
+            self.scroll_grab.clone(),
+        )
+        .left_0()
+        .right_0()
+        .bottom(px(-(ROW_GAP + SCROLL_BAR_W) / 2.))
+        .h(px(SCROLL_BAR_W));
+        div().flex().flex_col().gap_2().child(title).child(
+            div()
+                .relative()
+                .child(
+                    div()
+                        .id(("card-row", index))
+                        .flex()
+                        .gap(px(CARD_GAP))
+                        .overflow_x_scroll()
+                        // Without this gpui turns a vertical wheel into a
+                        // sideways scroll of the row under the cursor.
+                        .restrict_scroll_to_axis()
+                        .track_scroll(&scroll)
+                        .children(cards),
+                )
+                .child(bar),
+        )
+    }
+
     /// For the button of a menu: opens it, or closes it if it is open.
     pub(super) fn toggle_menu(&mut self, id: &'static str, cx: &mut Context<Self>) {
         // The press that closes an open menu (see `close_menu`) is followed by

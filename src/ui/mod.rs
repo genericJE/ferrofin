@@ -6,6 +6,7 @@ mod detail;
 mod download_list;
 mod grid;
 mod home;
+mod person;
 mod playback;
 mod search;
 mod session;
@@ -69,15 +70,20 @@ enum Kind {
     Season,
     Album,
     Detail,
+    /// Someone who took part in films and shows.
+    Person,
     Downloads,
     Settings,
 }
+
+/// Rows of items, each with its title.
+type Sections = Vec<(String, Vec<Item>)>;
 
 /// What a page lists, as it comes from the server or is saved here.
 #[derive(Clone, Default, PartialEq)]
 struct Content {
     items: Vec<Item>,
-    sections: Vec<(String, Vec<Item>)>,
+    sections: Sections,
     seasons: Vec<Item>,
     /// More about the item the page is for.
     details: Details,
@@ -126,7 +132,7 @@ struct Page {
     scroll: UniformListScrollHandle,
     /// Scroll position of the non-grid page bodies.
     body: ScrollHandle,
-    /// Scroll positions of the home page's rows of cards.
+    /// Scroll positions of the rows of cards on it.
     rows: Vec<ScrollHandle>,
 }
 
@@ -801,6 +807,7 @@ impl AppView {
             Some(Kind::Grid) => self.render_grid(cx),
             Some(Kind::Series | Kind::Season | Kind::Album) => self.render_children(cx),
             Some(Kind::Detail) => self.render_detail(cx),
+            Some(Kind::Person) => self.render_person(cx),
             Some(Kind::Downloads) => self.render_downloads(window, cx),
             Some(Kind::Settings) => self.render_settings(cx),
             None => div().into_any_element(),

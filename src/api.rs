@@ -190,6 +190,8 @@ pub struct Details {
     pub tags: Vec<String>,
     /// The cast, in the order of the credits, and then the crew.
     pub people: Vec<Person>,
+    /// Where a film was made, or a person was born.
+    pub production_locations: Vec<String>,
 }
 
 /// Someone who took part in an item, and as what.
@@ -201,6 +203,26 @@ pub struct Person {
     /// "Actor", "GuestStar", "Director", "Writer", ...
     #[serde(rename = "Type")]
     pub kind: String,
+    /// Whom an actor plays.
+    pub role: Option<String>,
+    pub primary_image_tag: Option<String>,
+}
+
+impl Person {
+    /// The person as an item, which is what the server has them as.
+    pub fn item(&self) -> Item {
+        let picture = self.primary_image_tag.clone();
+        Item {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            kind: "Person".into(),
+            image_tags: picture
+                .map(|tag| ("Primary".into(), tag))
+                .into_iter()
+                .collect(),
+            ..Item::default()
+        }
+    }
 }
 
 /// Which items to ask the server for.
@@ -217,8 +239,9 @@ impl Query {
             .with("Recursive", "true")
     }
 
-    /// Narrows it down by one of the parameters of `/Items`.
+    /// Sets one of the parameters of `/Items`.
     pub fn with(mut self, parameter: &'static str, value: impl Into<String>) -> Self {
+        self.parameters.retain(|(name, _)| *name != parameter);
         self.parameters.push((parameter, value.into()));
         self
     }
@@ -482,7 +505,7 @@ pub struct Client {
 const FIELDS: &str =
     "Overview,PrimaryImageAspectRatio,ChildCount,Genres,DateCreated,DateLastMediaAdded";
 /// What `Details` needs on top.
-const DETAIL_FIELDS: &str = "Taglines,Studios,Tags,People";
+const DETAIL_FIELDS: &str = "Taglines,Studios,Tags,People,ProductionLocations";
 
 /// Set when a request could not reach the server at all, cleared by the
 /// next one that does. While set, requests fail at once instead of each
@@ -1015,6 +1038,14 @@ mod tests {
         let old: Item = serde_json::from_str(old).unwrap();
         assert!(old.played() && !old.user_data.unwrap().is_favorite);
         assert!(old.album_artists.is_empty());
+    }
+
+    #[test]
+    fn queries_keep_one_value_for_a_parameter() {
+        let query = Query::of_types("Movie").with("SortBy", "PremiereDate");
+        assert_eq!(query.key().matches("SortBy").count(), 1);
+        assert!(query.key().contains("SortBy=PremiereDate"));
+        assert_ne!(query.key(), Query::of_types("Movie").key());
     }
 
     #[test]

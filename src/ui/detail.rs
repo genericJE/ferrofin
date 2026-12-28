@@ -1,12 +1,13 @@
 //! The pages about one item: a film or an episode, a show, a season, an album.
 
+use super::person::{credited, life};
 use super::playback::clock;
 use super::widgets::{
     action_button, art_width, episode_label, lead_cell, list_row, play_art, poster, row_art,
     runtime_cell, watched_badge, watched_tip,
 };
 use super::{AppView, CARD_GAP, CARD_W, Content, Kind, PageData};
-use crate::api::{Client, Details, Item, Named, Person, Query, Unreachable};
+use crate::api::{Client, Details, Item, Named, Query, Unreachable};
 use crate::assets;
 use crate::downloads::State;
 use crate::images;
@@ -43,6 +44,14 @@ impl Saved {
     fn label(&self) -> String {
         tr_with("{0} of {1}", &[&self.saved, &self.total])
     }
+}
+
+/// Where one of the names below an item's description leads.
+enum Link {
+    /// To everything that shares it.
+    Query(Query),
+    /// To a page of its own.
+    Item(Box<Item>),
 }
 
 impl AppView {
@@ -145,6 +154,7 @@ impl AppView {
                     },
                 );
             }
+            "Person" => self.open_person(&target, cx),
             "Audio" => self.play(vec![target], 0, false, window, cx),
             _ if item.is_video() => {
                 let id = self.page(cx, Kind::Detail, &item.name, Some(target.clone()));
@@ -358,13 +368,22 @@ impl AppView {
             "Movie,Series"
         };
         let alike = |parameter, value: &str| Query::of_types(types).with(parameter, value);
-        let filed = |parameter, named: &[Named]| -> Vec<(String, Query)> {
+        let filed = |parameter, named: &[Named]| -> Vec<(String, Link)> {
             let links = named.iter();
             links
-                .map(|named| (named.name.clone(), alike(parameter, &named.id)))
+                .map(|named| {
+                    let query = alike(parameter, &named.id);
+                    (named.name.clone(), Link::Query(query))
+                })
                 .collect()
         };
-        let made = |kind| filed("PersonIds", &people_as(kind, &details.people));
+        let made = |kind| -> Vec<(String, Link)> {
+            let people = credited(&details.people, |person| person.kind == kind);
+            let links = people.into_iter();
+            links
+                .map(|(person, _)| (person.name.clone(), Link::Item(Box::new(person.item()))))
+                .collect()
+        };
         let tags = details.tags.iter();
         let lines = [
             ("Genres", filed("GenreIds", &details.genre_items)),
@@ -373,7 +392,8 @@ impl AppView {
             ("Studios", filed("StudioIds", &details.studios)),
             (
                 "Tags",
-                tags.map(|tag| (tag.clone(), alike("Tags", tag))).collect(),
+                tags.map(|tag| (tag.clone(), Link::Query(alike("Tags", tag))))
+                    .collect(),
             ),
         ];
         let mut credits = div().flex().flex_col().gap_1();
@@ -382,7 +402,7 @@ impl AppView {
                 continue;
             }
             let last = links.len() - 1;
-            let links = links.into_iter().enumerate().map(|(index, (name, query))| {
+            let links = links.into_iter().enumerate().map(|(index, (name, link))| {
                 let comma = if index < last { "," } else { "" };
                 let title = name.clone();
                 div()
@@ -393,8 +413,9 @@ impl AppView {
                             .cursor_pointer()
                             .hover(|style| style.text_color(rgb(theme().accent)))
                             .child(name)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_query(&title, query.clone(), cx)
+                            .on_click(cx.listener(move |this, _, window, cx| match &link {
+                                Link::Query(query) => this.open_query(&title, query.clone(), cx),
+                                Link::Item(item) => this.open_item(item, window, cx),
                             })),
                     )
                     .child(comma)
@@ -423,7 +444,7 @@ impl AppView {
         credits
     }
 
-    fn render_header(
+    pub(super) fn render_header(
         &self,
         item: &Item,
         details: &Details,
@@ -436,8 +457,13 @@ impl AppView {
             270.
         };
         let width = art_width(item, height);
-        let mut facts = Vec::new();
-        if let Some(year) = item.production_year {
+        let is_person = item.kind == "Person";
+        let mut facts = if is_person {
+            life(item, details)
+        } else {
+            Vec::new()
+        };
+        if let Some(year) = item.production_year.filter(|_| !is_person) {
             facts.push(year.to_string());
         }
         if let Some(runtime) = item.runtime_secs() {
@@ -536,6 +562,7 @@ impl AppView {
             .gap_3()
             .child(self.render_header(&item, &details, &client, cx))
             .child(actions)
+            .children(self.render_cast(&details.people, cx))
             .into_any_element()
     }
 
@@ -718,7 +745,10 @@ impl AppView {
                         ),
                 );
             }
-            return column.child(list).into_any_element();
+            return column
+                .child(list)
+                .children(self.render_cast(&details.people, cx))
+                .into_any_element();
         }
 
         let mut list = div().flex().flex_col();
@@ -812,21 +842,6 @@ impl AppView {
     }
 }
 
-/// Those among an item's people who took part as `kind`. Someone who wrote
-/// both the book and the script is listed twice there, and here once.
-fn people_as(kind: &str, people: &[Person]) -> Vec<Named> {
-    let mut found: Vec<Named> = Vec::new();
-    for person in people.iter().filter(|person| person.kind == kind) {
-        if !found.iter().any(|named| named.id == person.id) {
-            found.push(Named {
-                id: person.id.clone(),
-                name: person.name.clone(),
-            });
-        }
-    }
-    found
-}
-
 /// The show and the season an episode or a season belongs to, as items
 /// that can be opened. They carry only what the child knows about them;
 /// their pages fetch the rest.
@@ -865,7 +880,7 @@ pub(super) fn parents(item: &Item) -> (Option<Item>, Option<Item>) {
 /// The complete item a page is about, which may have been opened from a
 /// link that knows little more than its id and name, and its details. No
 /// item if it cannot be fetched; the page then keeps what it has.
-fn in_full(client: &Client, item_id: &str) -> (Option<Item>, Details) {
+pub(super) fn in_full(client: &Client, item_id: &str) -> (Option<Item>, Details) {
     let full = library::full_item(client, item_id).ok();
     full.map(|full| (Some(full.data.item), full.data.details))
         .unwrap_or_default()
@@ -876,28 +891,4 @@ fn saved_in_full(item_id: &str) -> (Option<Item>, Details) {
     library::saved_full_item(item_id)
         .map(|full| (Some(full.item), full.details))
         .unwrap_or_default()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn people_are_credited_once() {
-        let person = |id: &str, kind: &str| Person {
-            id: id.into(),
-            name: format!("Name of {id}"),
-            kind: kind.into(),
-        };
-        let people = [
-            person("a", "Actor"),
-            person("b", "Writer"),
-            person("a", "Writer"),
-            person("b", "Writer"),
-        ];
-        let writers = people_as("Writer", &people);
-        let ids: Vec<&str> = writers.iter().map(|named| named.id.as_str()).collect();
-        assert_eq!(ids, ["b", "a"]);
-        assert!(people_as("Director", &people).is_empty());
-    }
 }
