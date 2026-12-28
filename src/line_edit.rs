@@ -1,5 +1,4 @@
-//! The text of a single-line field together with its caret, selection and
-//! undo history. Nothing in here draws or knows about the window, so all of
+//! The text of a field together with its caret, selection and undo history. Nothing in here draws or knows about the window, so all of
 //! it can be tested.
 //!
 //! Offsets are bytes into the text. The caret and both ends of the selection
@@ -16,8 +15,11 @@ pub enum Motion {
     Right,
     WordLeft,
     WordRight,
+    /// Of the line, which is all there is unless the field has several.
     Start,
     End,
+    TextStart,
+    TextEnd,
 }
 
 /// What an edit was, so that a run of typing is undone in one step.
@@ -48,6 +50,8 @@ pub struct LineEdit {
     /// Treats the whole text as one word, so that moving by word through a
     /// hidden password does not give away where its words end.
     one_word: bool,
+    /// Keeps line breaks, which are left out otherwise.
+    many_lines: bool,
     /// Whether moving right by a word stops in front of the next word, as
     /// Windows does, rather than behind the current one.
     word_right_to_start: bool,
@@ -64,6 +68,7 @@ impl LineEdit {
             caret: 0,
             marked: None,
             one_word,
+            many_lines: false,
             word_right_to_start: cfg!(target_os = "windows"),
             undo: Vec::new(),
             redo: Vec::new(),
@@ -71,14 +76,31 @@ impl LineEdit {
         }
     }
 
+    /// A text of any number of lines.
+    pub fn with_lines() -> Self {
+        Self {
+            many_lines: true,
+            ..Self::new(false)
+        }
+    }
+
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    /// Text as this can hold it: tabs and other control characters are left
+    /// out, and line breaks too unless there may be several lines.
+    fn clean(&self, text: &str) -> String {
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        text.chars()
+            .filter(|c| !c.is_control() || (self.many_lines && *c == '\n'))
+            .collect()
     }
 
     /// Puts new text in place from outside, with the caret behind it. There
     /// is nothing to undo afterwards.
     pub fn set_text(&mut self, text: &str) {
-        self.text = clean(text);
+        self.text = self.clean(text);
         self.anchor = self.text.len();
         self.caret = self.text.len();
         self.marked = None;
@@ -187,9 +209,18 @@ impl LineEdit {
             Motion::Right => self.next_boundary(self.caret),
             Motion::WordLeft => self.word_left(self.caret),
             Motion::WordRight => self.word_right(self.caret),
-            Motion::Start => 0,
-            Motion::End => self.text.len(),
+            Motion::Start => self.line(self.caret).start,
+            Motion::End => self.line(self.caret).end,
+            Motion::TextStart => 0,
+            Motion::TextEnd => self.text.len(),
         }
+    }
+
+    /// The line around `offset`, without the break at its end.
+    pub fn line(&self, offset: usize) -> Range<usize> {
+        let start = self.text[..offset].rfind('\n').map_or(0, |at| at + 1);
+        let end = self.text[offset..].find('\n');
+        start..end.map_or(self.text.len(), |at| offset + at)
     }
 
     fn previous_boundary(&self, offset: usize) -> usize {
@@ -279,7 +310,7 @@ impl LineEdit {
 
     /// Puts pasted text in place of the selection.
     pub fn paste(&mut self, text: &str) -> bool {
-        self.edit(EditKind::Other, self.selection(), &clean(text))
+        self.edit(EditKind::Other, self.selection(), &self.clean(text))
     }
 
     /// Removes the selection, or without one, what lies between the caret
@@ -308,7 +339,7 @@ impl LineEdit {
     pub fn replace(&mut self, range: Option<Range<usize>>, text: &str) -> bool {
         let range = self.input_range(range);
         self.marked = None;
-        self.edit(EditKind::Typing, range, &clean(text))
+        self.edit(EditKind::Typing, range, &self.clean(text))
     }
 
     /// Like `replace`, but the new text is still being composed. `selected`
@@ -320,7 +351,7 @@ impl LineEdit {
         selected: Option<Range<usize>>,
     ) -> bool {
         let range = self.input_range(range);
-        let text = clean(text);
+        let text = self.clean(text);
         let changed = self.edit(EditKind::Typing, range.clone(), &text);
         self.marked = (!text.is_empty()).then(|| range.start..range.start + text.len());
         if let Some(selected) = selected {
@@ -405,12 +436,6 @@ impl LineEdit {
     pub fn range_from_utf16(&self, range: &Range<usize>) -> Range<usize> {
         self.utf16_to_offset(range.start)..self.utf16_to_offset(range.end)
     }
-}
-
-/// A field holds one line: line breaks, tabs and other control characters
-/// are left out.
-fn clean(text: &str) -> String {
-    text.chars().filter(|c| !c.is_control()).collect()
 }
 
 fn utf16_to_byte(text: &str, offset: usize) -> usize {
@@ -691,6 +716,35 @@ mod tests {
         edit.paste("one\r\ntwo\tthree\n");
         assert_eq!(edit.text(), "onetwothree");
         assert!(!edit.paste("\n"));
+    }
+
+    #[test]
+    fn several_lines() {
+        let mut edit = LineEdit::with_lines();
+        edit.set_text("one\r\ntwo\tb\n\nthree");
+        assert_eq!(edit.text(), "one\ntwob\n\nthree");
+        edit.move_to(6, false);
+        assert_eq!(edit.line(6), 4..8);
+        edit.move_by(Motion::Start, false);
+        assert_eq!(edit.caret(), 4);
+        edit.move_by(Motion::End, true);
+        assert_eq!(edit.selected_text(), "twob");
+        // An empty line.
+        assert_eq!(edit.line(9), 9..9);
+        edit.move_to(9, false);
+        edit.move_by(Motion::End, false);
+        assert_eq!(edit.caret(), 9);
+        edit.move_by(Motion::TextEnd, false);
+        assert_eq!(edit.caret(), edit.text().len());
+        edit.move_by(Motion::TextStart, false);
+        assert_eq!(edit.caret(), 0);
+        // Joining two lines, and taking that back.
+        edit.move_to(3, false);
+        assert!(edit.delete(Motion::Right));
+        assert_eq!(edit.text(), "onetwob\n\nthree");
+        edit.undo();
+        edit.replace(None, "\n");
+        assert_eq!(edit.text(), "one\n\ntwob\n\nthree");
     }
 
     #[test]

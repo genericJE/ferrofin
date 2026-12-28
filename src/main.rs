@@ -36,6 +36,7 @@ mod preview;
 mod sort;
 mod store;
 mod text;
+mod text_layout;
 mod theme;
 mod token;
 mod tooltip;

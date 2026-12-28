@@ -1,7 +1,8 @@
-//! The single-line text field every form in the app uses. gpui ships no input
-//! widget; this one is meant to behave like the text inputs of a browser:
-//! a caret that goes anywhere, selecting with keys and mouse, the clipboard,
-//! undo, and scrolling sideways when the text is wider than the field.
+//! The text field every form in the app uses, of one line or of several. gpui
+//! ships no input widget; this one is meant to behave like the text inputs of
+//! a browser: a caret that goes anywhere, selecting with keys and mouse, the
+//! clipboard, undo, and scrolling when the text is larger than the field.
+//! With several lines, long ones are wrapped.
 //!
 //! What the keys and the mouse do to the text is decided in `line_edit`;
 //! this file draws the result and feeds it events.
@@ -14,15 +15,15 @@ use crate::assets;
 use crate::keys;
 use crate::line_edit::{LineEdit, Motion};
 use crate::text::tr;
+use crate::text_layout::TextLayout;
 use crate::theme::theme;
 use crate::tooltip::Tip;
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, DispatchPhase, Element, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, GlobalElementId,
     InspectorElementId, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, ShapedLine, SharedString, Style, Task, TextAlign, TextRun,
-    UTF16Selection, UnderlineStyle, Window, div, fill, point, prelude::*, px, relative, rgb, rgba,
-    size, svg,
+    MouseUpEvent, Pixels, Point, ScrollEvent, SharedString, Style, Task, TextRun, UTF16Selection,
+    UnderlineStyle, Window, div, fill, point, prelude::*, px, relative, rgb, rgba, size, svg,
 };
 use std::ops::Range;
 use std::time::Duration;
@@ -51,17 +52,23 @@ pub struct TextField {
     /// Shows a button that empties the field. Escape does the same, and
     /// leaves the field if it is empty already.
     clearable: bool,
+    /// How many lines are in view, for a field that may have several.
+    lines: Option<usize>,
     pub focus: FocusHandle,
     /// Whether the field had the focus when it was last drawn.
     was_focused: bool,
-    /// How far the text is moved to the left to keep the caret in view.
-    scroll: Pixels,
+    /// How far the text is moved to the left, and up, to keep the caret in
+    /// view.
+    scroll: Point<Pixels>,
+    /// How far from the left the caret wants to be while the up and down
+    /// keys take it through lines that may be shorter.
+    column: Option<Pixels>,
     /// Selecting everything leaves the text where it is rather than
     /// scrolling to the caret at its end.
     follow_caret: bool,
     /// The text as last drawn and where, for turning a mouse position into
     /// a place in the text.
-    line: Option<ShapedLine>,
+    layout: Option<TextLayout>,
     bounds: Option<Bounds<Pixels>>,
     /// While the mouse button is held: what pressing it selected. Dragging
     /// adds to that.
@@ -81,11 +88,13 @@ impl TextField {
             placeholder: placeholder.to_string().into(),
             masked,
             clearable: false,
+            lines: None,
             focus: cx.focus_handle(),
             was_focused: false,
-            scroll: px(0.),
+            scroll: Point::default(),
+            column: None,
             follow_caret: true,
-            line: None,
+            layout: None,
             bounds: None,
             drag: None,
             drag_by_word: false,
@@ -96,6 +105,14 @@ impl TextField {
 
     pub fn clearable(mut self) -> Self {
         self.clearable = true;
+        self
+    }
+
+    /// Has room for `lines` lines, and takes any number of them.
+    #[allow(dead_code, reason = "the metadata editor will be the first to need it")]
+    pub fn with_lines(mut self, lines: usize) -> Self {
+        self.edit = LineEdit::with_lines();
+        self.lines = Some(lines);
         self
     }
 
@@ -123,6 +140,7 @@ impl TextField {
     /// over, as it does not blink while one types.
     fn touched(&mut self, window: &Window, cx: &mut Context<Self>) {
         window.notify_text_input_changed(&self.focus);
+        self.column = None;
         self.follow_caret = true;
         self.caret_shown = true;
         self.blink = Some(cx.spawn(async move |this, cx| {
@@ -220,8 +238,14 @@ impl TextField {
             "right" if to_end => Some(Motion::End),
             "right" if by_word => Some(Motion::WordRight),
             "right" => Some(Motion::Right),
-            "home" | "up" | "pageup" => Some(Motion::Start),
-            "end" | "down" | "pagedown" => Some(Motion::End),
+            "up" if to_end => Some(Motion::TextStart),
+            "down" if to_end => Some(Motion::TextEnd),
+            "home" if command => Some(Motion::TextStart),
+            "end" if command => Some(Motion::TextEnd),
+            "up" | "pageup" if self.lines.is_none() => Some(Motion::Start),
+            "down" | "pagedown" if self.lines.is_none() => Some(Motion::End),
+            "home" => Some(Motion::Start),
+            "end" => Some(Motion::End),
             "a" if emacs => Some(Motion::Start),
             "e" if emacs => Some(Motion::End),
             "b" if emacs => Some(Motion::Left),
@@ -242,13 +266,36 @@ impl TextField {
             _ => None,
         };
 
+        // Up and down go by the lines on screen, which only their layout
+        // knows.
+        let page = self.lines.unwrap_or(1) as isize;
+        let rows = match key {
+            "up" => -1,
+            "p" if emacs => -1,
+            "down" => 1,
+            "n" if emacs => 1,
+            "pageup" => -page,
+            "pagedown" => page,
+            _ => 0,
+        };
+
         if let Some(motion) = motion {
             self.edit.move_by(motion, shift);
+        } else if rows != 0 && self.lines.is_some() {
+            cx.stop_propagation();
+            let column = self.move_by_rows(rows, shift);
+            self.touched(window, cx);
+            self.column = column;
+            return;
         } else if let Some(motion) = deletion {
             let changed = self.edit.delete(motion);
             self.changed(changed, cx);
         } else {
             match key {
+                "enter" if self.lines.is_some() => {
+                    let changed = self.edit.paste("\n");
+                    self.changed(changed, cx);
+                }
                 "enter" => cx.emit(FieldEvent::Submit),
                 "tab" => cx.emit(FieldEvent::Tab { back: shift }),
                 "escape" if self.clearable && self.edit.text().is_empty() => window.blur(cx),
@@ -283,6 +330,40 @@ impl TextField {
         self.touched(window, cx);
     }
 
+    /// Moves the caret by so many lines on screen. Returns how far from the
+    /// left it would be if they were long enough.
+    fn move_by_rows(&mut self, rows: isize, extend: bool) -> Option<Pixels> {
+        let layout = self.layout.as_ref()?;
+        let place = layout.place(self.edit.caret());
+        let column = self.column.unwrap_or(place.x);
+        let y = place.y + layout.line_height() * rows as f32;
+        let target = if y < px(0.) {
+            0
+        } else if y >= layout.height() {
+            self.edit.text().len()
+        } else {
+            layout.offset_near(point(column, y))
+        };
+        self.edit.move_to(target, extend);
+        Some(column)
+    }
+
+    fn scrolled(&mut self, event: &ScrollEvent, window: &Window, cx: &mut Context<Self>) {
+        let (Some(layout), Some(bounds)) = (&self.layout, &self.bounds) else {
+            return;
+        };
+        let lowest = (layout.height() - bounds.size.height).max(px(0.));
+        let delta = event.delta.pixel_delta(window.line_height()).y;
+        let scroll = (self.scroll.y - delta).clamp(px(0.), lowest);
+        if scroll != self.scroll.y {
+            self.scroll.y = scroll;
+            self.follow_caret = false;
+            // At either end the page behind scrolls on.
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.edit.unmark();
         let offset = self.offset_at(event.position);
@@ -295,6 +376,7 @@ impl TextField {
             let pressed = match event.click_count {
                 1 => offset..offset,
                 2 => self.edit.word_at(offset),
+                3 => self.edit.line(offset),
                 _ => 0..end,
             };
             self.edit.select(pressed.clone());
@@ -324,14 +406,14 @@ impl TextField {
 
     /// The place in the text nearest to a position in the window.
     fn offset_at(&self, position: Point<Pixels>) -> usize {
-        let (Some(line), Some(bounds)) = (&self.line, &self.bounds) else {
+        let (Some(layout), Some(bounds)) = (&self.layout, &self.bounds) else {
             return 0;
         };
         if self.edit.text().is_empty() {
             return 0;
         }
-        let x = position.x - bounds.left() + self.scroll;
-        self.shown_to_offset(line.closest_index_for_x(x))
+        let place = position - bounds.origin + self.scroll;
+        self.shown_to_offset(layout.offset_near(place))
     }
 
     /// What the field shows for its text.
@@ -465,21 +547,19 @@ impl EntityInputHandler for TextField {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let line = self.line.as_ref()?;
+        let layout = self.layout.as_ref()?;
         if self.edit.text().is_empty() {
             return Some(bounds);
         }
         let range = self.edit.range_from_utf16(&range_utf16);
-        let left = bounds.left() - self.scroll;
+        let origin = bounds.origin - self.scroll;
+        let start = origin + layout.place(self.offset_to_shown(range.start));
+        let end = origin + layout.place(self.offset_to_shown(range.end));
+        // What goes over several lines is told of where it starts.
+        let right = if end.y > start.y { start.x } else { end.x };
         Some(Bounds::from_corners(
-            point(
-                left + line.x_for_index(self.offset_to_shown(range.start)),
-                bounds.top(),
-            ),
-            point(
-                left + line.x_for_index(self.offset_to_shown(range.end)),
-                bounds.bottom(),
-            ),
+            start,
+            point(right, start.y + layout.line_height()),
         ))
     }
 
@@ -489,7 +569,7 @@ impl EntityInputHandler for TextField {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        self.line.as_ref()?;
+        self.layout.as_ref()?;
         Some(self.edit.offset_to_utf16(self.offset_at(point)))
     }
 }
@@ -501,10 +581,11 @@ struct FieldText {
 }
 
 struct FieldLayout {
-    line: ShapedLine,
-    /// Where the text starts, left of the field when scrolled.
+    text: TextLayout,
+    /// Where the text starts, left of the field or above it when scrolled.
     origin: Point<Pixels>,
-    selection: Option<Bounds<Pixels>>,
+    /// One for each line that has some of it.
+    selection: Vec<Bounds<Pixels>>,
     caret: Option<Bounds<Pixels>>,
 }
 
@@ -529,7 +610,8 @@ impl Element for FieldText {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut style = Style::default();
         style.size.width = relative(1.).into();
-        style.size.height = window.line_height().into();
+        let lines = self.field.read(cx).lines.unwrap_or(1);
+        style.size.height = (window.line_height() * lines as f32).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -590,56 +672,64 @@ impl Element for FieldText {
             None => vec![run],
         };
         let font_size = style.font_size.to_pixels(window.rem_size());
-        let line = window
-            .text_system()
-            .shape_line(shown, font_size, &runs, None);
+        // The caret needs its room at the end of a wrapped line too.
+        let wrap = field.lines.map(|_| bounds.size.width - CARET_WIDTH);
+        let text = TextLayout::new(shown, font_size, &runs, wrap, window);
 
-        let x_of = |offset: usize| {
+        let place_of = |offset: usize| {
             if empty {
-                px(0.)
+                Point::default()
             } else {
-                line.x_for_index(field.offset_to_shown(offset))
+                text.place(field.offset_to_shown(offset))
             }
         };
         let selected = field.edit.selection();
-        let caret_x = x_of(field.edit.caret());
-        let (selection_start, selection_end) = (x_of(selected.start), x_of(selected.end));
+        let caret_place = place_of(field.edit.caret());
 
         // Scroll just far enough to keep the caret inside the field, and
         // never further than the text reaches. Without the focus the field
         // shows its text from the start.
-        let width = bounds.size.width;
-        let text_width = if empty { px(0.) } else { line.width() };
-        let mut scroll = px(0.);
-        if focused {
+        // Several lines stay scrolled down, to read them.
+        let (width, height) = (bounds.size.width, bounds.size.height);
+        let line_height = text.line_height();
+        let text_width = if empty { px(0.) } else { text.width() };
+        let mut scroll = Point::default();
+        if focused || field.lines.is_some() {
             scroll = field.scroll;
-            if field.follow_caret {
-                if caret_x + CARET_WIDTH > scroll + width {
-                    scroll = caret_x + CARET_WIDTH - width;
-                }
-                scroll = scroll.min(caret_x);
+            if focused && field.follow_caret {
+                let (x, y) = (caret_place.x, caret_place.y);
+                scroll.x = scroll.x.max(x + CARET_WIDTH - width).min(x);
+                scroll.y = scroll.y.max(y + line_height - height).min(y);
             }
-            scroll = scroll.min((text_width + CARET_WIDTH - width).max(px(0.)));
+            let most = |text: Pixels, room: Pixels| (text - room).max(px(0.));
+            scroll.x = scroll.x.min(most(text_width + CARET_WIDTH, width));
+            scroll.y = scroll.y.min(most(text.height(), height));
+        }
+        if !focused {
+            scroll.x = px(0.);
         }
 
         // The caret and the selection are as tall as the letters with
         // their ascenders and descenders, not as the whole line.
-        let height = (line.ascent + line.descent).min(bounds.size.height);
-        let top = bounds.top() + (bounds.size.height - height) / 2.;
-        let left = bounds.left() - scroll;
-        let selection = (focused && !selected.is_empty()).then(|| {
-            Bounds::from_corners(
-                point(left + selection_start, top),
-                point(left + selection_end, top + height),
-            )
-        });
+        let origin = bounds.origin - scroll;
+        let tall = text.letter_height();
+        let inset = point(px(0.), (line_height - tall) / 2.);
+        let selection = if focused && !selected.is_empty() {
+            let shown = field.offset_to_shown(selected.start)..field.offset_to_shown(selected.end);
+            let spans = text.spans(shown).into_iter();
+            spans
+                .map(|(place, width)| Bounds::new(origin + place + inset, size(width, tall)))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let caret =
             (focused && selected.is_empty() && field.caret_shown && window.is_window_active())
-                .then(|| Bounds::new(point(left + caret_x, top), size(CARET_WIDTH, height)));
+                .then(|| Bounds::new(origin + caret_place + inset, size(CARET_WIDTH, tall)));
 
         FieldLayout {
-            line,
-            origin: point(left, bounds.top()),
+            text,
+            origin,
             selection,
             caret,
         }
@@ -662,25 +752,18 @@ impl Element for FieldText {
             cx,
         );
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            if let Some(selection) = layout.selection {
-                window.paint_quad(fill(selection, rgba(theme().selection)));
+            for selection in &layout.selection {
+                window.paint_quad(fill(*selection, rgba(theme().selection)));
             }
-            let _ = layout.line.paint(
-                layout.origin,
-                window.line_height(),
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
+            layout.text.paint(layout.origin, window, cx);
             if let Some(caret) = layout.caret {
                 window.paint_quad(fill(caret, rgb(theme().text)));
             }
         });
 
-        let scroll = bounds.left() - layout.origin.x;
+        let scroll = bounds.origin - layout.origin;
         let dragging = self.field.update(cx, |field, _| {
-            field.line = Some(layout.line.clone());
+            field.layout = Some(layout.text.clone());
             field.bounds = Some(bounds);
             field.scroll = scroll;
             field.drag.is_some()
@@ -719,8 +802,12 @@ impl Render for TextField {
         let focused = self.focus.is_focused(window);
         if focused && !self.was_focused {
             // Coming in by the keyboard selects everything, ready to be
-            // typed over.
-            self.select_all(window, cx);
+            // typed over. A longer text is more likely added to.
+            if self.lines.is_none() {
+                self.select_all(window, cx);
+            } else {
+                self.touched(window, cx);
+            }
         } else if !focused && self.was_focused {
             self.edit.unmark();
             self.drag = None;
@@ -765,7 +852,12 @@ impl Render for TextField {
                     cx.notify();
                 }
             }))
-            .h(px(34.))
+            .map(|field| match self.lines {
+                None => field.h(px(34.)),
+                Some(_) => field.py_2().on_scroll(
+                    cx.listener(|this, event, window, cx| this.scrolled(event, window, cx)),
+                ),
+            })
             .px_3()
             .flex()
             .items_center()
