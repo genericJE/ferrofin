@@ -1,7 +1,7 @@
 //! A library, a folder or the results of a search as a grid of posters, with
 //! the menus that sort and filter it.
 
-use super::widgets::{Shape, card, menu_box};
+use super::widgets::{MENU_ROW_H, Shape, card, menu_box, menu_row};
 use super::{AppView, CARD_GAP, Content, ICON_BUTTON, Kind, Page, SORTS_SETTING};
 use crate::api::{Item, Query};
 use crate::assets;
@@ -49,9 +49,7 @@ const FILTER_MENU_W: f32 = 230.;
 const SORT_MENU_W: f32 = 170.;
 const FILTER_LIST_W: f32 = 200.;
 const FILTER_LIST_MAX_H: f32 = 480.;
-/// Height of a row in either, the space around the rows, and between the
-/// two. The list is placed by these.
-const FILTER_ROW_H: f32 = 32.;
+/// The space around the rows, and between the two.
 const FILTER_PAD: f32 = 5.;
 
 /// One filter in the menu: its name, what is chosen, and the choices.
@@ -82,7 +80,7 @@ impl FilterList {
             if on {
                 list.chosen = Some((list.rows.len(), label.clone()));
             }
-            let row = filter_row(format!("filter-{title}-{label}"), label)
+            let row = menu_row(format!("filter-{title}-{label}"), label)
                 .when(on, |row| row.child(check_mark()))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let choice = (!on).then(|| value.clone());
@@ -96,7 +94,7 @@ impl FilterList {
     /// Height of the list of choices when nothing limits it.
     fn height(&self) -> f32 {
         // The border is one pixel on each side.
-        self.rows.len() as f32 * FILTER_ROW_H + 2. * (FILTER_PAD + 1.)
+        self.rows.len() as f32 * MENU_ROW_H + 2. * (FILTER_PAD + 1.)
     }
 }
 
@@ -385,7 +383,7 @@ impl AppView {
             }
             let arrow = if sort.ascending() { "↑" } else { "↓" };
             menu = menu.child(
-                filter_row(format!("sort-{label}"), tr(label))
+                menu_row(format!("sort-{label}"), tr(label))
                     .when(by == sort.by, |row| {
                         row.child(
                             div()
@@ -447,7 +445,7 @@ impl AppView {
             let is_open = self.open_filter == Some(title);
             let place = list.chosen.as_ref().map(|(place, _)| *place);
             menu = menu.child(
-                filter_row(format!("filter-{title}"), tr(title))
+                menu_row(format!("filter-{title}"), tr(title))
                     .when(is_open, |row| row.bg(rgb(theme().hover)))
                     .children(list.chosen.clone().map(|(_, chosen)| {
                         div()
@@ -484,14 +482,14 @@ impl AppView {
                 }
             }))
         };
-        let downloaded = filter_row("filter-downloaded".into(), tr("Downloaded"))
+        let downloaded = menu_row("filter-downloaded".into(), tr("Downloaded"))
             .when(filter.downloaded, |row| row.child(check_mark()))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.change_filter(|filter| filter.downloaded = !filter.downloaded, cx)
             }));
         menu = menu.child(no_list(downloaded, cx));
         if !filter.is_empty() {
-            let clear = filter_row("filter-clear".into(), tr("Clear filters"))
+            let clear = menu_row("filter-clear".into(), tr("Clear filters"))
                 .text_color(rgb(theme().muted))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.change_filter(|filter| *filter = Filter::default(), cx)
@@ -549,22 +547,6 @@ impl AppView {
     }
 }
 
-/// A row in the filter menu, in one of its lists or in the sort menu.
-fn filter_row(id: String, label: impl Into<SharedString>) -> Stateful<Div> {
-    div()
-        .id(SharedString::from(id))
-        .h(px(FILTER_ROW_H))
-        .flex_none()
-        .px_2()
-        .flex()
-        .items_center()
-        .gap_2()
-        .rounded_md()
-        .cursor_pointer()
-        .hover(|row| row.bg(rgb(theme().hover)))
-        .child(div().flex_1().min_w(px(0.)).truncate().child(label.into()))
-}
-
 fn check_mark() -> Div {
     div().flex_none().text_color(rgb(theme().accent)).child("✓")
 }
@@ -572,7 +554,7 @@ fn check_mark() -> Div {
 /// Where a list of this height begins, next to the row at `row` of the
 /// menu: level with it if there is room below, otherwise higher up.
 fn list_top(row: usize, height: f32, room: f32) -> f32 {
-    (row as f32 * FILTER_ROW_H).min(room - height).max(0.)
+    (row as f32 * MENU_ROW_H).min(room - height).max(0.)
 }
 
 #[cfg(test)]
@@ -582,7 +564,7 @@ mod tests {
     #[test]
     fn filter_lists_stay_in_the_window() {
         // Room for it: level with its row.
-        assert_eq!(list_top(2, 100., 600.), 2. * FILTER_ROW_H);
+        assert_eq!(list_top(2, 100., 600.), 2. * MENU_ROW_H);
         // Not quite: as low as it fits.
         assert_eq!(list_top(3, 550., 600.), 50.);
         assert_eq!(list_top(3, 600., 600.), 0.);

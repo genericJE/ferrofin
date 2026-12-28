@@ -8,6 +8,7 @@ mod dialog;
 mod download_list;
 mod grid;
 mod home;
+mod item_menu;
 mod media_info;
 mod person;
 mod playback;
@@ -15,6 +16,7 @@ mod related;
 mod search;
 mod session;
 mod settings;
+mod toast;
 mod widgets;
 
 use crate::api::{self, Client, Details, Item, Unauthorized, UserData};
@@ -35,9 +37,10 @@ use dialog::Dialog;
 use download_list::Dragging;
 use gpui::{
     AnyElement, App, Axis, Context, Entity, FocusHandle, MouseButton, NativeView,
-    NavigationDirection, ScrollEvent, ScrollHandle, SharedString, Subscription,
+    NavigationDirection, ScrollEvent, ScrollHandle, SharedString, Subscription, Task,
     UniformListScrollHandle, Window, WindowBackgroundAppearance, div, prelude::*, px, rgb,
 };
+use item_menu::ItemMenu;
 use settings::Stats;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -218,6 +221,10 @@ pub struct AppView {
     track_menu: Option<&'static str>,
     /// What is open in front of the page.
     dialog: Option<Dialog>,
+    /// The menu open at the pointer.
+    item_menu: Option<ItemMenu>,
+    /// What was just done, and what will take the word on it away.
+    toast: Option<(SharedString, Task<()>)>,
     /// Which dropdown menu is open, by its id.
     open_menu: Option<&'static str>,
     /// Which filter's choices are listed next to the filter menu.
@@ -405,6 +412,8 @@ impl AppView {
             preview: None,
             subtitle_fonts,
             dialog: None,
+            item_menu: None,
+            toast: None,
             open_menu: None,
             open_filter: None,
             filter_scroll: ScrollHandle::new(),
@@ -441,6 +450,7 @@ impl AppView {
         self.clear_player_error(cx);
         // Leaving Settings stops the subtitle preview.
         self.preview = None;
+        self.item_menu = None;
         self.next_page += 1;
         self.pages.push(Page {
             id: self.next_page,
@@ -651,6 +661,8 @@ impl AppView {
     pub fn go_back(&mut self, cx: &mut Context<Self>) {
         if self.dialog.is_some() {
             self.close_dialog(cx);
+        } else if self.item_menu.is_some() {
+            self.close_item_menu(cx);
         } else if self.browsing(cx) {
             self.back(cx);
         }
@@ -1007,7 +1019,9 @@ impl Render for AppView {
                 cx.listener(|this, _, _, cx| this.go_back(cx)),
             )
             .child(body)
+            .children(self.render_item_menu(window, cx))
             .children(self.render_dialog(window, cx))
+            .children(self.render_toast())
     }
 }
 

@@ -1,12 +1,13 @@
 //! The pages about one item: a film or an episode, a show, a season, an album.
 
+use super::item_menu::with_item_menu;
 use super::person::{credited, life};
 use super::playback::clock;
 use super::widgets::{
     action_button, art_width, episode_label, icon_button, lead_cell, list_row, play_art, poster,
     row_art, runtime_cell, watched_badge, watched_tip,
 };
-use super::{AppView, CARD_GAP, CARD_W, Content, Kind, PageData};
+use super::{AppView, CARD_GAP, CARD_W, Content, Kind, Page, PageData};
 use crate::api::{Client, Details, Item, Named, Query, Unreachable, WebLink};
 use crate::assets;
 use crate::downloads::State;
@@ -45,6 +46,18 @@ impl Saved {
     fn label(&self) -> String {
         tr_with("{0} of {1}", &[&self.saved, &self.total])
     }
+}
+
+/// `item` and what follows it on `page`, if that lists it among others to
+/// play one after the other. Otherwise just the item.
+fn queue_from(page: Option<&Page>, item: &Item) -> (Vec<Item>, usize) {
+    let list = page.filter(|page| matches!(page.kind, Kind::Season | Kind::Series | Kind::Album));
+    list.and_then(|page| {
+        let items = &page.content.items;
+        let index = items.iter().position(|other| other.id == item.id)?;
+        Some((items.clone(), index))
+    })
+    .unwrap_or_else(|| (vec![item.clone()], 0))
 }
 
 /// Where one of the names below an item's description leads.
@@ -312,14 +325,12 @@ impl AppView {
     /// What to play for an item opened from a list: the whole list, from
     /// that item on. Otherwise just the item.
     fn with_following(&self, item: &Item) -> (Vec<Item>, usize) {
-        let list = self.pages.iter().rev().nth(1);
-        let list = list.filter(|page| matches!(page.kind, Kind::Season | Kind::Series));
-        list.and_then(|page| {
-            let items = &page.content.items;
-            let index = items.iter().position(|other| other.id == item.id)?;
-            Some((items.clone(), index))
-        })
-        .unwrap_or_else(|| (vec![item.clone()], 0))
+        queue_from(self.pages.iter().rev().nth(1), item)
+    }
+
+    /// The same for an item in the list on screen.
+    pub(super) fn with_listed(&self, item: &Item) -> (Vec<Item>, usize) {
+        queue_from(self.pages.last(), item)
     }
 
     /// The wide picture behind the page of an item. It stays where it is
@@ -752,9 +763,9 @@ impl AppView {
                         }),
                     )
                 };
+                let cell = div().id(SharedString::from(format!("season-{}", season.id)));
                 list = list.child(
-                    div()
-                        .id(SharedString::from(format!("season-{}", season.id)))
+                    with_item_menu(cell, &season, cx)
                         .w(px(CARD_W))
                         .flex_none()
                         .flex()
@@ -824,6 +835,7 @@ impl AppView {
             let row = list_row(format!("row-{}", child.id))
                 .group("row")
                 .cursor_pointer();
+            let row = with_item_menu(row, child, cx);
             // An episode plays from its picture, and the rest of its row
             // opens its page. A track has neither, so its row plays it.
             let (row, art) = if child.kind == "Episode" {

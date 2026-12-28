@@ -2,6 +2,7 @@
 //! scroll bars.
 
 use super::detail::parents;
+use super::item_menu::with_item_menu;
 use super::playback::clock;
 use super::{
     AppView, CARD_GAP, CARD_W, EPISODE_ART, ICON_BUTTON, MENU_REOPEN_GUARD, SCROLL_BAR_W,
@@ -29,6 +30,7 @@ const TOGGLE_PAD: f32 = 3.;
 /// Between a page's rows of cards; a row's scroll bar goes in it.
 pub(super) const ROW_GAP: f32 = 20.;
 const DROPDOWN_MAX_H: f32 = 320.;
+pub(super) const MENU_ROW_H: f32 = 32.;
 /// A long page would otherwise leave a thumb too small to grab.
 const SCROLL_THUMB_MIN: f32 = 36.;
 
@@ -363,6 +365,22 @@ pub(super) fn menu_box(id: String, width: f32, max_height: f32) -> Stateful<Div>
         .occlude()
 }
 
+/// A row in a menu. The caller adds `on_click`.
+pub(super) fn menu_row(id: String, label: impl Into<SharedString>) -> Stateful<Div> {
+    div()
+        .id(SharedString::from(id))
+        .h(px(MENU_ROW_H))
+        .flex_none()
+        .px_2()
+        .flex()
+        .items_center()
+        .gap_2()
+        .rounded_md()
+        .cursor_pointer()
+        .hover(|row| row.bg(rgb(theme().hover)))
+        .child(div().flex_1().min_w(px(0.)).truncate().child(label.into()))
+}
+
 pub(super) fn watched_tip(played: bool) -> &'static str {
     if played {
         tr("Mark as unwatched")
@@ -589,7 +607,7 @@ pub(super) fn card_with(
     let (width, height) = shape.size();
     let target = item.clone();
     let group = SharedString::from(format!("card-{}", item.id));
-    div()
+    let card = div()
         .id(group.clone())
         .group(group.clone())
         .w(px(width))
@@ -615,8 +633,8 @@ pub(super) fn card_with(
                 .text_color(rgb(theme().muted))
                 .truncate()
                 .child(below),
-        )
-        .into_any_element()
+        );
+    with_item_menu(card, item, cx).into_any_element()
 }
 
 /// A line of tabs, of which the one at `current` is shown.
