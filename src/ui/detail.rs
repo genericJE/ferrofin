@@ -5,11 +5,12 @@ use super::widgets::{
     action_button, art_width, episode_label, lead_cell, list_row, play_art, poster, row_art,
     runtime_cell, watched_badge, watched_tip,
 };
-use super::{ACCENT, AppView, CARD_GAP, CARD_W, Content, Kind, MUTED};
+use super::{AppView, CARD_GAP, CARD_W, Content, Kind};
 use crate::api::{Client, Item};
 use crate::assets;
 use crate::downloads::State;
 use crate::library::{self, Loaded};
+use crate::theme::theme;
 use crate::tooltip::Tip;
 use gpui::{
     AnyElement, App, ClickEvent, Context, Div, SharedString, Window, div, prelude::*, px, rgb,
@@ -171,8 +172,14 @@ impl AppView {
             div()
                 .id(id)
                 .cursor_pointer()
-                .text_color(rgb(if quiet { MUTED } else { ACCENT }))
-                .hover(move |style| style.text_color(rgb(if quiet { ACCENT } else { 0x5cc8f0 })))
+                .text_color(rgb(if quiet { theme().muted } else { theme().accent }))
+                .hover(move |style| {
+                    style.text_color(rgb(if quiet {
+                        theme().accent
+                    } else {
+                        theme().link_hover
+                    }))
+                })
                 .child(parent.name.clone())
                 .on_click(cx.listener(move |this, _, window, cx| {
                     // Not also a click on the row it may be in.
@@ -180,7 +187,7 @@ impl AppView {
                     this.open_parent(&parent, window, cx)
                 }))
         };
-        let separator = || div().flex_none().text_color(rgb(MUTED)).child("›");
+        let separator = || div().flex_none().text_color(rgb(theme().muted)).child("›");
         let mut path = div().flex().items_center().gap_2().child(
             // The one to be cut short when there is little room.
             link("parent-series", series, cx).min_w(px(0.)).truncate(),
@@ -191,9 +198,12 @@ impl AppView {
                 .child(link("parent-season", season, cx).flex_none());
         }
         if let Some(episode) = episode_label(item) {
-            path = path
-                .child(separator())
-                .child(div().flex_none().text_color(rgb(MUTED)).child(episode));
+            path = path.child(separator()).child(
+                div()
+                    .flex_none()
+                    .text_color(rgb(theme().muted))
+                    .child(episode),
+            );
         }
         Some(path)
     }
@@ -209,7 +219,7 @@ impl AppView {
             .child(item.name.clone())
             .when(item.is_video(), |name| {
                 name.cursor_pointer()
-                    .hover(|style| style.text_color(rgb(ACCENT)))
+                    .hover(|style| style.text_color(rgb(theme().accent)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
                         // The library's copy knows what was watched since.
@@ -219,7 +229,7 @@ impl AppView {
             });
         let below = self.render_parents(item, true, cx).unwrap_or_else(|| {
             div()
-                .text_color(rgb(MUTED))
+                .text_color(rgb(theme().muted))
                 .truncate()
                 .child(item.subtitle())
         });
@@ -284,9 +294,13 @@ impl AppView {
                     .child(div().text_2xl().child(item.name.clone()))
                     .children(parents)
                     .when(!subtitle.is_empty(), |d| {
-                        d.child(div().text_color(rgb(MUTED)).child(subtitle))
+                        d.child(div().text_color(rgb(theme().muted)).child(subtitle))
                     })
-                    .child(div().text_color(rgb(MUTED)).child(facts.join("  ·  ")))
+                    .child(
+                        div()
+                            .text_color(rgb(theme().muted))
+                            .child(facts.join("  ·  ")),
+                    )
                     .when_some(item.overview.clone(), |d, overview| {
                         d.child(div().max_w(px(720.)).line_clamp(8).child(overview))
                     }),
@@ -404,7 +418,9 @@ impl AppView {
                 )),
             )
             .children(download)
-            .children(status.map(|status| div().pl_1().text_color(rgb(MUTED)).child(status)));
+            .children(
+                status.map(|status| div().pl_1().text_color(rgb(theme().muted)).child(status)),
+            );
 
         let column = div()
             .id("children")
@@ -444,9 +460,9 @@ impl AppView {
                 // are queued, then how many are saved, then "Saved".
                 let have = self.saved(episodes.iter().copied(), cx);
                 let download = if have.total > 0 && have.saved == have.total {
-                    div().text_color(rgb(MUTED)).child("Saved")
+                    div().text_color(rgb(theme().muted)).child("Saved")
                 } else if have.waiting > 0 {
-                    div().text_color(rgb(MUTED)).child(have.label())
+                    div().text_color(rgb(theme().muted)).child(have.label())
                 } else {
                     // A season saved in part says so on its button, which
                     // then fetches only what is missing.
@@ -499,7 +515,7 @@ impl AppView {
                                 .gap_2()
                                 .child(div().flex_1().min_w(px(0.)).truncate().child(name))
                                 .when(watched, |line| {
-                                    line.child(div().text_color(rgb(ACCENT)).child("✓"))
+                                    line.child(div().text_color(rgb(theme().accent)).child("✓"))
                                 }),
                         )
                         // The count and the download button share a line of
@@ -513,7 +529,7 @@ impl AppView {
                                 .justify_between()
                                 .gap_2()
                                 .text_xs()
-                                .child(div().text_color(rgb(MUTED)).truncate().child(count))
+                                .child(div().text_color(rgb(theme().muted)).truncate().child(count))
                                 .child(div().flex_none().child(download)),
                         ),
                 );
@@ -586,7 +602,11 @@ impl AppView {
                         .flex_none()
                         .flex()
                         .justify_end()
-                        .text_color(rgb(if state == "○" { 0x4a5063 } else { ACCENT }))
+                        .text_color(rgb(if state == "○" {
+                            theme().faint_hover
+                        } else {
+                            theme().accent
+                        }))
                         .child(state)
                         // Clicking the mark toggles watched, without
                         // also starting playback of the row.

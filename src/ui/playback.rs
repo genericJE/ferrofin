@@ -2,10 +2,11 @@
 //! is playing.
 
 use super::widgets::{button, icon_button, poster, symbol_button};
-use super::{ACCENT, AppView, HOVER, MENU_REOPEN_GUARD, MUTED, PANEL, TEXT};
+use super::{AppView, MENU_REOPEN_GUARD};
 use crate::api::Item;
 use crate::assets;
 use crate::player::{Player, Track};
+use crate::theme::theme;
 use crate::tooltip::Tip;
 use gpui::{
     AnyElement, ClickEvent, Context, Div, KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit,
@@ -146,7 +147,7 @@ impl AppView {
                             .h_full()
                             .rounded_full()
                             .w(relative(fraction))
-                            .bg(rgb(ACCENT)),
+                            .bg(rgb(theme().accent)),
                     ),
             )
     }
@@ -169,16 +170,16 @@ impl AppView {
             let handle = handle.clone();
             button
                 .tip(tip)
-                .bg(rgb(PANEL))
+                .bg(rgb(theme().panel))
                 .on_click(move |_, _, cx| handle.update(cx, action))
         };
         Some(
             div()
                 .w_full()
                 .flex_none()
-                .bg(rgb(PANEL))
+                .bg(rgb(theme().panel))
                 .border_t_1()
-                .border_color(rgb(HOVER))
+                .border_color(rgb(theme().hover))
                 .flex()
                 .flex_col()
                 .child(self.seek_bar(position, duration, cx))
@@ -197,13 +198,17 @@ impl AppView {
                                 .flex()
                                 .flex_col()
                                 .child(div().truncate().child(track.item.name.clone()))
-                                .child(div().text_xs().text_color(rgb(MUTED)).truncate().child(
-                                    if local {
-                                        format!("{} · from download", track.item.subtitle())
-                                    } else {
-                                        track.item.subtitle()
-                                    },
-                                )),
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(theme().muted))
+                                        .truncate()
+                                        .child(if local {
+                                            format!("{} · from download", track.item.subtitle())
+                                        } else {
+                                            track.item.subtitle()
+                                        }),
+                                ),
                         )
                         .child(control(
                             symbol_button("np-prev", assets::PREVIOUS),
@@ -227,13 +232,13 @@ impl AppView {
                             div()
                                 .w(px(110.))
                                 .text_xs()
-                                .text_color(rgb(MUTED))
+                                .text_color(rgb(theme().muted))
                                 .child(format!("{} / {}", clock(position), clock(duration))),
                         )
                         .child(
                             button("np-quieter", "−")
                                 .tip("Quieter")
-                                .bg(rgb(PANEL))
+                                .bg(rgb(theme().panel))
                                 .on_click(
                                     cx.listener(|this, _, _, cx| this.change_volume(-5.0, cx)),
                                 ),
@@ -241,7 +246,7 @@ impl AppView {
                         .child(
                             button("np-louder", "+")
                                 .tip("Louder")
-                                .bg(rgb(PANEL))
+                                .bg(rgb(theme().panel))
                                 .on_click(
                                     cx.listener(|this, _, _, cx| this.change_volume(5.0, cx)),
                                 ),
@@ -335,7 +340,7 @@ impl AppView {
             // The video may lie beneath the window, which then shows it
             // by having nothing of its own there.
             .when(!beneath, |root| root.bg(gpui::black()))
-            .text_color(rgb(TEXT));
+            .text_color(rgb(theme().text));
         root = match (&self.video_view, frame) {
             // The view is only shown once the track has a frame, as it
             // keeps the last one of the track before.
@@ -360,7 +365,7 @@ impl AppView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(theme().muted))
                     .child("Loading…"),
             ),
         };
@@ -554,11 +559,12 @@ impl AppView {
                 .cursor_pointer()
                 .hover(|style| style.bg(rgba(0xffffff1c)))
                 .child(div().flex_1().min_w(px(0.)).truncate().child(label))
-                .child(div().w(px(14.)).text_color(rgb(ACCENT)).child(if selected {
-                    "✓"
-                } else {
-                    ""
-                }))
+                .child(
+                    div()
+                        .w(px(14.))
+                        .text_color(rgb(theme().accent))
+                        .child(if selected { "✓" } else { "" }),
+                )
         };
         let pick = |track: Option<i64>| {
             cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -603,7 +609,7 @@ impl AppView {
             .border_1()
             .border_color(rgba(0xffffff26))
             .shadow_lg()
-            .text_color(rgb(TEXT))
+            .text_color(rgb(theme().text))
             .occlude()
             .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
                 this.track_menu = None;
@@ -615,7 +621,7 @@ impl AppView {
                     .px_3()
                     .py_1p5()
                     .text_xs()
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(theme().muted))
                     .child(title),
             )
             .child(list)

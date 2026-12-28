@@ -35,6 +35,7 @@ mod player;
 mod preview;
 mod sort;
 mod store;
+mod theme;
 mod token;
 mod tooltip;
 mod ui;

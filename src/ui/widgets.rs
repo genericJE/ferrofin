@@ -3,13 +3,11 @@
 
 use super::detail::parents;
 use super::playback::clock;
-use super::{
-    ACCENT, AppView, CARD_W, EPISODE_ART, HOVER, ICON_BUTTON, MENU_REOPEN_GUARD, MUTED, PANEL,
-    SCROLL_THUMB_W, TEXT,
-};
+use super::{AppView, CARD_W, EPISODE_ART, ICON_BUTTON, MENU_REOPEN_GUARD, SCROLL_THUMB_W};
 use crate::api::{Client, Item};
 use crate::assets;
 use crate::images;
+use crate::theme::theme;
 use crate::tooltip::Tip;
 use gpui::{
     Along, Anchor, AnyElement, App, Axis, Bounds, ClickEvent, Context, DispatchPhase, Div,
@@ -21,17 +19,12 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Instant;
 
-/// Text and icons on top of the accent colour.
-const ON_ACCENT: u32 = 0x04121a;
 const TOGGLE_W: f32 = 40.;
 const TOGGLE_H: f32 = 22.;
 const TOGGLE_PAD: f32 = 3.;
 const DROPDOWN_MAX_H: f32 = 320.;
 /// A long page would otherwise leave a thumb too small to grab.
 const SCROLL_THUMB_MIN: f32 = 36.;
-/// The thumb at rest, under the pointer and while dragged: steps of the
-/// same blue grey as `HOVER`, so it stays quieter than any text.
-const SCROLL_THUMB: [u32; 3] = [0x2e3442, 0x414859, 0x565e72];
 
 /// Which scroll bar the pointer drags, and how far past the thumb's start
 /// it holds it. The page's own bar is 0; the rows of the home page follow.
@@ -58,7 +51,7 @@ fn base_button(
 }
 
 pub(super) fn button(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Stateful<Div> {
-    base_button(id, label.into(), HOVER, 0x323848)
+    base_button(id, label.into(), theme().hover, theme().raised)
 }
 
 pub(super) fn primary(
@@ -70,8 +63,8 @@ pub(super) fn primary(
 
 /// The look of a page's main button, whatever it contains.
 fn prominent(id: impl Into<SharedString>, content: impl IntoElement) -> Stateful<Div> {
-    base_button(id, content, ACCENT, 0x19b5ea)
-        .text_color(rgb(ON_ACCENT))
+    base_button(id, content, theme().accent, theme().accent_hover)
+        .text_color(rgb(theme().on_accent))
         .font_weight(gpui::FontWeight::SEMIBOLD)
 }
 
@@ -93,13 +86,17 @@ pub(super) fn action_button(
                 .path(icon)
                 .size(px(14.))
                 .flex_none()
-                .text_color(rgb(if main { ON_ACCENT } else { TEXT })),
+                .text_color(rgb(if main {
+                    theme().on_accent
+                } else {
+                    theme().text
+                })),
         )
         .when(!label.is_empty(), |content| content.child(label));
     if main {
         prominent(id, content)
     } else {
-        base_button(id, content, HOVER, 0x323848)
+        base_button(id, content, theme().hover, theme().raised)
     }
 }
 
@@ -110,8 +107,8 @@ pub(super) fn symbol_button(id: impl Into<SharedString>, icon: &'static str) -> 
         .h(gpui::rems(1.618))
         .flex()
         .items_center()
-        .child(svg().path(icon).size(px(14.)).text_color(rgb(TEXT)));
-    base_button(id, content, HOVER, 0x323848)
+        .child(svg().path(icon).size(px(14.)).text_color(rgb(theme().text)));
+    base_button(id, content, theme().hover, theme().raised)
 }
 
 /// A square button showing one of the icons from `assets` instead of a
@@ -130,14 +127,14 @@ pub(super) fn icon_button(
         .items_center()
         .justify_center()
         .rounded_md()
-        .bg(rgb(HOVER))
-        .hover(|style| style.bg(rgb(0x323848)))
+        .bg(rgb(theme().hover))
+        .hover(|style| style.bg(rgb(theme().raised)))
         .cursor_pointer()
         .child(
             svg()
                 .path(icon)
                 .size(px(ICON_BUTTON / 2.))
-                .text_color(rgb(TEXT)),
+                .text_color(rgb(theme().text)),
         )
 }
 
@@ -156,8 +153,14 @@ pub(super) fn toggle(id: impl Into<SharedString>, on: bool) -> Stateful<Div> {
         // The knob is the only child, so its side is just the alignment.
         .when(on, |track| track.justify_end())
         .rounded_full()
-        .bg(rgb(if on { ACCENT } else { 0x3a4050 }))
-        .hover(move |style| style.bg(rgb(if on { 0x19b5ea } else { 0x4a5063 })))
+        .bg(rgb(if on { theme().accent } else { theme().faint }))
+        .hover(move |style| {
+            style.bg(rgb(if on {
+                theme().accent_hover
+            } else {
+                theme().faint_hover
+            }))
+        })
         .cursor_pointer()
         .child(
             div()
@@ -186,7 +189,7 @@ pub(super) fn poster(item: &Item, client: &Client, width: f32, height: f32, cx: 
         .relative()
         .rounded_md()
         .overflow_hidden()
-        .bg(rgb(PANEL))
+        .bg(rgb(theme().panel))
         .flex()
         .items_center()
         .justify_center();
@@ -195,7 +198,7 @@ pub(super) fn poster(item: &Item, client: &Client, width: f32, height: f32, cx: 
         None => frame.child(
             div()
                 .text_2xl()
-                .text_color(rgb(0x3a4050))
+                .text_color(rgb(theme().faint))
                 .child(item.name.chars().next().unwrap_or('?').to_string()),
         ),
     };
@@ -207,7 +210,7 @@ pub(super) fn poster(item: &Item, client: &Client, width: f32, height: f32, cx: 
                 .left_0()
                 .h(px(4.))
                 .w(relative(fraction))
-                .bg(rgb(ACCENT)),
+                .bg(rgb(theme().accent)),
         )
     })
 }
@@ -267,7 +270,7 @@ pub(super) fn scroll_bar(
                 size(px(SCROLL_THUMB_W), px(SCROLL_THUMB_W)).apply_along(axis, |_| length),
             );
             window.paint_quad(
-                fill(thumb, rgb(SCROLL_THUMB[shade])).corner_radii(px(SCROLL_THUMB_W / 2.)),
+                fill(thumb, rgb(theme().scroll_thumb[shade])).corner_radii(px(SCROLL_THUMB_W / 2.)),
             );
 
             // Puts the thumb's start where the pointer holds it.
@@ -347,9 +350,9 @@ pub(super) fn menu_box(id: String, width: f32, max_height: f32) -> Stateful<Div>
         .flex()
         .flex_col()
         .rounded_md()
-        .bg(rgb(0x1d212b))
+        .bg(rgb(theme().popup))
         .border_1()
-        .border_color(rgb(0x323848))
+        .border_color(rgb(theme().raised))
         .shadow_lg()
         // Clicks on the menu must not reach whatever lies underneath.
         .occlude()
@@ -390,7 +393,9 @@ pub(super) fn watched_badge(
         .text_xs()
         .child("✓");
     let badge = if played {
-        badge.bg(rgb(ACCENT)).text_color(rgb(ON_ACCENT))
+        badge
+            .bg(rgb(theme().accent))
+            .text_color(rgb(theme().on_accent))
     } else {
         let outline = badge
             .bg(rgba(0x000000a0))
@@ -413,7 +418,7 @@ pub(super) fn watched_badge(
         badge
             .tip(watched_tip(played))
             .cursor_pointer()
-            .hover(|style| style.border_color(rgb(ACCENT)))
+            .hover(|style| style.border_color(rgb(theme().accent)))
             // Toggle without also opening the card underneath.
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 cx.stop_propagation();
@@ -434,7 +439,7 @@ pub(super) fn list_row(id: String) -> Stateful<Div> {
         .px_3()
         .py_2()
         .rounded_md()
-        .hover(|s| s.bg(rgb(HOVER)))
+        .hover(|s| s.bg(rgb(theme().hover)))
 }
 
 /// The narrow first cell of a row: a number, or the grip to drag it by.
@@ -442,7 +447,7 @@ pub(super) fn lead_cell(label: impl Into<SharedString>) -> Div {
     div()
         .w(px(28.))
         .flex_none()
-        .text_color(rgb(MUTED))
+        .text_color(rgb(theme().muted))
         .child(label.into())
 }
 
@@ -466,7 +471,7 @@ pub(super) fn row_name(item: &Item) -> Div {
         .child(
             div()
                 .text_xs()
-                .text_color(rgb(MUTED))
+                .text_color(rgb(theme().muted))
                 .truncate()
                 .child(below),
         )
@@ -511,7 +516,7 @@ pub(super) fn runtime_cell(item: &Item) -> Div {
         .flex_none()
         .flex()
         .justify_end()
-        .text_color(rgb(MUTED))
+        .text_color(rgb(theme().muted))
         .child(item.runtime_secs().map(clock).unwrap_or_default())
 }
 
@@ -559,7 +564,7 @@ pub(super) fn card(
             div()
                 .h(px(16.))
                 .text_xs()
-                .text_color(rgb(MUTED))
+                .text_color(rgb(theme().muted))
                 .truncate()
                 .child(item.subtitle()),
         )
@@ -609,7 +614,7 @@ impl AppView {
             .w(px(width))
             .flex()
             .justify_between()
-            .child(div().text_color(rgb(MUTED)).child("▾"))
+            .child(div().text_color(rgb(theme().muted)).child("▾"))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_menu(id, cx)));
 
         let wrapper = div().relative().flex_none().child(trigger);
@@ -630,10 +635,10 @@ impl AppView {
                     .flex()
                     .justify_between()
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(HOVER)))
+                    .hover(|s| s.bg(rgb(theme().hover)))
                     .child(*label)
                     .when(value == current, |option| {
-                        option.child(div().text_color(rgb(ACCENT)).child("✓"))
+                        option.child(div().text_color(rgb(theme().accent)).child("✓"))
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_menu = None;

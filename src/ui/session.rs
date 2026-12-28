@@ -2,11 +2,12 @@
 //! going.
 
 use super::widgets::primary;
-use super::{AppView, Kind, PANEL};
+use super::{AppView, Kind};
 use crate::api::{self, Client, Unauthorized};
 use crate::images;
 use crate::library;
 use crate::store;
+use crate::theme::theme;
 use crate::token;
 use gpui::{AnyElement, Context, div, prelude::*, px, rgb};
 use std::time::Duration;
@@ -335,7 +336,7 @@ impl AppView {
                     .w(px(380.))
                     .p_6()
                     .rounded_lg()
-                    .bg(rgb(PANEL))
+                    .bg(rgb(theme().panel))
                     .flex()
                     .flex_col()
                     .gap_3()
@@ -344,7 +345,7 @@ impl AppView {
                     .child(self.username.clone())
                     .child(self.password.clone())
                     .when_some(self.login_error.clone(), |form, error| {
-                        form.child(div().text_color(rgb(0xff6b6b)).child(error))
+                        form.child(div().text_color(rgb(theme().error)).child(error))
                     })
                     .child(
                         primary(

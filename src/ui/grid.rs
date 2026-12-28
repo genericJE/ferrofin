@@ -2,9 +2,7 @@
 //! the menus that sort and filter it.
 
 use super::widgets::{card, menu_box};
-use super::{
-    ACCENT, AppView, CARD_GAP, Content, HOVER, ICON_BUTTON, Kind, MUTED, Page, SORTS_SETTING,
-};
+use super::{AppView, CARD_GAP, Content, ICON_BUTTON, Kind, Page, SORTS_SETTING};
 use crate::api::Item;
 use crate::assets;
 use crate::downloads::State;
@@ -12,6 +10,7 @@ use crate::filter::{self, Filter, Watched};
 use crate::library::{self, Loaded};
 use crate::sort::SortBy;
 use crate::store;
+use crate::theme::theme;
 use crate::tooltip::Tip;
 use gpui::{
     Anchor, AnyElement, App, Context, Div, MouseButton, ScrollHandle, ScrollStrategy, SharedString,
@@ -273,14 +272,16 @@ impl AppView {
             .items_center()
             .justify_center()
             .rounded_md()
-            .hover(|button| button.bg(rgb(HOVER)))
-            .when(self.open_menu == Some(id), |button| button.bg(rgb(HOVER)))
+            .hover(|button| button.bg(rgb(theme().hover)))
+            .when(self.open_menu == Some(id), |button| {
+                button.bg(rgb(theme().hover))
+            })
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_menu(id, cx)))
             .child(svg().path(icon).size(px(18.)).text_color(rgb(if lit {
-                ACCENT
+                theme().accent
             } else {
-                MUTED
+                theme().muted
             })));
         div().relative().flex_none().child(button)
     }
@@ -339,7 +340,12 @@ impl AppView {
             menu = menu.child(
                 filter_row(format!("sort-{label}"), label)
                     .when(by == sort.by, |row| {
-                        row.child(div().flex_none().text_color(rgb(ACCENT)).child(arrow))
+                        row.child(
+                            div()
+                                .flex_none()
+                                .text_color(rgb(theme().accent))
+                                .child(arrow),
+                        )
                     })
                     .on_click(cx.listener(move |this, _, _, cx| this.change_sort(by, cx))),
             );
@@ -395,15 +401,15 @@ impl AppView {
             let place = list.chosen.as_ref().map(|(place, _)| *place);
             menu = menu.child(
                 filter_row(format!("filter-{title}"), title)
-                    .when(is_open, |row| row.bg(rgb(HOVER)))
+                    .when(is_open, |row| row.bg(rgb(theme().hover)))
                     .children(list.chosen.clone().map(|(_, chosen)| {
                         div()
                             .max_w(px(110.))
                             .truncate()
-                            .text_color(rgb(ACCENT))
+                            .text_color(rgb(theme().accent))
                             .child(chosen)
                     }))
-                    .child(div().flex_none().text_color(rgb(MUTED)).child("›"))
+                    .child(div().flex_none().text_color(rgb(theme().muted)).child("›"))
                     .on_click(cx.listener(move |this, _, _, cx| this.open_filter(title, place, cx)))
                     .on_hover(cx.listener(move |this, over: &bool, _, cx| {
                         if *over {
@@ -439,7 +445,7 @@ impl AppView {
         menu = menu.child(no_list(downloaded, cx));
         if !filter.is_empty() {
             let clear = filter_row("filter-clear".into(), "Clear filters")
-                .text_color(rgb(MUTED))
+                .text_color(rgb(theme().muted))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.change_filter(|filter| *filter = Filter::default(), cx)
                 }));
@@ -509,12 +515,12 @@ fn filter_row(id: String, label: impl Into<SharedString>) -> Stateful<Div> {
         .gap_2()
         .rounded_md()
         .cursor_pointer()
-        .hover(|row| row.bg(rgb(HOVER)))
+        .hover(|row| row.bg(rgb(theme().hover)))
         .child(div().flex_1().min_w(px(0.)).truncate().child(label.into()))
 }
 
 fn check_mark() -> Div {
-    div().flex_none().text_color(rgb(ACCENT)).child("✓")
+    div().flex_none().text_color(rgb(theme().accent)).child("✓")
 }
 
 /// Where a list of this height begins, next to the row at `row` of the

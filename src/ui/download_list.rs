@@ -5,22 +5,19 @@ use super::widgets::{
     action_button, art_width, icon_button, lead_cell, list_row, play_art, poster, row_art,
     row_name, runtime_cell,
 };
-use super::{
-    ACCENT, AppView, EPISODE_ART, HOVER, ICON_BUTTON, Kind, MUTED, PAGE_PAD, PANEL, SIDEBAR_W, TEXT,
-};
+use super::{AppView, EPISODE_ART, ICON_BUTTON, Kind, PAGE_PAD, SIDEBAR_W};
 use crate::api::{Client, Item};
 use crate::assets;
 use crate::config::SpeedUnit;
 use crate::downloads::{self, State};
 use crate::store;
+use crate::theme::theme;
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Context, Div, DragMoveEvent, SharedString, Stateful,
     Window, div, prelude::*, px, relative, rgb,
 };
 use std::time::Duration;
 
-/// A row something dragged can be dropped on.
-const DROP_TARGET: u32 = 0x173a4a;
 /// Below this window width the download rows leave out the runtime.
 const NARROW_W: f32 = 900.;
 /// Wide enough for "Queued".
@@ -51,10 +48,10 @@ impl Render for QueueDrag {
         list_row("dragged-row".to_string())
             .w(px(width))
             .h(px(QUEUE_ROW_H))
-            .bg(rgb(HOVER))
+            .bg(rgb(theme().hover))
             .shadow_lg()
             .opacity(0.9)
-            .text_color(rgb(TEXT))
+            .text_color(rgb(theme().text))
             .text_sm()
             .child(lead_cell("≡"))
             .child(row_art(&self.item, &self.client, cx))
@@ -210,10 +207,13 @@ impl AppView {
     fn download_label(&self, item: &Item, cx: &App) -> Option<(String, u32)> {
         let download = self.downloads.read(cx).get(&item.id)?;
         Some(match &download.state {
-            State::Queued => ("Queued".into(), MUTED),
-            State::Active => (format!("{:.0}%", download.fraction() * 100.), ACCENT),
-            State::Done => ("Saved".into(), MUTED),
-            State::Failed(error) => (format!("Failed: {error}"), MUTED),
+            State::Queued => ("Queued".into(), theme().muted),
+            State::Active => (
+                format!("{:.0}%", download.fraction() * 100.),
+                theme().accent,
+            ),
+            State::Done => ("Saved".into(), theme().muted),
+            State::Failed(error) => (format!("Failed: {error}"), theme().muted),
         })
     }
 
@@ -373,7 +373,7 @@ impl AppView {
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(rgb(MUTED))
+                                .text_color(rgb(theme().muted))
                                 .child(format!("Peak {}", speed_label(activity.peak, unit))),
                         ),
                 );
@@ -383,7 +383,7 @@ impl AppView {
                 .items_end()
                 .gap(px(2.))
                 .border_b_1()
-                .border_color(rgb(HOVER))
+                .border_color(rgb(theme().hover))
                 .children(bars);
             let progress = progress_label(&activity);
             // The pause is for the whole queue: it stops this download
@@ -401,14 +401,19 @@ impl AppView {
                 .child(
                     div()
                         .flex_none()
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(theme().muted))
                         .child(format!("{:.0}%", activity.fraction * 100.)),
                 )
-                .child(div().flex_none().text_color(rgb(MUTED)).child(if paused {
-                    format!("Paused  ·  {progress}")
-                } else {
-                    progress
-                }))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(rgb(theme().muted))
+                        .child(if paused {
+                            format!("Paused  ·  {progress}")
+                        } else {
+                            progress
+                        }),
+                )
                 .child(self.download_action(item, cx))
                 .child(
                     icon_button("downloads-pause", icon, tip).on_click(cx.listener(
@@ -423,9 +428,9 @@ impl AppView {
                 .mb_3()
                 .p_4()
                 .rounded_lg()
-                .bg(rgb(PANEL))
+                .bg(rgb(theme().panel))
                 // A waiting row dropped here is downloaded now.
-                .drag_over::<QueueDrag>(|style, _, _, _| style.bg(rgb(DROP_TARGET)))
+                .drag_over::<QueueDrag>(|style, _, _, _| style.bg(rgb(theme().drop_target)))
                 .on_drop(cx.listener(|this, drag: &QueueDrag, _, cx| {
                     this.dragging = None;
                     this.downloads
@@ -477,7 +482,7 @@ impl AppView {
                 .px_3()
                 .pt_2()
                 .pb_1()
-                .text_color(rgb(MUTED))
+                .text_color(rgb(theme().muted))
                 .child(label)
         };
         for (index, (item, state, fraction)) in queue.into_iter().chain(rest).enumerate() {
@@ -546,7 +551,7 @@ impl AppView {
                         .max_w(px(260.))
                         .flex_none()
                         .truncate()
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(theme().muted))
                         .child(status)
                 }))
                 .when(!narrow, |row| row.child(runtime_cell(&item)))
@@ -641,9 +646,9 @@ impl AppView {
                 .gap_4()
                 .px_4()
                 .py_2()
-                .bg(rgb(PANEL))
+                .bg(rgb(theme().panel))
                 .border_t_1()
-                .border_color(rgb(HOVER))
+                .border_color(rgb(theme().hover))
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _, _, cx| {
                     if !this.showing(&Kind::Downloads, None) {
@@ -655,14 +660,19 @@ impl AppView {
                         .w(px(220.))
                         .flex()
                         .flex_col()
-                        .child(div().text_xs().text_color(rgb(MUTED)).child(
+                        .child(div().text_xs().text_color(rgb(theme().muted)).child(
                             match activity.others {
                                 0 => state.to_string(),
                                 others => format!("{state}, {others} more to go"),
                             },
                         ))
                         .child(div().truncate().child(activity.item.name))
-                        .child(div().text_xs().text_color(rgb(MUTED)).child(progress)),
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme().muted))
+                                .child(progress),
+                        ),
                 )
                 .child(
                     div()
@@ -683,7 +693,7 @@ impl AppView {
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(rgb(MUTED))
+                                .text_color(rgb(theme().muted))
                                 .child(format!("Peak {}", speed_label(activity.peak, unit))),
                         ),
                 )
@@ -720,7 +730,7 @@ fn speed_bars(speeds: &std::collections::VecDeque<f64>) -> Vec<Div> {
             } else {
                 0.0
             };
-            div().flex_1().h(relative(height)).bg(rgb(ACCENT))
+            div().flex_1().h(relative(height)).bg(rgb(theme().accent))
         })
         .collect()
 }
@@ -728,13 +738,17 @@ fn speed_bars(speeds: &std::collections::VecDeque<f64>) -> Vec<Div> {
 /// How far something is, as a thin bar that also shows on a hovered row.
 /// The caller gives the width.
 fn progress_bar(fraction: f32) -> Div {
-    div().h(px(4.)).rounded_full().bg(rgb(0x323848)).child(
-        div()
-            .h_full()
-            .rounded_full()
-            .w(relative(fraction))
-            .bg(rgb(ACCENT)),
-    )
+    div()
+        .h(px(4.))
+        .rounded_full()
+        .bg(rgb(theme().raised))
+        .child(
+            div()
+                .h_full()
+                .rounded_full()
+                .w(relative(fraction))
+                .bg(rgb(theme().accent)),
+        )
 }
 
 /// How much of the running downloads has arrived, as "85 of 160 MB".

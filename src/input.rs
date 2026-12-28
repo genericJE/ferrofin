@@ -13,6 +13,7 @@
 use crate::assets;
 use crate::keys;
 use crate::line_edit::{LineEdit, Motion};
+use crate::theme::theme;
 use crate::tooltip::Tip;
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, DispatchPhase, Element, ElementId,
@@ -26,10 +27,6 @@ use std::ops::Range;
 use std::time::Duration;
 use unicode_segmentation::UnicodeSegmentation;
 
-const PLACEHOLDER: u32 = 0x6b7180;
-const CARET: u32 = 0xe6e8ee;
-/// The accent colour, see-through enough for the text to stay readable.
-const SELECTION: u32 = 0x00a4dc66;
 const CARET_WIDTH: Pixels = px(1.5);
 /// How long the caret is shown and then hidden while nothing happens.
 const BLINK: Duration = Duration::from_millis(530);
@@ -549,7 +546,7 @@ impl Element for FieldText {
         let empty = field.edit.text().is_empty();
         let style = window.text_style();
         let (shown, color) = if empty {
-            (field.placeholder.clone(), rgb(PLACEHOLDER).into())
+            (field.placeholder.clone(), rgb(theme().placeholder).into())
         } else {
             (field.shown(), style.color)
         };
@@ -665,7 +662,7 @@ impl Element for FieldText {
         );
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             if let Some(selection) = layout.selection {
-                window.paint_quad(fill(selection, rgba(SELECTION)));
+                window.paint_quad(fill(selection, rgba(theme().selection)));
             }
             let _ = layout.line.paint(
                 layout.origin,
@@ -676,7 +673,7 @@ impl Element for FieldText {
                 cx,
             );
             if let Some(caret) = layout.caret {
-                window.paint_quad(fill(caret, rgb(CARET)));
+                window.paint_quad(fill(caret, rgb(theme().text)));
             }
         });
 
@@ -772,9 +769,13 @@ impl Render for TextField {
             .flex()
             .items_center()
             .rounded_md()
-            .bg(rgb(0x0b0d11))
+            .bg(rgb(theme().field))
             .border_1()
-            .border_color(rgb(if focused { 0x00a4dc } else { 0x2a2f3b }))
+            .border_color(rgb(if focused {
+                theme().accent
+            } else {
+                theme().field_border
+            }))
             .cursor_text()
             .child(
                 div()
@@ -797,7 +798,7 @@ impl Render for TextField {
                         .justify_center()
                         .rounded_full()
                         .cursor_pointer()
-                        .hover(|button| button.bg(rgb(0x252a36)))
+                        .hover(|button| button.bg(rgb(theme().hover)))
                         // Pressing the button is not a click into the text.
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -811,8 +812,10 @@ impl Render for TextField {
                             svg()
                                 .path(assets::CLOSE)
                                 .size(px(14.))
-                                .text_color(rgb(0x8b91a1))
-                                .group_hover("field-clear", |icon| icon.text_color(rgb(0xe6e8ee))),
+                                .text_color(rgb(theme().muted))
+                                .group_hover("field-clear", |icon| {
+                                    icon.text_color(rgb(theme().text))
+                                }),
                         ),
                 )
             })

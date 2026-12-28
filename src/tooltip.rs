@@ -1,6 +1,7 @@
 //! A few words that appear when the pointer rests on a button, for those
 //! that show only a symbol.
 
+use crate::theme::theme;
 use gpui::{Context, SharedString, StatefulInteractiveElement, Window, div, prelude::*, rgb};
 use std::time::Duration;
 
@@ -15,12 +16,12 @@ impl Render for Tooltip {
             .px_2()
             .py_1()
             .rounded_md()
-            .bg(rgb(0x1d212b))
+            .bg(rgb(theme().popup))
             .border_1()
-            .border_color(rgb(0x323848))
+            .border_color(rgb(theme().raised))
             .shadow_lg()
             .text_xs()
-            .text_color(rgb(0xe6e8ee))
+            .text_color(rgb(theme().text))
             .child(self.0.clone())
     }
 }

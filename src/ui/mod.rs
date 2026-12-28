@@ -22,6 +22,7 @@ use crate::player::{Player, PlayerEvent};
 use crate::preview::Preview;
 use crate::sort::Sort;
 use crate::store;
+use crate::theme::theme;
 use crate::tooltip::Tip;
 use anyhow::Result;
 use download_list::Dragging;
@@ -36,12 +37,6 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 use widgets::{ScrollGrab, button, scroll_bar};
 
-const BG: u32 = 0x0f1115;
-const PANEL: u32 = 0x171a21;
-const HOVER: u32 = 0x252a36;
-const TEXT: u32 = 0xe6e8ee;
-const MUTED: u32 = 0x8b91a1;
-const ACCENT: u32 = 0x00a4dc;
 const SIDEBAR_W: f32 = 220.;
 const CARD_W: f32 = 150.;
 const CARD_GAP: f32 = 18.;
@@ -681,7 +676,7 @@ impl AppView {
                 .py_1p5()
                 .rounded_md()
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(HOVER)))
+                .hover(|s| s.bg(rgb(theme().hover)))
                 .truncate()
                 .child(label)
         };
@@ -693,7 +688,7 @@ impl AppView {
             .flex()
             .flex_col()
             .gap_1()
-            .bg(rgb(PANEL))
+            .bg(rgb(theme().panel))
             .child(div().pb_2().child(self.search.clone()))
             .child(
                 entry("nav-home".into(), "Home".into()).on_click(cx.listener(|this, _, _, cx| {
@@ -741,7 +736,7 @@ impl AppView {
                         .px_3()
                         .pb_1()
                         .text_xs()
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(theme().muted))
                         .child("Saving library for offline…"),
                 )
             })
@@ -749,13 +744,13 @@ impl AppView {
                 div()
                     .px_3()
                     .text_xs()
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(theme().muted))
                     .truncate()
                     .child(self.config.username.clone()),
             )
             .child(
                 entry("nav-settings".into(), "Settings".into())
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(theme().muted))
                     .on_click(cx.listener(|this, _, _, cx| {
                         if !this.showing(&Kind::Settings, None) {
                             this.open_settings(cx)
@@ -764,7 +759,7 @@ impl AppView {
             )
             .child(
                 entry("nav-logout".into(), "Sign out".into())
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(theme().muted))
                     .on_click(cx.listener(|this, _, _, cx| this.logout(cx))),
             )
     }
@@ -842,7 +837,7 @@ impl AppView {
                     })
                     .child(div().text_xl().truncate().child(title))
                     .when(loading, |header| {
-                        header.child(div().text_color(rgb(MUTED)).child("Loading…"))
+                        header.child(div().text_color(rgb(theme().muted)).child("Loading…"))
                     })
                     .when(offline, |header| {
                         header.child(
@@ -850,9 +845,9 @@ impl AppView {
                                 .px_2()
                                 .py_0p5()
                                 .rounded_md()
-                                .bg(rgb(0x4a3a12))
+                                .bg(rgb(theme().notice))
                                 .text_xs()
-                                .text_color(rgb(0xf5c451))
+                                .text_color(rgb(theme().on_notice))
                                 .child("Offline: saved copy"),
                         )
                     })
@@ -875,8 +870,8 @@ impl AppView {
                         .px_3()
                         .py_1p5()
                         .rounded_md()
-                        .bg(rgb(0x4a3a12))
-                        .text_color(rgb(0xf5c451))
+                        .bg(rgb(theme().notice))
+                        .text_color(rgb(theme().on_notice))
                         .child(div().flex_1().child(
                             "No connection to the server. Showing saved data; downloads still play.",
                         ))
@@ -885,19 +880,19 @@ impl AppView {
                                 "retry-connection",
                                 if checking { "Checking…" } else { "Retry" },
                             )
-                            .text_color(rgb(TEXT))
+                            .text_color(rgb(theme().text))
                             .on_click(cx.listener(|this, _, _, cx| this.retry_connection(cx))),
                         ),
                 )
             })
             .when_some(error, |content, error| {
-                content.child(div().text_color(rgb(0xff6b6b)).child(error))
+                content.child(div().text_color(rgb(theme().error)).child(error))
             })
             .when_some(player_error, |content, error| {
-                content.child(div().text_color(rgb(0xff6b6b)).child(error))
+                content.child(div().text_color(rgb(theme().error)).child(error))
             })
             .when(is_list && !loading && count == 0, |content| {
-                content.child(div().text_color(rgb(MUTED)).child("Nothing here."))
+                content.child(div().text_color(rgb(theme().muted)).child("Nothing here."))
             })
             .child(div().flex_1().min_h(px(0.)).child(body))
             // Last, so that the page is laid out when the bar reads its
@@ -958,8 +953,8 @@ impl Render for AppView {
         };
         div()
             .size_full()
-            .when(!beneath, |root| root.bg(rgb(BG)))
-            .text_color(rgb(TEXT))
+            .when(!beneath, |root| root.bg(rgb(theme().background)))
+            .text_color(rgb(theme().text))
             .text_sm()
             // The mouse's button for going back.
             .on_mouse_down(

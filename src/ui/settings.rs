@@ -1,13 +1,14 @@
 //! The settings page.
 
 use super::widgets::{button, toggle};
-use super::{ACCENT, AppView, Kind, MUTED, PANEL};
+use super::{AppView, Kind};
 use crate::api::{self, Quality};
 use crate::config::{self, SpeedUnit, SubtitleStyle};
 use crate::images;
 use crate::library;
 use crate::preview::{self, Preview};
 use crate::store;
+use crate::theme::theme;
 use crate::tooltip::Tip;
 use gpui::{
     AnyElement, Context, Div, PathPromptOptions, SharedString, div, img, prelude::*, px, rgb,
@@ -204,7 +205,11 @@ impl AppView {
                     .rounded_full()
                     .bg(rgb(colour))
                     .border_2()
-                    .border_color(rgb(if colour == current { ACCENT } else { 0x3a4050 }))
+                    .border_color(rgb(if colour == current {
+                        theme().accent
+                    } else {
+                        theme().faint
+                    }))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.update_subtitle_style(cx, |style| pick(style, colour))
@@ -269,7 +274,7 @@ impl AppView {
                 .gap_2()
                 .p_4()
                 .rounded_lg()
-                .bg(rgb(PANEL))
+                .bg(rgb(theme().panel))
                 .child(div().text_lg().child(title))
         };
         // One setting: what it is, its current value, and its buttons.
@@ -282,7 +287,7 @@ impl AppView {
                     div()
                         .w(px(150.))
                         .flex_none()
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(theme().muted))
                         .child(label),
                 )
                 .child(div().flex_1().min_w(px(0.)).truncate().child(value))
@@ -322,7 +327,7 @@ impl AppView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_color(rgb(MUTED))
+                .text_color(rgb(theme().muted))
                 .child(match preview {
                     Some((Some(frame), _)) => img(frame).size_full().into_any_element(),
                     Some((None, true)) => "Loading preview…".into_any_element(),
@@ -547,7 +552,7 @@ impl AppView {
                                     cx.listener(|this, _, _, cx| this.clear_posters(cx)),
                                 ),
                             ))
-                            .child(div().text_xs().text_color(rgb(MUTED)).child(
+                            .child(div().text_xs().text_color(rgb(theme().muted)).child(
                                 "The library is copied automatically when the saved copy is older than six hours.",
                             )),
                     )
