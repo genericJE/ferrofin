@@ -275,6 +275,25 @@ impl AppView {
         })
     }
 
+    /// What the grid on screen is narrowed down to, in words, for its title.
+    pub(super) fn narrowed_to(&self) -> Vec<String> {
+        let Some(Narrowing { filter, .. }) = self.narrowing() else {
+            return Vec::new();
+        };
+        let watched = filter.watched.and_then(|watched| {
+            let named = WATCHED.iter().find(|(_, state)| *state == watched);
+            named.map(|(name, _)| tr(name).to_string())
+        });
+        let words = [
+            watched,
+            filter.rating.map(|least| format!("★ {least}+")),
+            filter.decade.map(|start| tr_with("{0}s", &[&start])),
+            filter.genre,
+            filter.downloaded.then(|| tr("Downloaded").to_string()),
+        ];
+        words.into_iter().flatten().collect()
+    }
+
     /// The library of films or shows on screen, which can be filtered and
     /// sorted.
     fn filterable(&self) -> Option<&Item> {

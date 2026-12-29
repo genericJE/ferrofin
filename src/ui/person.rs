@@ -112,7 +112,7 @@ impl AppView {
                 .map(|item| card(item, &client, Shape::Upright, cx));
             let cards = cards.collect();
             let whole = works(&person.id, types);
-            let name = person.name.clone();
+            let name = tr_with("{0}: {1}", &[&person.name, &tr(title)]);
             let title = row_title(format!("{} ›", tr(title)))
                 .id(title)
                 .cursor_pointer()

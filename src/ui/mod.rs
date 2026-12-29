@@ -934,6 +934,18 @@ impl AppView {
                         )
                     })
                     .child(div().text_xl().truncate().child(title))
+                    // What the list is narrowed down to, so that nobody
+                    // takes it for all there is.
+                    .children(self.narrowed_to().into_iter().map(|word| {
+                        div()
+                            .flex_none()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .bg(rgb(theme().raised))
+                            .text_sm()
+                            .child(word)
+                    }))
                     .when(loading, |header| {
                         header.child(div().text_color(rgb(theme().muted)).child(tr("Loading…")))
                     })

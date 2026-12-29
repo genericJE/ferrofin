@@ -446,6 +446,13 @@ impl AppView {
             ..link.clone()
         };
         let trailers: Vec<WebLink> = details.remote_trailers.iter().map(trailer).collect();
+        // What a list of everything that shares one of these is called.
+        let title_of = |label: &str, name: &str| match label {
+            "Genres" => tr_with("Genre: {0}", &[&name]),
+            "Studios" => tr_with("Studio: {0}", &[&name]),
+            "Tags" => tr_with("Tag: {0}", &[&name]),
+            _ => name.to_string(),
+        };
         let lines = [
             ("Genres", filed("GenreIds", &details.genre_items)),
             ("Directors", made("Director")),
@@ -467,7 +474,7 @@ impl AppView {
             let last = links.len() - 1;
             let links = links.into_iter().enumerate().map(|(index, (name, link))| {
                 let comma = if index < last { "," } else { "" };
-                let title = name.clone();
+                let title = title_of(label, &name);
                 div()
                     .flex()
                     .child(
