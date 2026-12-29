@@ -18,7 +18,7 @@ use gpui::{
 use image::{Frame, RgbaImage};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone)]
 pub struct Track {
@@ -259,6 +259,8 @@ pub struct Player {
     session: Option<PlaySession>,
     /// Counts the tracks started, to tell a late answer for an earlier one.
     starts: usize,
+    /// The minute of the clock at the last look, to notice when it turns.
+    minute: u64,
     /// The current track is playing from its downloaded file.
     pub local: bool,
     pub error: Option<String>,
@@ -348,6 +350,7 @@ impl Player {
             downloads,
             session: None,
             starts: 0,
+            minute: 0,
             local: false,
             unavailable: error.clone(),
             error,
@@ -867,12 +870,17 @@ impl Player {
         let position = mpv.get_f64("time-pos").unwrap_or(self.position);
         let duration = mpv.get_f64("duration").unwrap_or(self.duration);
         let paused = mpv.get_flag("pause").unwrap_or(self.paused);
+        // Paused, the time it will be over at still moves on with the clock.
+        let minute = SystemTime::now().duration_since(UNIX_EPOCH);
+        let minute = minute.map_or(0, |since| since.as_secs() / 60);
         if position.floor() != self.position.floor()
             || duration != self.duration
             || paused != self.paused
+            || minute != self.minute
         {
             cx.notify();
         }
+        self.minute = minute;
         self.position = position;
         self.duration = duration;
         self.paused = paused;
