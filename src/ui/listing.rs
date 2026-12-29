@@ -18,8 +18,9 @@ const LISTING_PAGE: usize = 100;
 /// its place.
 pub(super) struct Base {
     pub(super) kind: Shared,
-    /// The id of the one listed.
+    /// The id of the one listed, and its name.
     pub(super) of: String,
+    pub(super) name: String,
     /// All there are to choose from, once they were asked for.
     pub(super) options: Option<Vec<Named>>,
 }
@@ -74,6 +75,15 @@ impl Listing {
         self.sort.ask(self.filter.ask(self.query.clone()))
     }
 
+    /// The genre that everything listed has, if it is a listing by genre.
+    pub(super) fn genre(&self) -> Option<&str> {
+        let base = self
+            .base
+            .as_ref()
+            .filter(|base| base.kind == Shared::Genre)?;
+        Some(&base.name)
+    }
+
     /// Whether it lists shows and nothing else.
     pub(super) fn of_shows(&self) -> bool {
         self.query.types() == Some("Series")
@@ -123,6 +133,7 @@ impl AppView {
             listing.base = Some(Base {
                 kind,
                 of: shared.id.clone(),
+                name: shared.name.clone(),
                 options: None,
             });
         }
@@ -140,6 +151,7 @@ impl AppView {
         };
         let kind = base.kind;
         base.of = to.id.clone();
+        base.name = to.name.clone();
         page.title = title_of(kind, &to.name);
         self.change_listing(
             |listing| {

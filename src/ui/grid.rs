@@ -683,6 +683,10 @@ impl AppView {
         let mut genres = filter::genres(items);
         genres.extend(choices.genres);
         genres.extend(filter.genres.clone());
+        // Everything on the page has the genre it is of: no use as a filter.
+        if let Some(own) = page.listing.as_ref().and_then(|listing| listing.genre()) {
+            genres.remove(own);
+        }
         let mut decades = filter::decades(items);
         decades.extend(choices.years.into_iter().map(filter::decade));
         decades.extend(filter.decades.clone());
