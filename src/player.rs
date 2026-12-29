@@ -248,8 +248,84 @@ pub enum PlayerEvent {
 
 impl EventEmitter<PlayerEvent> for Player {}
 
+/// What about the way a video plays can be turned up and down.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Dial {
+    Speed,
+    /// How much later than the picture the subtitles and the sound come.
+    SubtitleDelay,
+    AudioDelay,
+    /// How far down the picture the subtitles stand, in hundredths.
+    SubtitlePosition,
+    Zoom,
+}
+
+impl Dial {
+    pub const ALL: [Self; 5] = [
+        Self::Speed,
+        Self::SubtitleDelay,
+        Self::AudioDelay,
+        Self::SubtitlePosition,
+        Self::Zoom,
+    ];
+
+    /// What the player calls it.
+    fn property(self) -> &'static str {
+        match self {
+            Self::Speed => "speed",
+            Self::SubtitleDelay => "sub-delay",
+            Self::AudioDelay => "audio-delay",
+            Self::SubtitlePosition => "sub-pos",
+            Self::Zoom => "video-zoom",
+        }
+    }
+
+    /// One step, the least and the most it goes to, and where it stands
+    /// when nobody has touched it.
+    fn range(self) -> (f64, f64, f64, f64) {
+        match self {
+            Self::Speed => (0.25, 0.25, 3.0, 1.0),
+            Self::SubtitleDelay | Self::AudioDelay => (0.1, -30.0, 30.0, 0.0),
+            Self::SubtitlePosition => (5.0, 0.0, 100.0, 100.0),
+            // Each whole step doubles the size.
+            Self::Zoom => (0.1, -1.0, 2.0, 0.0),
+        }
+    }
+
+    /// The value after so many steps from `value`, kept within its range.
+    fn turned(self, value: f64, steps: i32) -> f64 {
+        let (step, least, most, _) = self.range();
+        let turned = (value + step * f64::from(steps)).clamp(least, most);
+        // Steps of a tenth do not add up exactly.
+        (turned * 100.0).round() / 100.0
+    }
+
+    /// The value as it is shown.
+    pub fn label(self, value: f64) -> String {
+        match self {
+            Self::Speed => format!("{value}×"),
+            Self::SubtitleDelay | Self::AudioDelay => format!("{value:+.1} s"),
+            Self::SubtitlePosition => format!("{value:.0}%"),
+            Self::Zoom => format!("{:.0}%", 2f64.powf(value) * 100.0),
+        }
+    }
+}
+
+/// The shapes a picture can be shown in: what it is called, the shape
+/// forced on it, and how much of what does not fit is cut off.
+const ASPECTS: [(&str, &str, &str); 5] = [
+    ("Original", "-1", "0"),
+    ("16:9", "16:9", "0"),
+    ("4:3", "4:3", "0"),
+    ("2.35:1", "2.35:1", "0"),
+    ("Fill the window", "-1", "1"),
+];
+
 /// How long before its end a video says what comes next.
 const NEXT_UP_BEFORE: f64 = 30.0;
+/// More chapters than this are not read: nobody could tell their marks
+/// apart.
+const MOST_CHAPTERS: usize = 200;
 /// After so many videos that started by themselves, the next one waits to
 /// hear that someone is still watching.
 const STILL_WATCHING_AFTER: usize = 3;
@@ -284,6 +360,12 @@ pub struct Player {
     unattended: usize,
     /// Playback waits to hear whether anyone is still watching.
     pub asking: bool,
+    /// Which of the `ASPECTS` the picture is shown in.
+    aspect: usize,
+    /// How far back and forward the keys and buttons for it go.
+    seek: (f64, f64),
+    /// Where the chapters of the current file begin, in seconds.
+    pub chapters: Vec<f64>,
     /// The current track is playing from its downloaded file.
     pub local: bool,
     pub error: Option<String>,
@@ -381,6 +463,9 @@ impl Player {
             autoplay: true,
             unattended: 0,
             asking: false,
+            aspect: 0,
+            seek: (10.0, 30.0),
+            chapters: Vec::new(),
             local: false,
             unavailable: error.clone(),
             error,
@@ -506,6 +591,168 @@ impl Player {
 
     pub fn autoplay(&self) -> bool {
         self.autoplay
+    }
+
+    /// Where a dial stands.
+    pub fn dial(&self, dial: Dial) -> f64 {
+        let value = self
+            .mpv
+            .as_ref()
+            .and_then(|mpv| mpv.get_f64(dial.property()));
+        value.unwrap_or(dial.range().3)
+    }
+
+    /// Turns a dial by so many steps, or with none back to where it stands
+    /// when nobody has touched it.
+    pub fn turn(&mut self, dial: Dial, steps: i32, cx: &mut Context<Self>) {
+        let value = match steps {
+            0 => dial.range().3,
+            steps => dial.turned(self.dial(dial), steps),
+        };
+        if let Some(mpv) = &self.mpv {
+            mpv.set(dial.property(), &value.to_string());
+            mpv.wake();
+        }
+        cx.notify();
+    }
+
+    /// How many times faster than usual it plays.
+    pub fn speed(&self) -> f64 {
+        self.dial(Dial::Speed)
+    }
+
+    /// The shape the picture is shown in.
+    pub fn aspect(&self) -> &'static str {
+        tr(ASPECTS[self.aspect].0)
+    }
+
+    /// Shows the picture in the next of the shapes.
+    pub fn next_aspect(&mut self, cx: &mut Context<Self>) {
+        self.aspect = (self.aspect + 1) % ASPECTS.len();
+        let (_, shape, cut) = ASPECTS[self.aspect];
+        if let Some(mpv) = &self.mpv {
+            mpv.set("video-aspect-override", shape);
+            mpv.set("panscan", cut);
+            mpv.wake();
+        }
+        cx.notify();
+    }
+
+    /// Whether the lines of an interlaced picture are joined.
+    pub fn deinterlaced(&self) -> bool {
+        let mpv = self.mpv.as_ref();
+        mpv.and_then(|mpv| mpv.get_flag("deinterlace"))
+            .unwrap_or(false)
+    }
+
+    pub fn toggle_deinterlace(&mut self, cx: &mut Context<Self>) {
+        let on = !self.deinterlaced();
+        if let Some(mpv) = &self.mpv {
+            mpv.set("deinterlace", if on { "yes" } else { "no" });
+            mpv.wake();
+        }
+        cx.notify();
+    }
+
+    /// Silences it, or lets it be heard again. Says whether it is silent.
+    pub fn toggle_mute(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(mpv) = &self.mpv else {
+            return false;
+        };
+        let muted = !mpv.get_flag("mute").unwrap_or(false);
+        mpv.set("mute", if muted { "yes" } else { "no" });
+        cx.notify();
+        muted
+    }
+
+    /// How far the keys and buttons for it go back and forward, in seconds.
+    pub fn set_seek(&mut self, back: f64, forward: f64) {
+        self.seek = (back, forward);
+    }
+
+    pub fn back(&mut self, cx: &mut Context<Self>) {
+        self.seek_by(-self.seek.0, cx);
+    }
+
+    pub fn forward(&mut self, cx: &mut Context<Self>) {
+        self.seek_by(self.seek.1, cx);
+    }
+
+    /// Goes to the chapter so many after the current one, or before it.
+    pub fn chapter_step(&mut self, delta: i32, cx: &mut Context<Self>) {
+        if let Some(mpv) = &self.mpv {
+            mpv.command(&["add", "chapter", &delta.to_string()]);
+            mpv.wake();
+        }
+        cx.notify();
+    }
+
+    /// Which of the chapters playback is in, counted from one.
+    pub fn chapter(&self) -> usize {
+        let before = self
+            .chapters
+            .iter()
+            .filter(|start| **start <= self.position + 0.5);
+        before.count().max(1)
+    }
+
+    /// Reads where the chapters of the file begin.
+    fn read_chapters(&mut self, mpv: &Mpv) {
+        let count = mpv.get_f64("chapter-list/count").unwrap_or(0.0) as usize;
+        let times = (0..count.min(MOST_CHAPTERS))
+            .filter_map(|index| mpv.get_f64(&format!("chapter-list/{index}/time")));
+        self.chapters = times.collect();
+    }
+
+    /// What there is to say about the file and how it plays, for whoever
+    /// wants to know why it looks or sounds as it does.
+    pub fn stats(&self) -> Vec<(&'static str, String)> {
+        let Some(mpv) = &self.mpv else {
+            return Vec::new();
+        };
+        let text = |name: &str| mpv.get_string(name).filter(|value| !value.is_empty());
+        let number = |name: &str| mpv.get_f64(name);
+        let size = number("video-params/w").zip(number("video-params/h"));
+        let megabits = |bits: f64| format!("{:.1} Mbit/s", bits / 1e6);
+        let found = [
+            (
+                "Source",
+                Some(if self.local {
+                    tr("Downloaded file").to_string()
+                } else {
+                    tr("Streamed as it is").to_string()
+                }),
+            ),
+            ("Video", text("video-codec")),
+            ("Resolution", size.map(|(w, h)| format!("{w:.0} × {h:.0}"))),
+            (
+                "Frame rate",
+                number("container-fps").map(|f| format!("{f:.3}")),
+            ),
+            ("Video bitrate", number("video-bitrate").map(megabits)),
+            ("Decoder", text("hwdec-current")),
+            (
+                "Dropped frames",
+                number("frame-drop-count").map(|n| format!("{n:.0}")),
+            ),
+            ("Audio", text("audio-codec-name")),
+            (
+                "Channels",
+                number("audio-params/channel-count").map(|n| format!("{n:.0}")),
+            ),
+            (
+                "Audio bitrate",
+                number("audio-bitrate").map(|bits| format!("{:.0} kbit/s", bits / 1e3)),
+            ),
+            (
+                "Buffered",
+                number("demuxer-cache-duration").map(|s| format!("{s:.0} s")),
+            ),
+        ];
+        let found = found.into_iter();
+        found
+            .filter_map(|(label, value)| Some((tr(label), value?)))
+            .collect()
     }
 
     /// Someone used the mouse or the keys, so someone is there.
@@ -649,6 +896,10 @@ impl Player {
         mpv.set("start", &start_option);
         mpv.set("vid", if track.item.is_video() { "auto" } else { "no" });
         mpv.set("pause", "no");
+        // What made up for one file's faults has no place in the next.
+        mpv.set("sub-delay", "0");
+        mpv.set("audio-delay", "0");
+        self.chapters.clear();
         self.local = downloaded.is_some();
         let source = match downloaded {
             Some(path) => path.to_string_lossy().into_owned(),
@@ -740,6 +991,16 @@ impl Player {
         if let Some(mpv) = &self.mpv {
             mpv.command(&["stop"]);
         }
+        // The next video starts as any does, not as this one was left.
+        if let Some(mpv) = &self.mpv {
+            for dial in Dial::ALL {
+                mpv.set(dial.property(), &dial.range().3.to_string());
+            }
+            mpv.set("video-aspect-override", ASPECTS[0].1);
+            mpv.set("panscan", ASPECTS[0].2);
+            mpv.set("mute", "no");
+        }
+        self.aspect = 0;
         self.active = false;
         self.asking = false;
         self.awake = None;
@@ -958,7 +1219,7 @@ impl Player {
         let mpv = self.mpv.clone()?;
         while let Some(event) = mpv.poll_event() {
             match event {
-                MpvEvent::Loaded => {}
+                MpvEvent::Loaded => self.read_chapters(&mpv),
                 MpvEvent::Finished => {
                     self.position = self.duration;
                     self.report_stop(cx);
@@ -1131,6 +1392,18 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dials_stay_in_range_and_read_well() {
+        assert_eq!(Dial::Speed.turned(1.0, 1), 1.25);
+        assert_eq!(Dial::Speed.turned(0.25, -1), 0.25);
+        assert_eq!(Dial::Speed.turned(3.0, 2), 3.0);
+        assert_eq!(Dial::SubtitleDelay.turned(0.1, 2), 0.3);
+        assert_eq!(Dial::Speed.label(1.5), "1.5×");
+        assert_eq!(Dial::AudioDelay.label(-0.3), "-0.3 s");
+        assert_eq!(Dial::SubtitlePosition.label(85.0), "85%");
+        assert_eq!(Dial::Zoom.label(1.0), "200%");
+    }
 
     fn audio(language: &str, title: Option<&str>, codec: &str, channels: u32) -> RawTrack {
         RawTrack {

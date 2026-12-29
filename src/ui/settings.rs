@@ -20,6 +20,15 @@ use std::sync::LazyLock;
 
 /// Choices for the preferred audio language: the file's own default, then
 /// every known language in alphabetical order.
+/// How far the keys and buttons that go back or forward in a video can go.
+static SEEK_LENGTHS: [(&str, u32); 5] = [
+    ("5 seconds", 5),
+    ("10 seconds", 10),
+    ("15 seconds", 15),
+    ("30 seconds", 30),
+    ("60 seconds", 60),
+];
+
 /// The choices for one kind of stretch that can be skipped.
 const fn skip_choices(kind: SegmentKind) -> [(&'static str, (SegmentKind, SkipMode)); 3] {
     [
@@ -184,6 +193,25 @@ impl AppView {
             .update(cx, |player, _| player.set_autoplay(autoplay));
         synced::change(Synced::AutoPlay, Some(if autoplay { "1" } else { "0" }));
         self.send_settings(cx);
+        cx.notify();
+    }
+
+    fn set_seek_back(&mut self, seconds: u32, cx: &mut Context<Self>) {
+        self.config.seek_back = seconds;
+        self.apply_seek(cx);
+    }
+
+    fn set_seek_forward(&mut self, seconds: u32, cx: &mut Context<Self>) {
+        self.config.seek_forward = seconds;
+        self.apply_seek(cx);
+    }
+
+    fn apply_seek(&mut self, cx: &mut Context<Self>) {
+        self.config.save_seek();
+        let (back, forward) = (self.config.seek_back, self.config.seek_forward);
+        self.player.update(cx, |player, _| {
+            player.set_seek(f64::from(back), f64::from(forward))
+        });
         cx.notify();
     }
 
@@ -455,6 +483,22 @@ impl AppView {
             let choice = self.dropdown(SKIP_IDS[index], choices, current, Self::set_skip, 190., cx);
             skipping = skipping.child(row(label, String::new()).child(choice));
         }
+        let seek_back = self.dropdown(
+            "seek-back",
+            &SEEK_LENGTHS,
+            self.config.seek_back,
+            Self::set_seek_back,
+            DROPDOWN_W,
+            cx,
+        );
+        let seek_forward = self.dropdown(
+            "seek-forward",
+            &SEEK_LENGTHS,
+            self.config.seek_forward,
+            Self::set_seek_forward,
+            DROPDOWN_W,
+            cx,
+        );
         let audio_languages = self.dropdown(
             "audio-language",
             &AUDIO_LANGUAGES,
@@ -563,6 +607,8 @@ impl AppView {
                                     },
                                 ))),
                         )
+                            .child(row("Skip back", String::new()).child(seek_back))
+                            .child(row("Skip forward", String::new()).child(seek_forward))
                             .child(row("Auto-play next episode", String::new()).child(
                                 toggle("autoplay", self.config.autoplay).on_click(cx.listener(
                                     |this, _, _, cx| {

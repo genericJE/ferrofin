@@ -321,15 +321,15 @@ Read only work against the API, and the most visible gain.
 | 2.4 | Subtitle language and mode, default audio track, remembered per show, stored on the server; the local audio language setting moves over | E5 | M |
 | 2.5 | Transcoding and remuxing through PlaybackInfo when direct play fails or a limit is set; reports say what really happens | E1 | L |
 | 2.6 | Quality menu, bitrate limits for home and away, speed test | E2 | M |
-| 2.7 | Playback speed | E6 | S |
-| 2.8 | Subtitle and audio offset, subtitle position, second subtitle track | E7 | S |
-| 2.9 | Chapter marks, chapter list, chapter keys | E8 | S |
+| 2.7 | Done. Playback speed | E6 | S |
+| 2.8 | Done, but for the second subtitle track. Subtitle and audio offset, subtitle position, second subtitle track | E7 | S |
+| 2.9 | Done; the chapters are stepped through, not listed. Chapter marks, chapter list, chapter keys | E8 | S |
 | 2.10 | Trickplay previews on the seek bar; chapter pictures as fallback | E9 | M |
 | 2.11 | Done. Media segments: Skip button, and auto skip per kind | E10 | M |
 | 2.12 | Done. Next episode card, auto play setting, "still watching?" | E11 | M |
-| 2.13 | Keys and mouse of E16, with skip lengths as settings | E16 | S |
-| 2.14 | Aspect modes, zoom, deinterlacing | E13 | S |
-| 2.15 | Playback info overlay | E14 | S |
+| 2.13 | Done, but for the mouse wheel. Keys and mouse of E16, with skip lengths as settings | E16 | S |
+| 2.14 | Done. Aspect modes, zoom, deinterlacing | E13 | S |
+| 2.15 | Done. Playback info overlay | E14 | S |
 | 2.16 | Queue panel, repeat and shuffle for video | E17 | S |
 | 2.17 | Small video while browsing | E15 | M |
 | 2.18 | Resume rules from the server | E20 | S |

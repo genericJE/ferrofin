@@ -6,7 +6,7 @@ use super::{AppView, MENU_REOPEN_GUARD};
 use crate::api::{Item, SegmentKind};
 use crate::assets;
 use crate::config::SkipMode;
-use crate::player::{Player, Track};
+use crate::player::{Dial, Player, Track};
 use crate::text::{tr, tr_with};
 use crate::theme::theme;
 use crate::tooltip::Tip;
@@ -103,6 +103,17 @@ impl AppView {
         ));
     }
 
+    /// Turns one of the player's dials and says where it stands now.
+    fn turn(&mut self, dial: Dial, steps: i32, cx: &mut Context<Self>) {
+        let value = self.player.update(cx, |player, cx| {
+            player.turn(dial, steps, cx);
+            player.dial(dial)
+        });
+        let said = format!("{}: {}", tr(dial_name(dial)), dial.label(value));
+        self.osd = Some((said, Instant::now() + Duration::from_secs(2)));
+        cx.notify();
+    }
+
     fn cycle(&mut self, kind: &'static str, cx: &mut Context<Self>) {
         let label = self.player.update(cx, |player, _| player.cycle_track(kind));
         let name = if kind == "sub" {
@@ -122,9 +133,30 @@ impl AppView {
         self.player.update(cx, |player, _| player.attended());
         let player = self.player.clone();
         match event.keystroke.key.as_str() {
-            "space" => player.update(cx, |p, cx| p.toggle_pause(cx)),
-            "left" => player.update(cx, |p, cx| p.seek_by(-10.0, cx)),
-            "right" => player.update(cx, |p, cx| p.seek_by(30.0, cx)),
+            "space" | "k" => player.update(cx, |p, cx| p.toggle_pause(cx)),
+            "left" | "j" => player.update(cx, |p, cx| p.back(cx)),
+            "right" | "l" => player.update(cx, |p, cx| p.forward(cx)),
+            "home" => player.update(cx, |p, cx| p.seek_to(0.0, cx)),
+            // A tenth of the video for each of the digits.
+            digit @ ("0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9") => {
+                let tenths: f64 = digit.parse().unwrap_or(0.0);
+                player.update(cx, |p, cx| p.seek_to(p.duration * tenths / 10.0, cx))
+            }
+            "pagedown" => player.update(cx, |p, cx| p.chapter_step(1, cx)),
+            "pageup" => player.update(cx, |p, cx| p.chapter_step(-1, cx)),
+            "n" => player.update(cx, |p, cx| p.skip(1, cx)),
+            "p" => player.update(cx, |p, cx| p.skip(-1, cx)),
+            "]" | ">" | "." => self.turn(Dial::Speed, 1, cx),
+            "[" | "<" | "," => self.turn(Dial::Speed, -1, cx),
+            "backspace" => self.turn(Dial::Speed, 0, cx),
+            "x" => self.turn(Dial::SubtitleDelay, 1, cx),
+            "z" => self.turn(Dial::SubtitleDelay, -1, cx),
+            "m" => {
+                let muted = player.update(cx, |p, cx| p.toggle_mute(cx));
+                let said = if muted { tr("Muted") } else { tr("Sound on") };
+                self.osd = Some((said.to_string(), Instant::now() + Duration::from_secs(2)));
+            }
+            "i" => self.show_stats = !self.show_stats,
             "up" => self.change_volume(5.0, cx),
             "down" => self.change_volume(-5.0, cx),
             "f" => window.toggle_fullscreen(),
@@ -147,7 +179,28 @@ impl AppView {
         });
     }
 
-    fn seek_bar(&self, position: f64, duration: f64, cx: &mut Context<Self>) -> impl IntoElement {
+    fn seek_bar(
+        &self,
+        position: f64,
+        duration: f64,
+        chapters: &[f64],
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        // A mark where each chapter begins, but for the first.
+        let marks = chapters
+            .iter()
+            .filter(|start| **start > 1.0 && duration > 0.0);
+        let marks: Vec<Div> = marks
+            .map(|start| {
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(relative((start / duration).clamp(0.0, 1.0) as f32))
+                    .w(px(2.))
+                    .bg(rgba(0x000000b0))
+            })
+            .collect();
         let fraction = if duration > 0.0 {
             (position / duration).clamp(0.0, 1.0) as f32
         } else {
@@ -166,6 +219,7 @@ impl AppView {
                 div()
                     .w_full()
                     .h(px(4.))
+                    .relative()
                     .rounded_full()
                     .bg(rgba(0xffffff30))
                     .child(
@@ -174,7 +228,8 @@ impl AppView {
                             .rounded_full()
                             .w(relative(fraction))
                             .bg(rgb(theme().accent)),
-                    ),
+                    )
+                    .children(marks),
             )
     }
 
@@ -189,6 +244,7 @@ impl AppView {
             player.is_video(),
             player.local,
         );
+        let (speed, chapters) = (player.speed(), player.chapters.clone());
         let handle = self.player.clone();
         let control = move |button: Stateful<Div>,
                             tip: &'static str,
@@ -208,7 +264,7 @@ impl AppView {
                 .border_color(rgb(theme().hover))
                 .flex()
                 .flex_col()
-                .child(self.seek_bar(position, duration, cx))
+                .child(self.seek_bar(position, duration, &chapters, cx))
                 .child(
                     div()
                         .flex()
@@ -265,13 +321,17 @@ impl AppView {
                                 .child(format!("{} / {}", clock(position), clock(duration))),
                         )
                         // Music is over soon enough.
-                        .children(ends_at(position, duration).filter(|_| video).map(|end| {
-                            div()
-                                .w(px(90.))
-                                .text_xs()
-                                .text_color(rgb(theme().muted))
-                                .child(end)
-                        }))
+                        .children(
+                            ends_at(position, duration, speed)
+                                .filter(|_| video)
+                                .map(|end| {
+                                    div()
+                                        .w(px(90.))
+                                        .text_xs()
+                                        .text_color(rgb(theme().muted))
+                                        .child(end)
+                                }),
+                        )
                         .child(
                             button("np-quieter", "−")
                                 .tip(tr("Quieter"))
@@ -328,6 +388,7 @@ impl AppView {
             player.duration,
             player.paused,
         );
+        let (speed, chapters) = (player.speed(), player.chapters.clone());
         let title = player
             .current()
             .map(|t| {
@@ -582,7 +643,7 @@ impl AppView {
                         .flex_col()
                         .gap_2()
                         .bg(rgba(0x00000090))
-                        .child(self.seek_bar(position, duration, cx))
+                        .child(self.seek_bar(position, duration, &chapters, cx))
                         .child(
                             div()
                                 .px_4()
@@ -590,9 +651,9 @@ impl AppView {
                                 .items_center()
                                 .gap_2()
                                 .child(control(
-                                    button("v-back", "−10s"),
-                                    tr("Back 10 seconds"),
-                                    |p, cx| p.seek_by(-10.0, cx),
+                                    button("v-back", format!("−{}s", self.config.seek_back)),
+                                    tr("Back"),
+                                    |p, cx| p.back(cx),
                                 ))
                                 .child(control(
                                     symbol_button(
@@ -603,9 +664,9 @@ impl AppView {
                                     |p, cx| p.toggle_pause(cx),
                                 ))
                                 .child(control(
-                                    button("v-fwd", "+30s"),
-                                    tr("Forward 30 seconds"),
-                                    |p, cx| p.seek_by(30.0, cx),
+                                    button("v-fwd", format!("+{}s", self.config.seek_forward)),
+                                    tr("Forward"),
+                                    |p, cx| p.forward(cx),
                                 ))
                                 .child(control(
                                     symbol_button("v-next", assets::NEXT),
@@ -617,12 +678,13 @@ impl AppView {
                                     clock(position),
                                     clock(duration)
                                 )))
-                                .children(ends_at(position, duration).map(|end| {
+                                .children(ends_at(position, duration, speed).map(|end| {
                                     div().px_2().text_color(rgb(theme().muted)).child(end)
                                 }))
                                 .child(div().flex_1())
                                 .child(self.track_menu_button("sub", tr("Subtitles"), cx))
                                 .child(self.track_menu_button("audio", tr("Audio"), cx))
+                                .child(self.track_menu_button(MORE, tr("More"), cx))
                                 .child(
                                     icon_button(
                                         "v-full",
@@ -643,8 +705,40 @@ impl AppView {
                         ),
                 );
         }
+        if self.show_stats {
+            let stats = self.player.read(cx).stats();
+            let lines = stats.into_iter().map(|(label, value)| {
+                div()
+                    .flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .w(px(120.))
+                            .text_color(rgb(theme().muted))
+                            .child(label),
+                    )
+                    .child(value)
+            });
+            root = root.child(
+                div()
+                    .absolute()
+                    .top_20()
+                    .left_6()
+                    .p_3()
+                    .rounded_md()
+                    .bg(rgba(0x000000c8))
+                    .text_sm()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(lines),
+            );
+        }
         if let Some(kind) = self.track_menu {
-            root = root.child(self.render_track_menu(kind, cx));
+            root = root.child(match kind {
+                MORE => self.render_more_menu(cx),
+                kind => self.render_track_menu(kind, cx),
+            });
         }
         root.into_any_element()
     }
@@ -658,7 +752,12 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let open = self.track_menu == Some(kind);
-        button(if kind == "sub" { "v-subs" } else { "v-audio" }, label)
+        let id = match kind {
+            "sub" => "v-subs",
+            "audio" => "v-audio",
+            _ => "v-more",
+        };
+        button(id, label)
             .bg(if open {
                 rgba(0xffffff38)
             } else {
@@ -680,6 +779,132 @@ impl AppView {
                 }
                 cx.notify();
             }))
+    }
+
+    /// The panel of what else can be done to a video while it plays, shown
+    /// where the menus of tracks are.
+    fn render_more_menu(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let player = self.player.read(cx);
+        let dials = Dial::ALL.map(|dial| (dial, dial.label(player.dial(dial))));
+        let (aspect, deinterlaced) = (player.aspect(), player.deinterlaced());
+        let chapters = (player.chapter(), player.chapters.len());
+        let small = |id: SharedString, label: &'static str| {
+            div()
+                .id(id)
+                .w(px(26.))
+                .h(px(26.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_md()
+                .bg(rgba(0xffffff18))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgba(0xffffff38)))
+                .child(label)
+        };
+        let line = |label: &'static str| {
+            div()
+                .px_3()
+                .py_1()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().flex_1().child(tr(label)))
+        };
+        // A value between a button to lower it and one to raise it. A
+        // click on the value puts it back.
+        let stepper = |name: &'static str,
+                       value: String,
+                       step: fn(&mut Self, i32, &mut Context<Self>),
+                       cx: &mut Context<Self>| {
+            line(name)
+                .child(
+                    small(format!("{name}-less").into(), "−")
+                        .on_click(cx.listener(move |this, _, _, cx| step(this, -1, cx))),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{name}-value")))
+                        .w(px(64.))
+                        .flex()
+                        .justify_center()
+                        .cursor_pointer()
+                        .child(value)
+                        .on_click(cx.listener(move |this, _, _, cx| step(this, 0, cx))),
+                )
+                .child(
+                    small(format!("{name}-more").into(), "+")
+                        .on_click(cx.listener(move |this, _, _, cx| step(this, 1, cx))),
+                )
+        };
+        let choice = |name: &'static str, value: &'static str| {
+            line(name).id(name).cursor_pointer().child(
+                div()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .bg(rgba(0xffffff18))
+                    .child(value),
+            )
+        };
+        let mut list = div().flex().flex_col().py_1();
+        for (index, (dial, value)) in dials.into_iter().enumerate() {
+            list = list.child(stepper(dial_name(dial), value, DIAL_STEPS[index], cx));
+        }
+        if chapters.1 > 1 {
+            let of = tr_with("{0} of {1}", &[&chapters.0, &chapters.1]);
+            let step: fn(&mut Self, i32, &mut Context<Self>) = |this, steps, cx| {
+                // The value itself does nothing.
+                if steps != 0 {
+                    this.player
+                        .update(cx, |player, cx| player.chapter_step(steps, cx));
+                }
+            };
+            list = list.child(stepper("Chapter", of, step, cx));
+        }
+        let on_off = |on: bool| if on { tr("On") } else { tr("Off") };
+        list = list
+            .child(
+                choice("Picture shape", aspect).on_click(cx.listener(|this, _, _, cx| {
+                    this.player.update(cx, |player, cx| player.next_aspect(cx))
+                })),
+            )
+            .child(
+                choice("Deinterlace", on_off(deinterlaced)).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.player
+                            .update(cx, |player, cx| player.toggle_deinterlace(cx))
+                    },
+                )),
+            )
+            .child(
+                choice("Playback info", on_off(self.show_stats)).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.show_stats = !this.show_stats;
+                        cx.notify();
+                    },
+                )),
+            );
+        div()
+            .id("more-menu")
+            .absolute()
+            .right(px(SEEK_PAD))
+            .bottom(px(TRACK_MENU_BOTTOM))
+            .w(px(300.))
+            .rounded_lg()
+            .bg(rgba(0x0f1115c8))
+            .border_1()
+            .border_color(rgba(0xffffff26))
+            .shadow_lg()
+            .text_color(rgb(theme().text))
+            .occlude()
+            .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
+                this.track_menu = None;
+                this.menu_closed = Some((MORE, Instant::now()));
+                cx.notify();
+            }))
+            .child(list)
+            .into_any_element()
     }
 
     /// The translucent panel listing the tracks of one kind, shown above
@@ -775,13 +1000,37 @@ impl AppView {
     }
 }
 
+/// The menu in the video's controls of what else can be done.
+const MORE: &str = "more";
+
+/// What each of the player's dials is called.
+fn dial_name(dial: Dial) -> &'static str {
+    match dial {
+        Dial::Speed => "Speed",
+        Dial::SubtitleDelay => "Subtitle delay",
+        Dial::AudioDelay => "Audio delay",
+        Dial::SubtitlePosition => "Subtitle position",
+        Dial::Zoom => "Zoom",
+    }
+}
+
+/// Turning each of them from the menu, in the order of `Dial::ALL`.
+const DIAL_STEPS: [fn(&mut AppView, i32, &mut Context<AppView>); 5] = [
+    |this, steps, cx| this.turn(Dial::Speed, steps, cx),
+    |this, steps, cx| this.turn(Dial::SubtitleDelay, steps, cx),
+    |this, steps, cx| this.turn(Dial::AudioDelay, steps, cx),
+    |this, steps, cx| this.turn(Dial::SubtitlePosition, steps, cx),
+    |this, steps, cx| this.turn(Dial::Zoom, steps, cx),
+];
+
 /// When what plays will be over if it goes on from here, as in "Ends at
 /// 21:45". Nothing while its length is not known.
-fn ends_at(position: f64, duration: f64) -> Option<String> {
+fn ends_at(position: f64, duration: f64, speed: f64) -> Option<String> {
     if duration <= 0.0 {
         return None;
     }
-    let left = (duration - position).max(0.0);
+    // Played faster, it is over sooner.
+    let left = (duration - position).max(0.0) / speed.max(0.1);
     let end = Zoned::now().saturating_add(SignedDuration::from_secs(left as i64));
     Some(tr_with("Ends at {0}", &[&end.strftime("%H:%M")]))
 }

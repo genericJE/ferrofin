@@ -35,6 +35,9 @@ pub struct Config {
     pub missing_episodes: bool,
     /// After an episode the next one starts by itself.
     pub autoplay: bool,
+    /// How many seconds the keys and buttons for it go back and forward.
+    pub seek_back: u32,
+    pub seek_forward: u32,
     /// What to do at each kind of stretch that can be skipped, in the order
     /// of `SegmentKind::ALL`.
     pub skips: [SkipMode; 5],
@@ -153,6 +156,8 @@ impl Config {
             launch_paused: store::setting("launch_paused").is_some(),
             missing_episodes: store::setting(Synced::MissingEpisodes.key()).is_some(),
             autoplay: store::setting(Synced::AutoPlay.key()).as_deref() != Some("0"),
+            seek_back: seconds("seek_back", 10),
+            seek_forward: seconds("seek_forward", 30),
             skips: SegmentKind::ALL.map(|kind| {
                 let saved = store::setting(&skip_key(kind));
                 let known = |mode: &SkipMode| Some(mode.name()) == saved.as_deref();
@@ -199,6 +204,11 @@ impl Config {
             SpeedUnit::Bytes => "bytes",
         };
         store::set_setting("speed_unit", Some(unit));
+    }
+
+    pub fn save_seek(&self) {
+        store::set_setting("seek_back", Some(&self.seek_back.to_string()));
+        store::set_setting("seek_forward", Some(&self.seek_forward.to_string()));
     }
 
     pub fn save_skip(&self, kind: SegmentKind) {
@@ -310,6 +320,12 @@ impl SkipMode {
             Self::Off => "off",
         }
     }
+}
+
+/// A setting that counts seconds, or `usual` if it was never changed.
+fn seconds(key: &str, usual: u32) -> u32 {
+    let saved = store::setting(key).and_then(|saved| saved.parse().ok());
+    saved.filter(|seconds| *seconds > 0).unwrap_or(usual)
 }
 
 fn skip_key(kind: SegmentKind) -> String {

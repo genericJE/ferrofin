@@ -266,6 +266,9 @@ pub struct AppView {
     see_through: bool,
     controls_until: Instant,
     osd: Option<(String, Instant)>,
+    /// The video shows what there is to know about the file and how it
+    /// plays.
+    show_stats: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -303,6 +306,7 @@ impl AppView {
             player.set_audio_language(audio_language);
             player.set_subtitle_style(&config.subtitle_style);
             player.set_skips(config.skips);
+            player.set_seek(f64::from(config.seek_back), f64::from(config.seek_forward));
             player.set_autoplay(config.autoplay);
         });
         // The system's fonts, for the subtitle font setting. Built once
@@ -450,6 +454,7 @@ impl AppView {
             see_through: false,
             controls_until: Instant::now(),
             osd: None,
+            show_stats: false,
             _subscriptions: subscriptions,
             config,
         };
