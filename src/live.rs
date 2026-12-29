@@ -22,6 +22,8 @@ use tungstenite::{Error, Message, WebSocket};
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long to wait before connecting again: at first, and at most.
 const RETRY: (Duration, Duration) = (Duration::from_secs(5), Duration::from_secs(120));
+/// A connection that lasted so long counts as one that worked.
+const STEADY: Duration = Duration::from_secs(60);
 /// How long the thread may take to notice that it is no longer wanted.
 const NOTICE: Duration = Duration::from_secs(5);
 /// How often to say that this end is alive, until the server names the time
@@ -90,19 +92,28 @@ fn keep_connected(client: &Client, stop: &AtomicBool, news: &Sender<News>) {
     let mut wait = RETRY.0;
     let mut before = false;
     while !stopped() {
+        let began = Instant::now();
         if let Ok(mut socket) = open(client) {
-            wait = RETRY.0;
             let missed = before || api::is_offline();
-            before = true;
-            // Also takes note that the server can be reached.
-            client.probe();
-            if let Err(error) = client.announce() {
-                eprintln!("ferrofin: cannot say what this app can do: {error}");
+            // Also takes note that the server can be reached. If it cannot
+            // be asked anything, the connection is of no use yet.
+            if client.probe() {
+                before = true;
+                if let Err(error) = client.announce() {
+                    eprintln!("ferrofin: cannot say what this app can do: {error}");
+                }
+                if news.send_blocking(News::Connected { missed }).is_err() {
+                    return;
+                }
+                listen(&mut socket, &stopped, news);
+            } else {
+                let _ = socket.close(None);
+                let _ = socket.flush();
             }
-            if news.send_blocking(News::Connected { missed }).is_err() {
-                return;
-            }
-            listen(&mut socket, &stopped, news);
+        }
+        // One that held for a while may be tried again soon.
+        if began.elapsed() >= STEADY {
+            wait = RETRY.0;
         }
         let since = Instant::now();
         while since.elapsed() < wait && !stopped() {
