@@ -52,6 +52,8 @@ const RATINGS: [u8; 5] = [9, 8, 7, 6, 5];
 const FILTER_MENU_W: f32 = 230.;
 const SORT_MENU_W: f32 = 170.;
 const TITLE_MENU_W: f32 = 260.;
+/// How many rows the menu of a title shows before it scrolls.
+const TITLE_MENU_ROWS: f32 = 10.;
 const FILTER_LIST_W: f32 = 200.;
 const FILTER_LIST_MAX_H: f32 = 480.;
 /// The space around the rows, and between the two.
@@ -488,7 +490,9 @@ impl AppView {
         if self.open_menu != Some(ID) {
             return button;
         }
-        let room = f32::from(window.viewport_size().height) - 100.;
+        // Half a row more than fits says that there is more to scroll to.
+        let rows = (TITLE_MENU_ROWS + 0.5) * MENU_ROW_H + 2. * (FILTER_PAD + 1.);
+        let room = (f32::from(window.viewport_size().height) - 100.).min(rows);
         let mut menu = menu_box("title-menu".into(), TITLE_MENU_W, room)
             .p(px(FILTER_PAD))
             .text_base();
