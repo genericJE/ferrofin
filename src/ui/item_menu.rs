@@ -94,7 +94,15 @@ impl AppView {
         let begun = self.downloads.read(cx).get(&item.id).is_some();
         // The server has to be asked what is in a show or an album.
         let known = item.is_playable() || !api::is_offline();
-        choices(item, !begun && known)
+        let mut choices = choices(item, !begun && known);
+        // Nobody needs to be led to the page they are on.
+        let here = self.pages.last().and_then(|page| page.item.as_ref());
+        let here = here.map(|item| item.id.as_str());
+        choices.retain(|choice| match choice {
+            Choice::Open(_, parent) => Some(parent.id.as_str()) != here,
+            _ => true,
+        });
+        choices
     }
 
     fn open_item_menu(
