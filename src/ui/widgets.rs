@@ -29,7 +29,7 @@ const TOGGLE_H: f32 = 22.;
 const TOGGLE_PAD: f32 = 3.;
 /// Between a page's rows of cards; a row's scroll bar goes in it.
 pub(super) const ROW_GAP: f32 = 20.;
-const DROPDOWN_MAX_H: f32 = 320.;
+pub(super) const DROPDOWN_MAX_H: f32 = 320.;
 pub(super) const MENU_ROW_H: f32 = 32.;
 /// A long page would otherwise leave a thumb too small to grab.
 const SCROLL_THUMB_MIN: f32 = 36.;
