@@ -267,6 +267,9 @@ pub struct AppView {
     see_through: bool,
     controls_until: Instant,
     osd: Option<(String, Instant)>,
+    /// How far from the window's left edge the pointer is over the video's
+    /// seek bar, while it is.
+    seek_hover: Option<f32>,
     /// What was chosen on a video's page about how to play it, and what
     /// there is to choose from.
     choosing: Option<Choosing>,
@@ -461,6 +464,7 @@ impl AppView {
             osd: None,
             show_stats: false,
             choosing: None,
+            seek_hover: None,
             _subscriptions: subscriptions,
             config,
         };

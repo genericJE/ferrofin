@@ -378,6 +378,60 @@ fn segments_from(answer: &Value) -> Vec<Segment> {
     segments
 }
 
+/// The small pictures of a video, one every few seconds, that show what is
+/// where in it. They come in sheets of several.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Trickplay {
+    item_id: String,
+    source_id: String,
+    /// The size of one picture.
+    pub width: u32,
+    pub height: u32,
+    /// How many are on a sheet, across and down.
+    pub columns: u32,
+    pub rows: u32,
+    count: u32,
+    /// The seconds from one to the next.
+    interval: f64,
+}
+
+impl Trickplay {
+    /// The set closest to 320 wide among those of the item's own version.
+    fn from(item: &Value, item_id: &str) -> Option<Self> {
+        let sets = item["Trickplay"].as_object()?;
+        let (source_id, sizes) = sets.get_key_value(item_id).or(sets.iter().next())?;
+        let number = |set: &Value, name: &str| set[name].as_u64().map(|n| n as u32);
+        let sets = sizes.as_object()?.values().filter_map(|set| {
+            Some(Self {
+                item_id: item_id.to_string(),
+                source_id: source_id.clone(),
+                width: number(set, "Width")?,
+                height: number(set, "Height")?,
+                columns: number(set, "TileWidth")?.max(1),
+                rows: number(set, "TileHeight")?.max(1),
+                count: number(set, "ThumbnailCount")?,
+                interval: f64::from(number(set, "Interval")?) / 1000.0,
+            })
+        });
+        let usable = sets.filter(|set| set.interval > 0.0 && set.width > 0 && set.height > 0);
+        usable.min_by_key(|set| set.width.abs_diff(320))
+    }
+
+    /// Where the picture for a moment of the video is: the number of its
+    /// sheet, and its column and row on that.
+    pub fn place(&self, seconds: f64) -> (u32, u32, u32) {
+        let last = self.count.saturating_sub(1);
+        let picture = ((seconds.max(0.0) / self.interval) as u32).min(last);
+        let on_sheet = self.columns * self.rows;
+        let within = picture % on_sheet;
+        (
+            picture / on_sheet,
+            within % self.columns,
+            within / self.columns,
+        )
+    }
+}
+
 /// What items can have in common that there are lists of.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Shared {
@@ -1087,6 +1141,27 @@ impl Client {
         self.get("/Items/Filters", &parameters)
     }
 
+    /// The small pictures that show what is where in a video, if the server
+    /// has made any. Servers before 10.9 make none.
+    pub fn trickplay(&self, item_id: &str) -> Result<Option<Trickplay>> {
+        let item: Value = self.single(item_id, "Trickplay")?;
+        Ok(Trickplay::from(&item, item_id))
+    }
+
+    /// Where one sheet of those pictures is fetched from.
+    pub fn trickplay_url(&self, pictures: &Trickplay, sheet: u32) -> String {
+        let Trickplay {
+            item_id,
+            source_id,
+            width,
+            ..
+        } = pictures;
+        format!(
+            "{}/Videos/{item_id}/Trickplay/{width}/{sheet}.jpg?mediaSourceId={source_id}",
+            self.base
+        )
+    }
+
     /// The intro, the credits and the like of a video, where the server
     /// knows them. Servers before 10.10 know none.
     pub fn segments(&self, item_id: &str) -> Result<Vec<Segment>> {
@@ -1654,6 +1729,29 @@ mod tests {
         assert_eq!(full.details.people[0].kind, "Actor");
         let saved = serde_json::to_string(&full).unwrap();
         assert_eq!(serde_json::from_str::<FullItem>(&saved).unwrap(), full);
+    }
+
+    #[test]
+    fn finds_the_picture_for_a_moment() {
+        let item = json!({ "Trickplay": { "m1": {
+            "640": { "Width": 640, "Height": 360, "TileWidth": 10, "TileHeight": 10,
+                     "ThumbnailCount": 500, "Interval": 10000 },
+            "320": { "Width": 320, "Height": 180, "TileWidth": 5, "TileHeight": 4,
+                     "ThumbnailCount": 50, "Interval": 10000 },
+        }}});
+        let pictures = Trickplay::from(&item, "m1").unwrap();
+        assert_eq!(
+            (pictures.width, pictures.columns, pictures.rows),
+            (320, 5, 4)
+        );
+        assert_eq!(pictures.place(0.0), (0, 0, 0));
+        // The eighth picture: second row, third column.
+        assert_eq!(pictures.place(75.0), (0, 2, 1));
+        // Twenty to a sheet, so the twenty-third is on the second.
+        assert_eq!(pictures.place(225.0), (1, 2, 0));
+        // Past the end it is the last one there is.
+        assert_eq!(pictures.place(9999.0), (2, 4, 1));
+        assert!(Trickplay::from(&json!({}), "m1").is_none());
     }
 
     #[test]

@@ -9,7 +9,7 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 /// How much memory the decoded images may take, about 400 posters. A
@@ -87,6 +87,22 @@ pub fn prefetch(url: &str) {
     }
 }
 
+/// What a request for a picture that is not public is signed with.
+static AUTHORIZATION: RwLock<Option<String>> = RwLock::new(None);
+
+/// Sets the header that says who asks, or takes it away on signing out.
+/// It only goes with requests for pictures the server keeps to its users.
+pub fn set_authorization(header: Option<String>) {
+    if let Ok(mut held) = AUTHORIZATION.write() {
+        *held = header;
+    }
+}
+
+/// Whether a picture is one the server only gives to its users.
+fn is_private(url: &str) -> bool {
+    url.contains("/Trickplay/")
+}
+
 fn download(url: &str) -> Option<Vec<u8>> {
     // Known to be offline: do not tie up a worker waiting for a timeout.
     if crate::api::is_offline() {
@@ -99,7 +115,12 @@ fn download(url: &str) -> Option<Vec<u8>> {
             .timeout_read(Duration::from_secs(20))
             .build()
     });
-    let response = agent.get(url).call().ok()?;
+    let mut request = agent.get(url);
+    let header = AUTHORIZATION.read().ok().and_then(|held| held.clone());
+    if let Some(header) = header.filter(|_| is_private(url)) {
+        request = request.set("Authorization", &header);
+    }
+    let response = request.call().ok()?;
     let mut bytes = Vec::new();
     response
         .into_reader()

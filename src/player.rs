@@ -4,7 +4,7 @@
 //! them itself instead, into a view that the UI puts beneath its controls.
 
 use crate::api::{
-    self, Client, Item, Language, PlaySession, Playback, Segment, SegmentKind, Wanted,
+    self, Client, Item, Language, PlaySession, Playback, Segment, SegmentKind, Trickplay, Wanted,
 };
 use crate::awake::Awake;
 use crate::config::SkipMode;
@@ -355,6 +355,8 @@ pub struct Player {
     /// server knows them, and which of them were skipped without asking.
     segments: Vec<Segment>,
     skipped: Vec<bool>,
+    /// The small pictures that show what is where in the current video.
+    pub trickplay: Option<Trickplay>,
     /// What to do at each kind of them, in the order of `SegmentKind::ALL`.
     skips: [SkipMode; 5],
     /// After a video the next one starts by itself.
@@ -482,6 +484,7 @@ impl Player {
             awake: None,
             segments: Vec::new(),
             skipped: Vec::new(),
+            trickplay: None,
             skips: [SkipMode::default(); 5],
             autoplay: true,
             unattended: 0,
@@ -838,6 +841,7 @@ impl Player {
     fn fetch_segments(&mut self, item: &Item, cx: &mut Context<Self>) {
         self.segments.clear();
         self.skipped.clear();
+        self.trickplay = None;
         let Some(client) = self.client.clone().filter(|_| item.is_video()) else {
             return;
         };
@@ -845,16 +849,18 @@ impl Player {
             return;
         }
         let (id, starts) = (item.id.clone(), self.starts);
-        let work = cx.background_spawn(async move { client.segments(&id) });
+        let work = cx.background_spawn(async move {
+            // A server may know neither, or not know the questions.
+            let segments = client.segments(&id).unwrap_or_default();
+            (segments, client.trickplay(&id).ok().flatten())
+        });
         cx.spawn(async move |this, cx| {
-            // A server that knows none, or does not know the question.
-            let Ok(segments) = work.await else {
-                return;
-            };
+            let (segments, trickplay) = work.await;
             let _ = this.update(cx, |this, cx| {
                 if this.starts == starts && this.active {
                     this.skipped = vec![false; segments.len()];
                     this.segments = segments;
+                    this.trickplay = trickplay;
                     cx.notify();
                 }
             });

@@ -170,6 +170,7 @@ impl AppView {
 
         self.start_sync(false, cx);
         self.refresh_views(cx);
+        images::set_authorization(Some(client.auth_header()));
         // How much the connection to this server is trusted with.
         let limit = self.config.quality(&client.base);
         self.player
@@ -365,6 +366,7 @@ impl AppView {
         self.client = None;
         self.live = None;
         self.refresh_due = None;
+        images::set_authorization(None);
         self.login_error = None;
         self.views.clear();
         self.remembered.clear();

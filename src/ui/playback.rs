@@ -7,19 +7,25 @@ use super::{AppView, MENU_REOPEN_GUARD};
 use crate::api::{Item, MediaSource, MediaStream, SegmentKind, Wanted};
 use crate::assets;
 use crate::config::SkipMode;
+use crate::images;
 use crate::library;
 use crate::player::{Dial, Player, Track};
 use crate::text::{tr, tr_with};
 use crate::theme::theme;
 use crate::tooltip::Tip;
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit,
-    SharedString, Stateful, Window, div, img, prelude::*, px, relative, rgb, rgba,
+    AnyElement, ClickEvent, Context, Div, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ObjectFit, SharedString, Stateful, Window, div, img, prelude::*, px, relative,
+    rgb, rgba,
 };
 use jiff::{SignedDuration, Zoned};
 use std::time::{Duration, Instant};
 
 const SEEK_PAD: f32 = 16.;
+/// How wide a preview of a place in the video is shown, and how far above
+/// the window's lower edge, clear of the seek bar.
+const PREVIEW_W: f32 = 240.;
+const PREVIEW_BOTTOM: f32 = 76.;
 /// How far above the window's lower edge what the video offers stands,
 /// clear of the controls.
 const OFFER_BOTTOM: f32 = 120.;
@@ -224,6 +230,16 @@ impl AppView {
             .items_center()
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, cx.listener(Self::seek_click))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                this.seek_hover = Some(f32::from(event.position.x));
+                cx.notify();
+            }))
+            .on_hover(cx.listener(|this, over: &bool, _, cx| {
+                if !*over {
+                    this.seek_hover = None;
+                    cx.notify();
+                }
+            }))
             .child(
                 div()
                     .w_full()
@@ -713,6 +729,64 @@ impl AppView {
                                 ),
                         ),
                 );
+        }
+        // What is at the place of the seek bar that the pointer is over.
+        if let Some(x) = self.seek_hover.filter(|_| controls && duration > 0.0) {
+            let width = f32::from(viewport.width);
+            let fraction = ((x - SEEK_PAD) / (width - 2. * SEEK_PAD)).clamp(0., 1.);
+            let moment = f64::from(fraction) * duration;
+            let pictures = self.player.read(cx).trickplay.clone();
+            let picture = pictures
+                .zip(self.client.clone())
+                .and_then(|(pictures, client)| {
+                    let (sheet, column, row) = pictures.place(moment);
+                    let sheet = images::get(&client.trickplay_url(&pictures, sheet), cx)?;
+                    // Shown at one size, whatever size the server made them.
+                    let scale = PREVIEW_W / pictures.width as f32;
+                    let (w, h) = (PREVIEW_W, pictures.height as f32 * scale);
+                    Some(
+                        div()
+                            .w(px(w))
+                            .h(px(h))
+                            .relative()
+                            .overflow_hidden()
+                            .rounded_md()
+                            .child(
+                                img(sheet)
+                                    .absolute()
+                                    .left(px(-(column as f32) * w))
+                                    .top(px(-(row as f32) * h))
+                                    .w(px(pictures.columns as f32 * w))
+                                    .h(px(pictures.rows as f32 * h)),
+                            ),
+                    )
+                });
+            let half = if picture.is_some() {
+                PREVIEW_W / 2.
+            } else {
+                30.
+            };
+            let left = (x - half).clamp(SEEK_PAD, (width - 2. * half - SEEK_PAD).max(SEEK_PAD));
+            root = root.child(
+                div()
+                    .absolute()
+                    .left(px(left))
+                    .bottom(px(PREVIEW_BOTTOM))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_1()
+                    .children(picture)
+                    .child(
+                        div()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .bg(rgba(0x000000c8))
+                            .text_sm()
+                            .child(clock(moment)),
+                    ),
+            );
         }
         if self.show_stats {
             let stats = self.player.read(cx).stats();
