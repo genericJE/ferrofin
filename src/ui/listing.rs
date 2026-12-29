@@ -22,6 +22,9 @@ pub(super) struct Listing {
     /// How many items there are; unknown until the first have come.
     total: Option<usize>,
     fetching: bool,
+    /// Counts the times it was started from the top, to tell the answers
+    /// to an earlier start.
+    run: usize,
 }
 
 impl Listing {
@@ -33,6 +36,7 @@ impl Listing {
             choices: None,
             total: None,
             fetching: false,
+            run: 0,
         }
     }
 
@@ -102,6 +106,7 @@ impl AppView {
         };
         listing.total = None;
         listing.fetching = false;
+        listing.run += 1;
         page.loading = true;
         let key = key(&listing.asked());
         self.show_remembered(id, &key);
@@ -132,7 +137,7 @@ impl AppView {
             return;
         };
         listing.fetching = true;
-        let query = listing.asked();
+        let (query, run) = (listing.asked(), listing.run);
         let started = Instant::now();
         let work = cx.background_spawn({
             let query = query.clone();
@@ -141,18 +146,19 @@ impl AppView {
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
-                this.listed(id, &query, start, result, started, cx)
+                this.listed(id, (run, start), &query, result, started, cx)
             });
         })
         .detach();
     }
 
-    /// Takes in the items from `start` on that `query` found.
+    /// Takes in the items from `start` on that `query` found, in answer to
+    /// the given run of the listing.
     fn listed(
         &mut self,
         id: u64,
+        (run, start): (usize, usize),
         query: &Query,
-        start: usize,
         result: Result<(Vec<Item>, usize)>,
         started: Instant,
         cx: &mut Context<Self>,
@@ -165,7 +171,7 @@ impl AppView {
             return;
         };
         // Sorted or filtered another way since, or started over.
-        if listing.asked() != *query || (start > 0 && start != loaded) {
+        if listing.run != run || (start > 0 && start != loaded) {
             return;
         }
         listing.fetching = false;
