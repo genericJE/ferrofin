@@ -9,6 +9,8 @@ use crate::text::{tr, tr_with};
 use crate::theme::theme;
 use gpui::{Context, Div, ObjectFit, div, img, prelude::*, px, rgb};
 
+/// How wide a chapter is in the row when there are no pictures of them.
+const PLAIN_W: f32 = 150.;
 /// The number of the row on the item's page.
 const CHAPTER_ROW: usize = 1;
 
@@ -28,6 +30,10 @@ impl AppView {
             return None;
         }
         let (width, height) = Shape::Wide.size();
+        // Most servers make no pictures of chapters: it has to be asked for
+        // in each library's settings. Empty frames would say nothing then.
+        let pictured = chapters.iter().any(|chapter| chapter.image_tag.is_some());
+        let width = if pictured { width } else { PLAIN_W };
         let near = self.cards_near(CHAPTER_ROW, width);
         let cards = chapters.iter().enumerate().map(|(index, chapter)| {
             let tag = chapter.image_tag.as_ref().filter(|_| index < near);
@@ -50,19 +56,24 @@ impl AppView {
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.play_from(queue.clone(), place, start, window, cx)
                 }))
-                .child(
-                    div()
-                        .h(px(height))
-                        .rounded_md()
-                        .overflow_hidden()
-                        .bg(rgb(theme().panel))
-                        .children(picture.map(|picture| {
-                            img(picture)
-                                .size_full()
-                                .rounded_md()
-                                .object_fit(ObjectFit::Cover)
-                        })),
-                )
+                .when(!pictured, |card| {
+                    card.px_3().py_2().rounded_md().bg(rgb(theme().panel))
+                })
+                .when(pictured, |card| {
+                    card.child(
+                        div()
+                            .h(px(height))
+                            .rounded_md()
+                            .overflow_hidden()
+                            .bg(rgb(theme().panel))
+                            .children(picture.map(|picture| {
+                                img(picture)
+                                    .size_full()
+                                    .rounded_md()
+                                    .object_fit(ObjectFit::Cover)
+                            })),
+                    )
+                })
                 .child(div().truncate().child(name))
                 .child(
                     div()
