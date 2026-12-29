@@ -297,10 +297,10 @@ Read only work against the API, and the most visible gain.
 | 1.6 | Done. Chapters row (plays from that point) | D7 | S |
 | 1.7 | Done. More like this; collections the item is in | D9 | S |
 | 1.8 | Done. Extras and local trailers as rows; remote trailers opened in the browser | D8 (first part) | S |
-| 1.9 | Show page: Play continues with next up; Next up row; cast | D12 | S |
-| 1.10 | Season page: overviews, specials in place, missing and upcoming episodes behind a setting | D13, C12 | M |
-| 1.11 | Album page: discs, artist link, more from the artist | D14 | S |
-| 1.12 | Artist page in full; Album artists and Artists tabs in Music | D15, C3 (part) | M |
+| 1.9 | Done. Show page: Play continues with next up; Next up row; cast | D12 | S |
+| 1.10 | Done. Season page: overviews, specials in place, missing and upcoming episodes behind a setting | D13, C12 | M |
+| 1.11 | Done. Album page: discs, artist link, more from the artist | D14 | S |
+| 1.12 | Done. Artist page in full; Album artists and Artists tabs in Music | D15, C3 (part) | M |
 | 1.13 | Tabs in Movies, Shows and Music: Suggestions, Genres, Collections, Trailers, Upcoming, Networks, Episodes, Songs | C1, C2, C3 | L |
 | 1.14 | Server side sort keys and filters, with the current ones kept for offline | C4, C5, C13 | M |
 | 1.15 | Letter picker | C6 | S |
