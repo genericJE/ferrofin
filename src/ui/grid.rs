@@ -329,13 +329,9 @@ impl AppView {
         });
         let mut words: Vec<String> = watched.into_iter().collect();
         words.extend(filter.rating.map(|least| format!("★ {least}+")));
-        // Either of several: one label says so.
-        let either = |words: Vec<String>| (!words.is_empty()).then(|| words.join(tr(" or ")));
         let decades = filter.decades.iter();
-        words.extend(either(
-            decades.map(|start| tr_with("{0}s", &[start])).collect(),
-        ));
-        words.extend(either(filter.genres));
+        words.extend(decades.map(|start| tr_with("{0}s", &[start])));
+        words.extend(filter.genres);
         words.extend(filter.downloaded.then(|| tr("Downloaded").to_string()));
         words
     }
