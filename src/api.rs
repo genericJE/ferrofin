@@ -5,7 +5,7 @@ use crate::text::{tr, tr_with};
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -324,6 +324,18 @@ impl Default for Query {
 pub struct FilterChoices {
     pub genres: Vec<String>,
     pub years: Vec<i32>,
+}
+
+impl FilterChoices {
+    /// What occurs among `items`.
+    pub fn of(items: &[Item]) -> Self {
+        let genres: BTreeSet<&String> = items.iter().flat_map(|item| &item.genres).collect();
+        let years: BTreeSet<i32> = items.iter().filter_map(|i| i.production_year).collect();
+        Self {
+            genres: genres.into_iter().cloned().collect(),
+            years: years.into_iter().collect(),
+        }
+    }
 }
 
 /// An item with its details, as the server sends one asked for by its id.

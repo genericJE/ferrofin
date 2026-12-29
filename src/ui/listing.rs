@@ -17,8 +17,10 @@ pub(super) struct Listing {
     query: Query,
     pub(super) sort: Sort,
     pub(super) filter: Filter,
-    /// What there is to filter by, once it was asked for.
+    /// What there is to filter by, once it is known.
     pub(super) choices: Option<FilterChoices>,
+    /// The choices are those that occur in the listing, and no others.
+    exact: bool,
     /// How many items there are; unknown until the first have come.
     total: Option<usize>,
     fetching: bool,
@@ -34,6 +36,7 @@ impl Listing {
             sort,
             filter: Filter::default(),
             choices: None,
+            exact: false,
             total: None,
             fetching: false,
             run: 0,
@@ -187,6 +190,13 @@ impl AppView {
         // None at all must be the end, whatever the server counts.
         let end = start + items.len();
         listing.total = Some(if items.is_empty() { end } else { total });
+        // All of it is here, with nothing left out: what can be filtered by
+        // is what these have. Of a longer one the server has to say, which
+        // it can only for everything of the kind.
+        if start == 0 && end >= total && listing.filter.is_empty() {
+            listing.choices = Some(FilterChoices::of(&items));
+            listing.exact = true;
+        }
         page.loading = false;
         page.error = None;
         let mut data: PageData = (None, Content::of_items(items));
@@ -225,7 +235,8 @@ impl AppView {
             };
             let _ = this.update(cx, |this, cx| {
                 let page = this.pages.iter_mut().find(|page| page.id == id);
-                if let Some(listing) = page.and_then(|page| page.listing.as_mut()) {
+                let listing = page.and_then(|page| page.listing.as_mut());
+                if let Some(listing) = listing.filter(|listing| !listing.exact) {
                     listing.choices = Some(choices);
                     cx.notify();
                 }
