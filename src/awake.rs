@@ -103,11 +103,11 @@ impl Drop for Awake {
     }
 }
 
-#[cfg(test)]
+// Only macOS gives something back that a test can look at.
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn the_system_takes_and_gives_back() {
         let first = Awake::hold().expect("the system refused");
