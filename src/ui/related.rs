@@ -2,11 +2,12 @@
 //! takes a request of its own, some of them slow, so the page does not wait
 //! for them.
 
+use super::detail::album_artist;
 use super::playback::clock;
 use super::widgets::{Shape, card, card_with};
 use super::{AppView, Content, Sections};
 use crate::api::{Client, Item};
-use crate::text::tr;
+use crate::text::{tr, tr_with};
 use gpui::{Context, Div, prelude::*};
 use std::time::Instant;
 
@@ -17,11 +18,20 @@ const FIRST_ROW: usize = 2;
 /// Asks the server for the rows. The page does without what it cannot get.
 fn rows(client: &Client, item: &Item) -> Sections {
     let mut rows = Sections::new();
-    let mut add = |title: &'static str, items: anyhow::Result<Vec<Item>>| {
+    let mut add_titled = |title: String, items: anyhow::Result<Vec<Item>>| {
         if let Some(items) = items.ok().filter(|items| !items.is_empty()) {
-            rows.push((tr(title).to_string(), items));
+            rows.push((title, items));
         }
     };
+    if let Some(artist) = album_artist(item) {
+        let others = client.artist_albums(&artist.id);
+        let others = others.map(|mut albums| {
+            albums.retain(|album| album.id != item.id);
+            albums
+        });
+        add_titled(tr_with("More from {0}", &[&artist.name]), others);
+    }
+    let mut add = |title: &'static str, items| add_titled(tr(title).to_string(), items);
     if item.is_video() || item.kind == "Series" {
         add("Trailers", client.trailers(&item.id));
         add("Extras", client.extras(&item.id));

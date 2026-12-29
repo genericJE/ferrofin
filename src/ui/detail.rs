@@ -22,6 +22,7 @@ use gpui::{
     linear_color_stop, linear_gradient, prelude::*, px, rgb,
 };
 use jiff::{SignedDuration, Zoned};
+use std::collections::HashMap;
 
 /// Height of the picture behind an item's page, and how much of it shows.
 const BACKDROP_H: f32 = 480.;
@@ -266,7 +267,8 @@ impl AppView {
     /// an episode its season. `quiet` links only stand out when pointed at.
     fn render_parents(&self, item: &Item, quiet: bool, cx: &mut Context<Self>) -> Option<Div> {
         let (series, season) = parents(item);
-        let series = series?;
+        // An album leads to who made it in the same way.
+        let series = series.or_else(|| album_artist(item))?;
         let link = |id: &'static str, parent: Item, cx: &mut Context<Self>| {
             div()
                 .id(id)
@@ -855,8 +857,19 @@ impl AppView {
                 .collect()
         };
         let season_number = item.index_number.filter(|_| is_season);
+        let discs = discs(&items);
         for (index, child) in items.iter().enumerate() {
             list = list.children(absent_before(index));
+            if let Some(disc) = discs.get(&index) {
+                list = list.child(
+                    div()
+                        .px_3()
+                        .pt_3()
+                        .pb_1()
+                        .text_color(rgb(theme().muted))
+                        .child(tr_with("Disc {0}", &[disc])),
+                );
+            }
             let queue = items.clone();
             let resume = child.resume_secs() > 10.0;
             let played = child.played();
@@ -966,6 +979,38 @@ impl AppView {
             .children(self.render_related(cx))
             .into_any_element()
     }
+}
+
+/// Who made an album, as an item that can be opened.
+pub(super) fn album_artist(item: &Item) -> Option<Item> {
+    let artist = item
+        .album_artists
+        .first()
+        .filter(|_| item.kind == "MusicAlbum")?;
+    Some(Item {
+        id: artist.id.clone(),
+        name: artist.name.clone(),
+        kind: "MusicArtist".into(),
+        ..Item::default()
+    })
+}
+
+/// Where each disc of an album begins among its `tracks`, and its number.
+/// Empty for an album of one disc.
+fn discs(tracks: &[Item]) -> HashMap<usize, i32> {
+    let mut starts = HashMap::new();
+    let mut last = None;
+    for (index, track) in tracks.iter().enumerate() {
+        let disc = track.parent_index_number.filter(|_| track.is_audio());
+        if let Some(disc) = disc.filter(|disc| last != Some(*disc)) {
+            starts.insert(index, disc);
+            last = Some(disc);
+        }
+    }
+    if starts.len() < 2 {
+        starts.clear();
+    }
+    starts
 }
 
 /// Before which of `episodes` one without a file belongs, by its number.
@@ -1151,6 +1196,34 @@ mod tests {
         assert_eq!(next_up(&[special, seen.clone()]), Some(0));
         assert_eq!(next_up(&[seen.clone(), seen]), None);
         assert_eq!(next_up(&[]), None);
+    }
+
+    #[test]
+    fn discs_are_set_apart() {
+        let track = |disc| Item {
+            kind: "Audio".into(),
+            parent_index_number: disc,
+            ..Item::default()
+        };
+        let one = [track(Some(1)), track(Some(1)), track(None)];
+        assert!(discs(&one).is_empty());
+        let two = [
+            track(Some(1)),
+            track(Some(1)),
+            track(Some(2)),
+            track(Some(2)),
+        ];
+        assert_eq!(discs(&two), HashMap::from([(0, 1), (2, 2)]));
+        let album = Item {
+            kind: "MusicAlbum".into(),
+            album_artists: vec![Named {
+                id: "a1".into(),
+                name: "The Lanterns".into(),
+            }],
+            ..Item::default()
+        };
+        assert_eq!(album_artist(&album).unwrap().kind, "MusicArtist");
+        assert!(album_artist(&track(None)).is_none());
     }
 
     #[test]
