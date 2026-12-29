@@ -4,8 +4,8 @@ use super::item_menu::with_item_menu;
 use super::person::{credited, life};
 use super::playback::clock;
 use super::widgets::{
-    action_button, art_width, episode_label, icon_button, lead_cell, list_row, play_art, poster,
-    row_art, runtime_cell, watched_badge, watched_tip,
+    Shape, action_button, art_width, card_with, episode_label, icon_button, lead_cell, list_row,
+    play_art, poster, row_art, runtime_cell, watched_badge, watched_tip,
 };
 use super::{AppView, CARD_GAP, CARD_W, Content, Kind, Page, PageData};
 use crate::api::{Client, Details, Item, Named, Query, Unreachable, WebLink};
@@ -48,6 +48,11 @@ impl Saved {
         tr_with("{0} of {1}", &[&self.saved, &self.total])
     }
 }
+
+/// The number of the row of episodes to go on with, on a show's page, which
+/// has no chapters.
+const NEXT_UP_ROW: usize = 1;
+const NEXT_UP_CARDS: usize = 12;
 
 /// `item` and what follows it on `page`, if that lists it among others to
 /// play one after the other. Otherwise just the item.
@@ -645,11 +650,19 @@ impl AppView {
         let is_season = page.kind == Kind::Season;
 
         let all = items.clone();
-        // A show plays on from its first episode not yet watched.
-        let start = if is_series {
-            all.iter().position(|e| !e.played()).unwrap_or(0)
-        } else {
-            0
+        // A show goes on where one left off.
+        let next = if is_series { next_up(&all) } else { None };
+        let start = next.unwrap_or(0);
+        let begun_watching = all.iter().any(|e| e.played() || e.resume_secs() > 10.0);
+        let resume = next.is_some_and(|next| all[next].resume_secs() > 10.0);
+        let play_label = match next.filter(|_| begun_watching) {
+            Some(next) if resume => tr_with("Resume {0}", &[&numbered(&all[next])]),
+            Some(next) => tr_with("Play {0}", &[&numbered(&all[next])]),
+            None => tr("Play").to_string(),
+        };
+        let up_next: Vec<Item> = match next.filter(|_| begun_watching) {
+            Some(next) => all[next..].iter().take(NEXT_UP_CARDS).cloned().collect(),
+            None => Vec::new(),
         };
         // One download button per level: the page's own item, whole. It
         // is there while it would still fetch something.
@@ -686,8 +699,8 @@ impl AppView {
             .gap_2()
             .pt_2()
             .child(
-                action_button("play-all", assets::PLAY, tr("Play"), true).on_click(cx.listener(
-                    move |this, _, window, cx| this.play(all.clone(), start, false, window, cx),
+                action_button("play-all", assets::PLAY, play_label, true).on_click(cx.listener(
+                    move |this, _, window, cx| this.play(all.clone(), start, resume, window, cx),
                 )),
             )
             .children(download)
@@ -807,7 +820,16 @@ impl AppView {
                         ),
                 );
             }
+            let up_next = (!up_next.is_empty()).then(|| {
+                let cards = up_next.iter().map(|episode| {
+                    let below = numbered(episode);
+                    card_with(episode, below, &client, Shape::Wide, cx)
+                });
+                let cards = cards.collect();
+                self.item_row(NEXT_UP_ROW, tr("Next up"), cards)
+            });
             return column
+                .children(up_next)
                 .child(list)
                 .children(self.render_cast(&details.people, cx))
                 .children(self.render_related(cx))
@@ -909,6 +931,34 @@ impl AppView {
     }
 }
 
+/// An episode in short, as in "S2:E5".
+fn numbered(episode: &Item) -> String {
+    match (episode.parent_index_number, episode.index_number) {
+        (Some(season), Some(number)) => tr_with("S{0}:E{1}", &[&season, &number]),
+        (None, Some(number)) => tr_with("Episode {0}", &[&number]),
+        _ => episode.name.clone(),
+    }
+}
+
+/// The episode of a show to go on with, by its place among `episodes`:
+/// one that was begun, or else the first not yet watched after the last
+/// that was. Specials are only next when there is nothing else. `None` when
+/// all are watched.
+fn next_up(episodes: &[Item]) -> Option<usize> {
+    let regular = |episode: &Item| episode.parent_index_number != Some(0);
+    let open = |episode: &Item| !episode.played();
+    let last = episodes.iter().rposition(|e| regular(e) && e.played());
+    let after = last.map_or(0, |last| last + 1);
+    let from = |start: usize, wanted: &dyn Fn(&Item) -> bool| {
+        let mut later = episodes.iter().enumerate().skip(start);
+        later.find(|(_, e)| wanted(e)).map(|(index, _)| index)
+    };
+    from(after, &|e| open(e) && e.resume_secs() > 10.0)
+        .or_else(|| from(after, &|e| open(e) && regular(e)))
+        .or_else(|| from(0, &|e| open(e) && regular(e)))
+        .or_else(|| from(0, &open))
+}
+
 /// When an item came out: the day of a film or an episode, the years a show
 /// ran, and otherwise the year.
 fn released(item: &Item) -> Option<String> {
@@ -985,6 +1035,38 @@ fn saved_in_full(item_id: &str) -> (Option<Item>, Details) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_show_goes_on_where_one_left_off() {
+        let episode = |season, played: bool, seconds: f64| {
+            let mut episode = Item {
+                kind: "Episode".into(),
+                parent_index_number: Some(season),
+                ..Item::default()
+            };
+            episode.set_played(played);
+            if seconds > 0.0 {
+                episode.set_progress(seconds, 3000.0);
+            }
+            episode
+        };
+        let (seen, new) = (episode(1, true, 0.0), episode(1, false, 0.0));
+        let special = episode(0, false, 0.0);
+        // Nothing watched: the first that is no special.
+        let fresh = [special.clone(), new.clone(), new.clone()];
+        assert_eq!(next_up(&fresh), Some(1));
+        // After the last one watched, even with one skipped before it.
+        let skipped = [new.clone(), seen.clone(), new.clone()];
+        assert_eq!(next_up(&skipped), Some(2));
+        // One that was begun goes first.
+        let begun = [seen.clone(), new.clone(), episode(1, false, 600.0)];
+        assert_eq!(next_up(&begun), Some(2));
+        // The last is watched: back to what was left out, then specials.
+        assert_eq!(next_up(&[new.clone(), seen.clone()]), Some(0));
+        assert_eq!(next_up(&[special, seen.clone()]), Some(0));
+        assert_eq!(next_up(&[seen.clone(), seen]), None);
+        assert_eq!(next_up(&[]), None);
+    }
 
     #[test]
     fn links_lead_only_to_web_pages() {
