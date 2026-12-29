@@ -318,6 +318,25 @@ impl Default for Query {
     }
 }
 
+/// What items can have in common that there are lists of.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Shared {
+    Genre,
+    Studio,
+    Tag,
+}
+
+impl Shared {
+    /// The parameter of `/Items` that asks for those that share one.
+    pub fn parameter(self) -> &'static str {
+        match self {
+            Self::Genre => "GenreIds",
+            Self::Studio => "StudioIds",
+            Self::Tag => "Tags",
+        }
+    }
+}
+
 /// What the items of some types can be filtered by.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
@@ -918,6 +937,41 @@ impl Client {
         let mut parameters = vec![("userId", self.user_id.as_str())];
         parameters.extend(query.types().map(|types| ("includeItemTypes", types)));
         self.get("/Items/Filters", &parameters)
+    }
+
+    /// Every genre, studio or tag that items of these types have, by name.
+    /// A tag is its own id.
+    pub fn shared(&self, kind: Shared, types: &str) -> Result<Vec<Named>> {
+        let path = match kind {
+            Shared::Genre => "/Genres",
+            Shared::Studio => "/Studios",
+            Shared::Tag => {
+                let query = [
+                    ("userId", self.user_id.as_str()),
+                    ("includeItemTypes", types),
+                ];
+                let filters: Value = self.get("/Items/Filters", &query)?;
+                let tags = filters["Tags"].as_array().cloned().unwrap_or_default();
+                let mut tags: Vec<String> = tags
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(String::from)
+                    .collect();
+                tags.sort_by_key(|tag| tag.to_lowercase());
+                let named = |tag: String| Named {
+                    id: tag.clone(),
+                    name: tag,
+                };
+                return Ok(tags.into_iter().map(named).collect());
+            }
+        };
+        let query = [("IncludeItemTypes", types), ("SortBy", "SortName")];
+        let (found, _) = self.items(path, &query)?;
+        let named = |item: Item| Named {
+            id: item.id,
+            name: item.name,
+        };
+        Ok(found.into_iter().map(named).collect())
     }
 
     /// Items like this one, as far as the server can tell.

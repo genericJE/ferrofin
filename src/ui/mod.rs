@@ -933,7 +933,7 @@ impl AppView {
                                 .on_click(cx.listener(|this, _, _, cx| this.back(cx))),
                         )
                     })
-                    .child(div().text_xl().truncate().child(title))
+                    .child(self.render_title(title, window, cx))
                     // What the list is narrowed down to, so that nobody
                     // takes it for all there is.
                     .children(self.narrowed_to().into_iter().map(|word| {

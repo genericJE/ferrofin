@@ -8,12 +8,11 @@ use super::widgets::{
     play_art, poster, row_art, runtime_cell, watched_badge, watched_tip,
 };
 use super::{AppView, CARD_GAP, CARD_W, Content, EPISODE_ART, Kind, Page, PageData};
-use crate::api::{Client, Details, Item, Named, Query, Unreachable, WebLink};
+use crate::api::{Client, Details, Item, Named, Shared, Unreachable, WebLink};
 use crate::assets;
 use crate::downloads::State;
 use crate::images;
 use crate::library::{self, Loaded};
-use crate::sort::Sort;
 use crate::text::{date, tr, tr_with};
 use crate::theme::theme;
 use crate::tooltip::Tip;
@@ -71,7 +70,7 @@ fn queue_from(page: Option<&Page>, item: &Item) -> (Vec<Item>, usize) {
 /// Where one of the names below an item's description leads.
 enum Link {
     /// To everything that shares it.
-    Query(Query),
+    Shared(Shared, Named),
     /// To a page of its own.
     Item(Box<Item>),
     /// To a page on the web, opened in the browser.
@@ -420,15 +419,15 @@ impl AppView {
         } else {
             "Movie,Series"
         };
-        let alike = |parameter, value: &str| Query::of_types(types).with(parameter, value);
-        let filed = |parameter, named: &[Named]| -> Vec<(String, Link)> {
+        let filed = |kind, named: &[Named]| -> Vec<(String, Link)> {
             let links = named.iter();
             links
-                .map(|named| {
-                    let query = alike(parameter, &named.id);
-                    (named.name.clone(), Link::Query(query))
-                })
+                .map(|named| (named.name.clone(), Link::Shared(kind, named.clone())))
                 .collect()
+        };
+        let tagged = |tag: &String| Named {
+            id: tag.clone(),
+            name: tag.clone(),
         };
         let made = |kind| -> Vec<(String, Link)> {
             let people = credited(&details.people, |person| person.kind == kind);
@@ -446,21 +445,14 @@ impl AppView {
             ..link.clone()
         };
         let trailers: Vec<WebLink> = details.remote_trailers.iter().map(trailer).collect();
-        // What a list of everything that shares one of these is called.
-        let title_of = |label: &str, name: &str| match label {
-            "Genres" => tr_with("Genre: {0}", &[&name]),
-            "Studios" => tr_with("Studio: {0}", &[&name]),
-            "Tags" => tr_with("Tag: {0}", &[&name]),
-            _ => name.to_string(),
-        };
         let lines = [
-            ("Genres", filed("GenreIds", &details.genre_items)),
+            ("Genres", filed(Shared::Genre, &details.genre_items)),
             ("Directors", made("Director")),
             ("Writers", made("Writer")),
-            ("Studios", filed("StudioIds", &details.studios)),
+            ("Studios", filed(Shared::Studio, &details.studios)),
             (
                 "Tags",
-                tags.map(|tag| (tag.clone(), Link::Query(alike("Tags", tag))))
+                tags.map(|tag| (tag.clone(), Link::Shared(Shared::Tag, tagged(tag))))
                     .collect(),
             ),
             ("Trailers", web_pages(&trailers)),
@@ -474,7 +466,6 @@ impl AppView {
             let last = links.len() - 1;
             let links = links.into_iter().enumerate().map(|(index, (name, link))| {
                 let comma = if index < last { "," } else { "" };
-                let title = title_of(label, &name);
                 div()
                     .flex()
                     .child(
@@ -484,8 +475,8 @@ impl AppView {
                             .hover(|style| style.text_color(rgb(theme().accent)))
                             .child(name)
                             .on_click(cx.listener(move |this, _, window, cx| match &link {
-                                Link::Query(query) => {
-                                    this.open_query(&title, query.clone(), Sort::default(), cx)
+                                Link::Shared(kind, shared) => {
+                                    this.open_shared(*kind, shared, types, cx)
                                 }
                                 Link::Item(item) => this.open_item(item, window, cx),
                                 Link::Web(url) => cx.open_url(url),

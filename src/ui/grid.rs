@@ -51,6 +51,7 @@ const RATINGS: [u8; 5] = [9, 8, 7, 6, 5];
 /// for one of them that opens to its left.
 const FILTER_MENU_W: f32 = 230.;
 const SORT_MENU_W: f32 = 170.;
+const TITLE_MENU_W: f32 = 260.;
 const FILTER_LIST_W: f32 = 200.;
 const FILTER_LIST_MAX_H: f32 = 480.;
 /// The space around the rows, and between the two.
@@ -448,6 +449,81 @@ impl AppView {
             div()
                 .absolute()
                 .right_0()
+                .top_full()
+                .mt_1()
+                .child(deferred(menu).with_priority(2)),
+        )
+    }
+
+    /// A page's title. That of a list of everything of a genre, from a studio
+    /// or with a tag opens a menu of the others, to list one of them instead.
+    pub(super) fn render_title(
+        &self,
+        title: String,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        const ID: &str = "title";
+        let plain = div().min_w(px(0.)).text_xl();
+        let listing = self.pages.last().and_then(|page| page.listing.as_ref());
+        let Some(base) = listing.and_then(|listing| listing.base.as_ref()) else {
+            return plain.truncate().child(title);
+        };
+        let button = plain.relative().child(
+            div()
+                .id(ID)
+                .flex()
+                .items_center()
+                .gap_2()
+                .cursor_pointer()
+                .hover(|style| style.text_color(rgb(theme().accent)))
+                .child(div().truncate().child(title))
+                .child(div().flex_none().text_sm().child("▾"))
+                .tip(tr("List another"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_menu(ID, cx);
+                    this.fetch_base_options(cx);
+                })),
+        );
+        if self.open_menu != Some(ID) {
+            return button;
+        }
+        let room = f32::from(window.viewport_size().height) - 100.;
+        let mut menu = menu_box("title-menu".into(), TITLE_MENU_W, room)
+            .p(px(FILTER_PAD))
+            .text_base();
+        match &base.options {
+            None => {
+                let wait = div().px_2().py_1().text_color(rgb(theme().muted));
+                menu = menu.child(wait.child(tr("Loading…")));
+            }
+            Some(options) => {
+                for (index, option) in options.iter().enumerate() {
+                    let to = option.clone();
+                    menu = menu.child(
+                        menu_row(format!("title-{index}"), option.name.clone())
+                            .when(option.id == base.of, |row| row.child(check_mark()))
+                            .on_click(cx.listener(move |this, _, _, cx| this.change_base(&to, cx))),
+                    );
+                }
+            }
+        }
+        let window_size = window.viewport_size();
+        let backdrop = anchored().position(gpui::point(px(0.), px(0.))).child(
+            div()
+                .w(window_size.width)
+                .h(window_size.height)
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| this.close_menu(ID, cx)),
+                ),
+        );
+        let menu = anchored().anchor(Anchor::TopLeft).child(menu);
+        button.child(deferred(backdrop).with_priority(1)).child(
+            div()
+                .absolute()
+                .left_0()
                 .top_full()
                 .mt_1()
                 .child(deferred(menu).with_priority(2)),

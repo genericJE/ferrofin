@@ -3,9 +3,10 @@
 //! filtered by the server, and more of it is asked for as one scrolls.
 
 use super::{AppView, Content, Kind, PageData};
-use crate::api::{FilterChoices, Item, Query};
+use crate::api::{FilterChoices, Item, Named, Query, Shared};
 use crate::filter::Filter;
 use crate::sort::Sort;
+use crate::text::tr_with;
 use anyhow::Result;
 use gpui::{Context, ScrollStrategy, prelude::*};
 use std::time::Instant;
@@ -13,8 +14,28 @@ use std::time::Instant;
 /// How many items to ask for at a time.
 const LISTING_PAGE: usize = 100;
 
+/// The genre, studio or tag that a listing is of. Another can be put in
+/// its place.
+pub(super) struct Base {
+    pub(super) kind: Shared,
+    /// The id of the one listed.
+    pub(super) of: String,
+    /// All there are to choose from, once they were asked for.
+    pub(super) options: Option<Vec<Named>>,
+}
+
+/// What the page that lists everything sharing `name` is called.
+fn title_of(kind: Shared, name: &str) -> String {
+    match kind {
+        Shared::Genre => tr_with("Genre: {0}", &[&name]),
+        Shared::Studio => tr_with("Studio: {0}", &[&name]),
+        Shared::Tag => tr_with("Tag: {0}", &[&name]),
+    }
+}
+
 pub(super) struct Listing {
     query: Query,
+    pub(super) base: Option<Base>,
     pub(super) sort: Sort,
     pub(super) filter: Filter,
     /// What there is to filter by, once it is known.
@@ -33,6 +54,7 @@ impl Listing {
     fn new(query: Query, sort: Sort) -> Self {
         Self {
             query,
+            base: None,
             sort,
             filter: Filter::default(),
             choices: None,
@@ -79,6 +101,85 @@ impl AppView {
             page.listing = Some(Listing::new(query, sort));
         }
         self.list_anew(id, cx);
+    }
+
+    /// Opens a page of everything of the given types that shares a genre, a
+    /// studio or a tag.
+    pub(super) fn open_shared(
+        &mut self,
+        kind: Shared,
+        shared: &Named,
+        types: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let query = Query::of_types(types).with(kind.parameter(), &shared.id);
+        self.open_query(&title_of(kind, &shared.name), query, Sort::default(), cx);
+        let listing = self.pages.last_mut().and_then(|page| page.listing.as_mut());
+        if let Some(listing) = listing {
+            listing.base = Some(Base {
+                kind,
+                of: shared.id.clone(),
+                options: None,
+            });
+        }
+    }
+
+    /// Lists what shares another genre, studio or tag on the page on screen.
+    /// The filters are taken back, as they may not fit the new list.
+    pub(super) fn change_base(&mut self, to: &Named, cx: &mut Context<Self>) {
+        self.open_menu = None;
+        let Some(page) = self.pages.last_mut() else {
+            return;
+        };
+        let Some(base) = page.listing.as_mut().and_then(|l| l.base.as_mut()) else {
+            return;
+        };
+        let kind = base.kind;
+        base.of = to.id.clone();
+        page.title = title_of(kind, &to.name);
+        self.change_listing(
+            |listing| {
+                listing.query = listing.query.clone().with(kind.parameter(), &to.id);
+                listing.filter = Filter::default();
+                listing.choices = None;
+                listing.exact = false;
+            },
+            cx,
+        );
+    }
+
+    /// Asks what else the listing on screen could be of.
+    pub(super) fn fetch_base_options(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(page) = self.pages.last() else {
+            return;
+        };
+        let Some(listing) = &page.listing else {
+            return;
+        };
+        let Some(base) = listing.base.as_ref().filter(|base| base.options.is_none()) else {
+            return;
+        };
+        let (id, kind) = (page.id, base.kind);
+        let types = listing.query.types().unwrap_or_default().to_string();
+        let work = cx.background_spawn(async move { client.shared(kind, &types) });
+        cx.spawn(async move |this, cx| {
+            // Without an answer the menu has only the one that is listed.
+            let Ok(options) = work.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                let page = this.pages.iter_mut().find(|page| page.id == id);
+                let listing = page.and_then(|page| page.listing.as_mut());
+                if let Some(base) = listing.and_then(|listing| listing.base.as_mut()) {
+                    base.options = Some(options);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Sorts or filters the listing on screen another way.
