@@ -17,7 +17,7 @@ pub enum Watched {
 /// What to list; `None`, `false` and nothing chosen leave everything in.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Filter {
-    /// Any of these will do.
+    /// An item has to have all of these.
     pub genres: Vec<String>,
     /// The first year of each, such as 1990. Any of them will do.
     pub decades: Vec<i32>,
@@ -36,7 +36,8 @@ impl Filter {
     /// downloaded.
     pub fn ask(&self, mut query: Query) -> Query {
         if !self.genres.is_empty() {
-            // The server takes several as one of which is enough.
+            // The server takes several as one of which is enough. Which of
+            // its finds have them all, `has_genres` says.
             query = query.with("Genres", self.genres.join("|"));
         }
         if !self.decades.is_empty() {
@@ -58,12 +59,16 @@ impl Filter {
         query
     }
 
+    /// Whether `item` has every genre that was chosen.
+    pub fn has_genres(&self, item: &Item) -> bool {
+        self.genres.iter().all(|genre| item.genres.contains(genre))
+    }
+
     /// Whether to list `item`; `downloaded` says if it, or any of a show's
     /// episodes, is saved on this computer.
     pub fn matches(&self, item: &Item, downloaded: bool) -> bool {
         let started = item.resume_secs() > 0.0 || item.progress().is_some();
-        let genre =
-            self.genres.is_empty() || self.genres.iter().any(|genre| item.genres.contains(genre));
+        let genre = self.has_genres(item);
         let from = item.production_year.map(decade);
         let decade =
             self.decades.is_empty() || from.is_some_and(|from| self.decades.contains(&from));
@@ -159,16 +164,17 @@ mod tests {
     }
 
     #[test]
-    fn any_of_several_will_do() {
+    fn all_the_genres_and_any_of_the_decades() {
         let filter = Filter {
             genres: vec!["Drama".into(), "Comedy".into()],
             decades: vec![1980, 2000],
             ..Filter::default()
         };
-        assert!(filter.matches(&film(1985, &["Comedy"], 5.0), false));
-        assert!(filter.matches(&film(2003, &["Action", "Drama"], 5.0), false));
-        assert!(!filter.matches(&film(1995, &["Drama"], 5.0), false));
-        assert!(!filter.matches(&film(1985, &["Action"], 5.0), false));
+        assert!(filter.matches(&film(1985, &["Comedy", "Drama"], 5.0), false));
+        assert!(filter.matches(&film(2003, &["Drama", "Action", "Comedy"], 5.0), false));
+        // One of the two genres is not enough, nor another decade.
+        assert!(!filter.matches(&film(1985, &["Comedy"], 5.0), false));
+        assert!(!filter.matches(&film(1995, &["Comedy", "Drama"], 5.0), false));
         let key = filter.ask(Query::default()).key();
         assert!(key.contains("Genres=Drama|Comedy"), "{key}");
         assert!(key.contains("1989,2000"), "{key}");

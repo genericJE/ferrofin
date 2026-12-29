@@ -44,6 +44,9 @@ pub(super) struct Listing {
     exact: bool,
     /// How many items there are; unknown until the first have come.
     total: Option<usize>,
+    /// How many of them the server has sent. Not all of those need to be
+    /// listed: see `Filter::has_genres`.
+    received: usize,
     fetching: bool,
     /// Counts the times it was started from the top, to tell the answers
     /// to an earlier start.
@@ -60,6 +63,7 @@ impl Listing {
             choices: None,
             exact: false,
             total: None,
+            received: 0,
             fetching: false,
             run: 0,
         }
@@ -75,10 +79,10 @@ impl Listing {
         self.query.types() == Some("Series")
     }
 
-    /// Whether there are more items than the `loaded` ones, as far as is
+    /// Whether the server has more items than it has sent, as far as is
     /// known.
-    fn has_more(&self, loaded: usize) -> bool {
-        self.total.is_none_or(|total| loaded < total)
+    fn has_more(&self) -> bool {
+        self.total.is_none_or(|total| self.received < total)
     }
 }
 
@@ -209,6 +213,7 @@ impl AppView {
             return;
         };
         listing.total = None;
+        listing.received = 0;
         listing.fetching = false;
         listing.run += 1;
         page.loading = true;
@@ -223,12 +228,12 @@ impl AppView {
         let Some(page) = self.pages.last() else {
             return;
         };
-        let loaded = page.content.items.len();
-        let more = page.listing.as_ref().is_some_and(|listing| {
-            !listing.fetching && listing.total.is_some() && listing.has_more(loaded)
-        });
-        if more {
-            self.fetch(page.id, loaded, cx);
+        let more = page
+            .listing
+            .as_ref()
+            .filter(|listing| !listing.fetching && listing.total.is_some() && listing.has_more());
+        if let Some(start) = more.map(|listing| listing.received) {
+            self.fetch(page.id, start, cx);
         }
     }
 
@@ -270,27 +275,27 @@ impl AppView {
         let Some(page) = self.pages.iter_mut().find(|page| page.id == id) else {
             return;
         };
-        let loaded = page.content.items.len();
         let Some(listing) = &mut page.listing else {
             return;
         };
         // Sorted or filtered another way since, or started over.
-        if listing.run != run || (start > 0 && start != loaded) {
+        if listing.run != run || (start > 0 && start != listing.received) {
             return;
         }
         listing.fetching = false;
         cx.notify();
-        let (items, total) = match result {
+        let (mut items, total) = match result {
             Ok(found) => found,
             Err(error) => {
                 // Asking on and on would not help. What there is stays.
-                listing.total = Some(loaded);
+                listing.total = Some(listing.received);
                 return self.fail(id, error, cx);
             }
         };
         // None at all must be the end, whatever the server counts.
         let end = start + items.len();
         listing.total = Some(if items.is_empty() { end } else { total });
+        listing.received = end;
         // All of it is here, with nothing left out: what can be filtered by
         // is what these have. Of a longer one the server has to say, which
         // it can only for everything of the kind.
@@ -298,7 +303,12 @@ impl AppView {
             listing.choices = Some(FilterChoices::of(&items));
             listing.exact = true;
         }
-        page.loading = false;
+        // Of several genres the server finds what has any of them.
+        items.retain(|item| listing.filter.has_genres(item));
+        // Nothing to show for it: on to the next part, which nobody could
+        // scroll to.
+        let on = items.is_empty() && listing.has_more();
+        page.loading = on;
         page.error = None;
         let mut data: PageData = (None, Content::of_items(items));
         self.keep_edits(&mut data, started);
@@ -310,6 +320,9 @@ impl AppView {
             self.remember(key(query), data);
         } else {
             page.content.items.append(&mut data.1.items);
+        }
+        if on {
+            self.fetch(id, end, cx);
         }
     }
 
@@ -357,7 +370,7 @@ mod tests {
         let query = Query::of_types("Series").with("GenreIds", "g1");
         let mut listing = Listing::new(query, Sort::default());
         assert!(listing.of_shows());
-        assert!(listing.has_more(0));
+        assert!(listing.has_more());
         let before = listing.asked();
         listing.sort = listing.sort.pick(SortBy::Rating);
         listing.filter.rating = Some(7);
@@ -367,6 +380,9 @@ mod tests {
         assert!(asked.contains("SortBy=CommunityRating"));
         assert!(asked.contains("MinCommunityRating=7"));
         listing.total = Some(3);
-        assert!(listing.has_more(2) && !listing.has_more(3));
+        listing.received = 2;
+        assert!(listing.has_more());
+        listing.received = 3;
+        assert!(!listing.has_more());
     }
 }
