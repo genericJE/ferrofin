@@ -743,6 +743,10 @@ impl Player {
         self.active = false;
         self.asking = false;
         self.awake = None;
+        #[cfg(all(gpu_video, target_os = "linux"))]
+        if let Some(view) = &self.view {
+            view.keep_awake(false);
+        }
         self.clear_frame(cx);
         cx.notify();
     }
@@ -992,6 +996,10 @@ impl Player {
             self.buffering = false;
             self.waiting_since = None;
             self.awake = None;
+            #[cfg(all(gpu_video, target_os = "linux"))]
+            if let Some(view) = &self.view {
+                view.keep_awake(false);
+            }
             // Nothing plays: no reason to sit on the memory for it.
             #[cfg(gpu_video)]
             if std::mem::take(&mut self.holds_textures) {
@@ -1025,6 +1033,11 @@ impl Player {
         let watching = !paused && self.is_video();
         if watching != self.awake.is_some() {
             self.awake = if watching { Awake::hold() } else { None };
+        }
+        // Under Wayland it is the window that asks.
+        #[cfg(all(gpu_video, target_os = "linux"))]
+        if let Some(view) = &self.view {
+            view.keep_awake(watching);
         }
         // Each stretch is skipped once without asking: whoever goes back
         // into it wants to see it.

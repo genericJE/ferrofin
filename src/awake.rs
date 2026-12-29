@@ -1,6 +1,7 @@
 //! Keeping the display from going dark while a video plays, which nobody
 //! touches the mouse during. Each system has its own way of being told.
-//! Under Linux nothing is done yet.
+//! Under Linux it is the window that asks, where Wayland lets it: see
+//! `keep_awake` in `gpu_video`. Under X11 nothing is done yet.
 
 /// The display stays on for as long as this is held.
 pub struct Awake {

@@ -22,6 +22,8 @@ use wayland_client::protocol::wl_subcompositor::WlSubcompositor;
 use wayland_client::protocol::wl_subsurface::WlSubsurface;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop};
+use wayland_protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1;
+use wayland_protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1;
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 
@@ -225,6 +227,8 @@ impl Dispatch<WlRegistry, GlobalListContents> for Events {
 delegate_noop!(Events: WlCompositor);
 delegate_noop!(Events: WlSubcompositor);
 delegate_noop!(Events: WlRegion);
+delegate_noop!(Events: ZwpIdleInhibitManagerV1);
+delegate_noop!(Events: ZwpIdleInhibitorV1);
 delegate_noop!(Events: WpViewporter);
 delegate_noop!(Events: WpViewport);
 delegate_noop!(Events: WlSubsurface);
@@ -245,6 +249,11 @@ struct Surface {
     surface: WlSurface,
     subsurface: WlSubsurface,
     viewport: WpViewport,
+    /// The app's window, and what keeps the display on while it shows:
+    /// not every desktop offers that. `awake` is there while it is held.
+    window: WlSurface,
+    idle: Option<ZwpIdleInhibitManagerV1>,
+    awake: RefCell<Option<ZwpIdleInhibitorV1>>,
 }
 
 /// The surface beneath the window that shows the video. Made and used on
@@ -280,6 +289,7 @@ impl VideoView {
         let compositor: WlCompositor = globals.bind(&queue_handle, 1..=4, ()).ok()?;
         let subcompositor: WlSubcompositor = globals.bind(&queue_handle, 1..=1, ()).ok()?;
         let viewporter: WpViewporter = globals.bind(&queue_handle, 1..=1, ()).ok()?;
+        let idle: Option<ZwpIdleInhibitManagerV1> = globals.bind(&queue_handle, 1..=1, ()).ok();
         let parent =
             unsafe { ObjectId::from_ptr(WlSurface::interface(), handle.surface.as_ptr().cast()) }
                 .ok()?;
@@ -308,6 +318,9 @@ impl VideoView {
                 surface,
                 subsurface,
                 viewport,
+                window: parent,
+                idle,
+                awake: RefCell::new(None),
             })),
             target: Cell::new(None),
             size: Cell::new((0, 0)),
@@ -396,6 +409,26 @@ impl VideoView {
         }
     }
 
+    /// Has the display stay on while the window shows, or lets it go dark
+    /// again. Asking for what already holds does nothing.
+    pub fn keep_awake(&self, awake: bool) {
+        let wayland = self.wayland.borrow();
+        let Some(wayland) = wayland.as_ref() else {
+            return;
+        };
+        let mut held = wayland.awake.borrow_mut();
+        match (awake, held.take(), &wayland.idle) {
+            (true, Some(holding), _) => *held = Some(holding),
+            (true, None, Some(idle)) => {
+                let handle = wayland.queue.handle();
+                *held = Some(idle.create_inhibitor(&wayland.window, &handle, ()));
+            }
+            (false, Some(holding), _) => holding.destroy(),
+            _ => return,
+        }
+        let _ = wayland.connection.flush();
+    }
+
     /// Takes the video off the screen and gives back the memory of what
     /// was shown. Drawing again brings it back.
     pub fn hide(&self) {
@@ -422,6 +455,9 @@ impl VideoView {
     pub fn close(&self) {
         self.hide();
         if let Some(wayland) = self.wayland.borrow_mut().take() {
+            if let Some(holding) = wayland.awake.borrow_mut().take() {
+                holding.destroy();
+            }
             wayland.viewport.destroy();
             wayland.subsurface.destroy();
             wayland.surface.destroy();

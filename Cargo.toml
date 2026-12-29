@@ -56,7 +56,8 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 raw-window-handle = "0.6"
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-client = "0.31"
-wayland-protocols = { version = "0.32", features = ["client"] }
+# "unstable" for the protocol that keeps the display on during a video.
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 
 # For the app's window, which the one that video is drawn into follows;
 # gpui brings the same version along.
