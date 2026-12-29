@@ -980,6 +980,55 @@ impl Client {
             .0)
     }
 
+    /// The albums an artist plays on that are someone else's.
+    pub fn artist_appears_on(&self, artist_id: &str) -> Result<Vec<Item>> {
+        let query = [
+            ("ContributingArtistIds", artist_id),
+            ("IncludeItemTypes", "MusicAlbum"),
+            ("Recursive", "true"),
+            ("SortBy", "ProductionYear,SortName"),
+        ];
+        Ok(self.items("/Items", &query)?.0)
+    }
+
+    /// An artist's songs, those played most first.
+    pub fn artist_songs(&self, artist_id: &str, limit: usize) -> Result<Vec<Item>> {
+        let limit = limit.to_string();
+        let query = [
+            ("ArtistIds", artist_id),
+            ("IncludeItemTypes", "Audio"),
+            ("Recursive", "true"),
+            ("SortBy", "PlayCount,SortName"),
+            ("SortOrder", "Descending"),
+            ("Limit", limit.as_str()),
+        ];
+        Ok(self.items("/Items", &query)?.0)
+    }
+
+    /// One page of the artists of a music library, and how many there are:
+    /// those that have albums of their own, or everyone who plays on one.
+    pub fn artists(
+        &self,
+        view_id: &str,
+        with_albums: bool,
+        start: usize,
+        limit: usize,
+    ) -> Result<(Vec<Item>, usize)> {
+        let path = if with_albums {
+            "/Artists/AlbumArtists"
+        } else {
+            "/Artists"
+        };
+        let (start, limit) = (start.to_string(), limit.to_string());
+        let query = [
+            ("ParentId", view_id),
+            ("StartIndex", start.as_str()),
+            ("Limit", limit.as_str()),
+            ("SortBy", "SortName"),
+        ];
+        self.items(path, &query)
+    }
+
     /// What the server says about one item. That is everything it knows,
     /// whatever `fields` are asked for; old servers go by them.
     fn single<T: DeserializeOwned>(&self, item_id: &str, fields: &str) -> Result<T> {

@@ -179,22 +179,7 @@ impl AppView {
                     },
                 );
             }
-            "MusicArtist" => {
-                let id = self.page(cx, Kind::Grid, &item.name, Some(target.clone()));
-                self.load(
-                    id,
-                    format!("artist:{}", target.id),
-                    cx,
-                    || None,
-                    move |client| {
-                        let albums = client.artist_albums(&target.id)?;
-                        Ok(Loaded {
-                            data: (None, Content::of_items(albums)),
-                            offline: false,
-                        })
-                    },
-                );
-            }
+            "MusicArtist" => self.open_artist(&target, cx),
             "Person" => self.open_person(&target, cx),
             "Audio" => self.play(vec![target], 0, false, window, cx),
             _ if item.is_video() => {
@@ -355,7 +340,7 @@ impl AppView {
         let page = self.pages.last()?;
         if !matches!(
             page.kind,
-            Kind::Detail | Kind::Series | Kind::Season | Kind::Album
+            Kind::Detail | Kind::Series | Kind::Season | Kind::Album | Kind::Artist
         ) {
             return None;
         }

@@ -1,7 +1,7 @@
 //! A library, a folder or the results of a search as a grid of posters, with
 //! the menus that sort and filter it.
 
-use super::widgets::{MENU_ROW_H, Shape, card, menu_box, menu_row};
+use super::widgets::{MENU_ROW_H, Shape, card, menu_box, menu_row, tabs};
 use super::{AppView, CARD_GAP, Content, ICON_BUTTON, Kind, Page};
 use crate::api::Item;
 use crate::assets;
@@ -23,6 +23,10 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
 
+/// The ways to look at a music library. Albums are what it lists as a
+/// library; the others are asked for apart.
+const MUSIC_TABS: [&str; 3] = ["Albums", "Album artists", "Artists"];
+const ALBUM_ARTISTS: usize = 1;
 /// How many items a grid asks for at a time.
 const GRID_PAGE: usize = 300;
 /// Choices for the watched state of a film, and of a show, for which the
@@ -124,6 +128,26 @@ impl AppView {
         let Some(client) = self.client.clone() else {
             return;
         };
+        let tab = self.pages.iter().find(|page| page.id == id);
+        let tab = tab.map_or(0, |page| page.tab);
+        if tab > 0 && is_music(view) {
+            // Nothing is saved of these for when the server is away.
+            let view_id = view.id.clone();
+            return self.fill_grid(
+                id,
+                format!("artists:{view_id}:{tab}"),
+                cx,
+                || None,
+                move |start| {
+                    let with_albums = tab == ALBUM_ARTISTS;
+                    let data = client.artists(&view_id, with_albums, start, GRID_PAGE)?;
+                    Ok(Loaded {
+                        data,
+                        offline: false,
+                    })
+                },
+            );
+        }
         let (saved, view) = (view.id.clone(), view.clone());
         self.fill_grid(
             id,
@@ -132,6 +156,26 @@ impl AppView {
             move || library::saved_library(&saved),
             move |start| library::library_page(&client, &view, start, GRID_PAGE),
         );
+    }
+
+    /// Shows another tab of the music library on screen.
+    fn pick_music_tab(&mut self, tab: usize, cx: &mut Context<Self>) {
+        let Some(page) = self.pages.last_mut() else {
+            return;
+        };
+        let (id, Some(view)) = (page.id, page.item.clone()) else {
+            return;
+        };
+        if page.tab == tab {
+            return;
+        }
+        page.tab = tab;
+        page.content = Content::default();
+        page.loading = true;
+        page.error = None;
+        page.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.load_library(id, &view, cx);
+        cx.notify();
     }
 
     /// Fills a grid that is too long for one request: at once with what it
@@ -582,6 +626,29 @@ impl AppView {
         .size_full()
         .into_any_element()
     }
+
+    /// A library's grid, below the tabs of a music library.
+    pub(super) fn render_library(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let page = self.pages.last();
+        let music = page.filter(|page| page.item.as_ref().is_some_and(is_music));
+        let Some(tab) = music.map(|page| page.tab) else {
+            return self.render_grid(cx);
+        };
+        let names = MUSIC_TABS.map(|name| tr(name).to_string());
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(tabs("music", &names, tab, Self::pick_music_tab, cx))
+            .child(div().flex_1().min_h(px(0.)).child(self.render_grid(cx)))
+            .into_any_element()
+    }
+}
+
+/// Whether it is a library of music, as opposed to a folder in one.
+fn is_music(view: &Item) -> bool {
+    view.collection_type.as_deref() == Some("music")
 }
 
 fn check_mark() -> Div {

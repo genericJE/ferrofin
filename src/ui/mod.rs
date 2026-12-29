@@ -2,6 +2,7 @@
 //! the frame drawn around them. The pages themselves are in the modules below,
 //! each with the methods of `AppView` that belong to it.
 
+mod artist;
 mod chapters;
 mod detail;
 mod dialog;
@@ -84,6 +85,8 @@ enum Kind {
     Detail,
     /// Someone who took part in films and shows.
     Person,
+    /// Someone who makes music.
+    Artist,
     Downloads,
     Settings,
 }
@@ -152,6 +155,8 @@ struct Page {
     body: ScrollHandle,
     /// Scroll positions of the rows of cards on it.
     rows: Vec<ScrollHandle>,
+    /// Which of its tabs is shown, for a page that has them.
+    tab: usize,
 }
 
 impl Page {
@@ -482,6 +487,7 @@ impl AppView {
             scroll: UniformListScrollHandle::new(),
             body: ScrollHandle::new(),
             rows: Vec::new(),
+            tab: 0,
         });
         self.next_page
     }
@@ -871,10 +877,11 @@ impl AppView {
         };
         let body = match kind_is {
             Some(Kind::Home) => self.render_home(cx),
-            Some(Kind::Grid) => self.render_grid(cx),
+            Some(Kind::Grid) => self.render_library(cx),
             Some(Kind::Series | Kind::Season | Kind::Album) => self.render_children(cx),
             Some(Kind::Detail) => self.render_detail(cx),
             Some(Kind::Person) => self.render_person(cx),
+            Some(Kind::Artist) => self.render_artist(cx),
             Some(Kind::Downloads) => self.render_downloads(window, cx),
             Some(Kind::Settings) => self.render_settings(cx),
             None => div().into_any_element(),
