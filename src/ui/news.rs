@@ -5,6 +5,10 @@ use crate::api::Client;
 use crate::library;
 use crate::live::{self, Change, News};
 use gpui::{Context, prelude::*};
+use std::time::Duration;
+
+/// How long to wait for more news before acting on it.
+const REFRESH_AFTER: Duration = Duration::from_secs(3);
 
 impl AppView {
     /// Listens to the server until signing out.
@@ -25,11 +29,29 @@ impl AppView {
             News::Connected { missed: true } => self.came_online(cx),
             News::Connected { missed: false } => {}
             News::Watched(changes) => self.watched(changes, cx),
-            News::LibraryChanged => {
-                self.refresh_views(cx);
-                self.refresh_root(cx);
-            }
+            News::LibraryChanged => self.refresh_soon(true, cx),
         }
+    }
+
+    /// Asks again for what is on screen, and with `views` for the list of
+    /// libraries, once for all the news of a few seconds: a scan of a
+    /// library tells of every batch it has done.
+    fn refresh_soon(&mut self, views: bool, cx: &mut Context<Self>) {
+        if let Some((_, wanted)) = &mut self.refresh_due {
+            *wanted |= views;
+            return;
+        }
+        let wait = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(REFRESH_AFTER).await;
+            let _ = this.update(cx, |this, cx| {
+                let due = this.refresh_due.take();
+                if due.is_some_and(|(_, views)| views) {
+                    this.refresh_views(cx);
+                }
+                this.refresh_root(cx);
+            });
+        });
+        self.refresh_due = Some((wait, views));
     }
 
     /// Takes over what was watched, most likely on another device.
@@ -43,6 +65,9 @@ impl AppView {
             let fresh = edited.is_some_and(|(at, _)| at.elapsed() < EDIT_GRACE);
             !fresh && playing.as_ref() != Some(&change.item_id)
         });
+        if changes.is_empty() {
+            return;
+        }
         for change in &changes {
             self.each_copy(&change.item_id, |item| {
                 item.user_data = Some(change.state.clone())
@@ -56,7 +81,7 @@ impl AppView {
         .detach();
         // What to go on with is another matter now, whoever watched it.
         if self.pages.first().is_some_and(|p| p.kind == Kind::Home) {
-            self.refresh_root(cx);
+            self.refresh_soon(false, cx);
         }
         cx.notify();
     }

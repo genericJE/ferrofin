@@ -350,6 +350,7 @@ impl AppView {
         self.save_token(cx);
         self.client = None;
         self.live = None;
+        self.refresh_due = None;
         self.login_error = None;
         self.views.clear();
         self.remembered.clear();

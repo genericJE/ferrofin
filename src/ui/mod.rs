@@ -192,6 +192,9 @@ pub struct AppView {
     busy: bool,
     /// The connection the server tells of changes over, and who listens.
     live: Option<(Live, Task<()>)>,
+    /// Waits to refresh what is on screen after news from the server, and
+    /// says whether the list of libraries is to be asked for as well.
+    refresh_due: Option<(Task<()>, bool)>,
     views: Vec<Item>,
     pages: Vec<Page>,
     /// What pages opened earlier listed, by the key given to `load`, each
@@ -403,6 +406,7 @@ impl AppView {
             saving_token: false,
             busy: false,
             live: None,
+            refresh_due: None,
             views: Vec::new(),
             pages: Vec::new(),
             remembered: HashMap::new(),
