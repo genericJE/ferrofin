@@ -25,9 +25,17 @@ pub enum Synced {
     /// Whether the next episode starts by itself. Shared with Jellyfin's
     /// other apps; "1" for yes and "0" for no, and yes while not known.
     AutoPlay,
+    /// The language subtitles are wanted in, and when they are shown at
+    /// all: "Default", "Always", "OnlyForced", "None" or "Smart". Shared
+    /// with Jellyfin's other apps, and what the server goes by when it
+    /// picks the tracks of a video.
+    SubtitleLanguage,
+    SubtitleMode,
 }
 
-const ALL: [Synced; 4] = [
+const ALL: [Synced; 6] = [
+    Synced::SubtitleLanguage,
+    Synced::SubtitleMode,
     Synced::AudioLanguage,
     Synced::LibrarySorts,
     Synced::MissingEpisodes,
@@ -104,6 +112,8 @@ impl Synced {
             Synced::LibrarySorts => "library_sorts",
             Synced::MissingEpisodes => "missing_episodes",
             Synced::AutoPlay => "autoplay",
+            Synced::SubtitleLanguage => "subtitle_language",
+            Synced::SubtitleMode => "subtitle_mode",
         }
     }
 
@@ -120,19 +130,15 @@ impl Synced {
     /// The record on the server that has this setting among others.
     fn record(self, client: &Client) -> Result<Value> {
         match self {
-            Synced::AudioLanguage | Synced::MissingEpisodes | Synced::AutoPlay => {
-                client.user_configuration()
-            }
             Synced::LibrarySorts => client.display_preferences(),
+            _ => client.user_configuration(),
         }
     }
 
     fn save_record(self, client: &Client, record: Value) -> Result<()> {
         match self {
-            Synced::AudioLanguage | Synced::MissingEpisodes | Synced::AutoPlay => {
-                client.save_user_configuration(record)
-            }
             Synced::LibrarySorts => client.save_display_preferences(record),
+            _ => client.save_user_configuration(record),
         }
     }
 
@@ -143,6 +149,8 @@ impl Synced {
             Synced::LibrarySorts => &mut record["CustomPrefs"][SORTS],
             Synced::MissingEpisodes => &mut record["DisplayMissingEpisodes"],
             Synced::AutoPlay => &mut record["EnableNextEpisodeAutoPlay"],
+            Synced::SubtitleLanguage => &mut record["SubtitleLanguagePreference"],
+            Synced::SubtitleMode => &mut record["SubtitleMode"],
         }
     }
 
@@ -209,8 +217,11 @@ impl Synced {
     ) -> Option<String> {
         let here_as_is = || here.map(String::from);
         match self {
-            Synced::AudioLanguage if unsent => here_as_is(),
-            Synced::AudioLanguage => match on_server {
+            Synced::AudioLanguage | Synced::SubtitleLanguage | Synced::SubtitleMode if unsent => {
+                here_as_is()
+            }
+            Synced::SubtitleMode => on_server.map(String::from).or_else(here_as_is),
+            Synced::AudioLanguage | Synced::SubtitleLanguage => match on_server {
                 // One this app does not know leaves it as it is.
                 Some(code) => match api::language_of(code) {
                     Some(language) => Some(language.code.to_string()),

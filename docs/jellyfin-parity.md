@@ -316,11 +316,11 @@ Read only work against the API, and the most visible gain.
 | Step | Work | Covers | Size |
 |---|---|---|---|
 | 2.1 | Done, except under Linux. Keep the display awake while a video plays | E21 | S |
-| 2.2 | Load the server's external subtitle files when streaming | E4 | S |
-| 2.3 | Version picker on the item page and in the player; audio and subtitle pickers before playing | D6, E3 | M |
-| 2.4 | Subtitle language and mode, default audio track, remembered per show, stored on the server; the local audio language setting moves over | E5 | M |
-| 2.5 | Transcoding and remuxing through PlaybackInfo when direct play fails or a limit is set; reports say what really happens | E1 | L |
-| 2.6 | Quality menu, bitrate limits for home and away, speed test | E2 | M |
+| 2.2 | Done. Load the server's external subtitle files when streaming | E4 | S |
+| 2.3 | Done. Version picker on the item page and in the player; audio and subtitle pickers before playing | D6, E3 | M |
+| 2.4 | Done. Subtitle language and mode, default audio track, remembered per show, stored on the server; the local audio language setting moves over | E5 | M |
+| 2.5 | Done. Transcoding and remuxing through PlaybackInfo when direct play fails or a limit is set; reports say what really happens | E1 | L |
+| 2.6 | Done, but for the speed test. Quality menu, bitrate limits for home and away, speed test | E2 | M |
 | 2.7 | Done. Playback speed | E6 | S |
 | 2.8 | Done, but for the second subtitle track. Subtitle and audio offset, subtitle position, second subtitle track | E7 | S |
 | 2.9 | Done; the chapters are stepped through, not listed. Chapter marks, chapter list, chapter keys | E8 | S |

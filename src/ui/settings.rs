@@ -20,6 +20,26 @@ use std::sync::LazyLock;
 
 /// Choices for the preferred audio language: the file's own default, then
 /// every known language in alphabetical order.
+/// When subtitles are shown, as the server calls each way.
+static SUBTITLE_MODES: [(&str, &str); 5] = [
+    ("As the file says", "Default"),
+    ("Always", "Always"),
+    ("Only forced ones", "OnlyForced"),
+    ("When the sound is foreign", "Smart"),
+    ("Never", "None"),
+];
+
+/// The most bits per second a video stream may take.
+pub(super) static QUALITIES: [(&str, Option<u32>); 7] = [
+    ("Original", None),
+    ("20 Mbit/s", Some(20_000_000)),
+    ("12 Mbit/s", Some(12_000_000)),
+    ("8 Mbit/s", Some(8_000_000)),
+    ("4 Mbit/s", Some(4_000_000)),
+    ("2 Mbit/s", Some(2_000_000)),
+    ("1 Mbit/s", Some(1_000_000)),
+];
+
 /// How far the keys and buttons that go back or forward in a video can go.
 static SEEK_LENGTHS: [(&str, u32); 5] = [
     ("5 seconds", 5),
@@ -193,6 +213,45 @@ impl AppView {
             .update(cx, |player, _| player.set_autoplay(autoplay));
         synced::change(Synced::AutoPlay, Some(if autoplay { "1" } else { "0" }));
         self.send_settings(cx);
+        cx.notify();
+    }
+
+    pub(super) fn apply_subtitles(&mut self, cx: &mut Context<Self>) {
+        let (language, off) = (self.config.subtitle_language(), self.config.subtitles_off());
+        self.player
+            .update(cx, |player, _| player.set_subtitles(language, off));
+        cx.notify();
+    }
+
+    fn set_subtitle_language(&mut self, code: Option<&'static str>, cx: &mut Context<Self>) {
+        self.config.subtitle_language = code.map(String::from);
+        synced::change(Synced::SubtitleLanguage, code);
+        self.apply_subtitles(cx);
+        self.send_settings(cx);
+    }
+
+    fn set_subtitle_mode(&mut self, mode: &'static str, cx: &mut Context<Self>) {
+        self.config.subtitle_mode = Some(mode.to_string());
+        synced::change(Synced::SubtitleMode, Some(mode));
+        self.apply_subtitles(cx);
+        self.send_settings(cx);
+    }
+
+    fn set_quality_near(&mut self, limit: Option<u32>, cx: &mut Context<Self>) {
+        self.config.quality_near = limit;
+        self.apply_quality(cx);
+    }
+
+    fn set_quality_far(&mut self, limit: Option<u32>, cx: &mut Context<Self>) {
+        self.config.quality_far = limit;
+        self.apply_quality(cx);
+    }
+
+    fn apply_quality(&mut self, cx: &mut Context<Self>) {
+        self.config.save_quality();
+        let limit = self.config.quality(&self.config.server);
+        self.player
+            .update(cx, |player, cx| player.set_limit(limit, cx));
         cx.notify();
     }
 
@@ -483,6 +542,42 @@ impl AppView {
             let choice = self.dropdown(SKIP_IDS[index], choices, current, Self::set_skip, 190., cx);
             skipping = skipping.child(row(label, String::new()).child(choice));
         }
+        let mode = self.config.subtitle_mode.as_deref().unwrap_or("Default");
+        let mode = SUBTITLE_MODES.iter().find(|(_, known)| *known == mode);
+        let subtitle_mode = self.dropdown(
+            "subtitle-mode",
+            &SUBTITLE_MODES,
+            mode.map_or("Default", |(_, known)| *known),
+            Self::set_subtitle_mode,
+            190.,
+            cx,
+        );
+        let subtitle_language = self.dropdown(
+            "subtitle-language",
+            &AUDIO_LANGUAGES,
+            self.config
+                .subtitle_language()
+                .map(|language| language.code),
+            Self::set_subtitle_language,
+            DROPDOWN_W,
+            cx,
+        );
+        let quality_near = self.dropdown(
+            "quality-near",
+            &QUALITIES,
+            self.config.quality_near,
+            Self::set_quality_near,
+            DROPDOWN_W,
+            cx,
+        );
+        let quality_far = self.dropdown(
+            "quality-far",
+            &QUALITIES,
+            self.config.quality_far,
+            Self::set_quality_far,
+            DROPDOWN_W,
+            cx,
+        );
         let seek_back = self.dropdown(
             "seek-back",
             &SEEK_LENGTHS,
@@ -607,6 +702,10 @@ impl AppView {
                                     },
                                 ))),
                         )
+                            .child(row("Subtitles", String::new()).child(subtitle_mode))
+                            .child(row("Subtitle language", String::new()).child(subtitle_language))
+                            .child(row("Quality at home", String::new()).child(quality_near))
+                            .child(row("Quality away", String::new()).child(quality_far))
                             .child(row("Skip back", String::new()).child(seek_back))
                             .child(row("Skip forward", String::new()).child(seek_forward))
                             .child(row("Auto-play next episode", String::new()).child(

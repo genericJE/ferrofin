@@ -35,6 +35,13 @@ pub struct Config {
     pub missing_episodes: bool,
     /// After an episode the next one starts by itself.
     pub autoplay: bool,
+    /// The language subtitles are wanted in, and when: see `Synced`.
+    pub subtitle_language: Option<String>,
+    pub subtitle_mode: Option<String>,
+    /// The most bits per second a video stream may take when the server is
+    /// on the network at hand, and when it is not. `None` for no limit.
+    pub quality_near: Option<u32>,
+    pub quality_far: Option<u32>,
     /// How many seconds the keys and buttons for it go back and forward.
     pub seek_back: u32,
     pub seek_forward: u32,
@@ -156,6 +163,10 @@ impl Config {
             launch_paused: store::setting("launch_paused").is_some(),
             missing_episodes: store::setting(Synced::MissingEpisodes.key()).is_some(),
             autoplay: store::setting(Synced::AutoPlay.key()).as_deref() != Some("0"),
+            subtitle_language: store::setting(Synced::SubtitleLanguage.key()),
+            subtitle_mode: store::setting(Synced::SubtitleMode.key()),
+            quality_near: bits("quality_near"),
+            quality_far: bits("quality_far"),
             seek_back: seconds("seek_back", 10),
             seek_forward: seconds("seek_forward", 30),
             skips: SegmentKind::ALL.map(|kind| {
@@ -204,6 +215,31 @@ impl Config {
             SpeedUnit::Bytes => "bytes",
         };
         store::set_setting("speed_unit", Some(unit));
+    }
+
+    pub fn save_quality(&self) {
+        let saved = |bits: Option<u32>| bits.map(|bits| bits.to_string());
+        store::set_setting("quality_near", saved(self.quality_near).as_deref());
+        store::set_setting("quality_far", saved(self.quality_far).as_deref());
+    }
+
+    /// The limit that holds for the server at `base`.
+    pub fn quality(&self, base: &str) -> Option<u32> {
+        if api::is_near(base) {
+            self.quality_near
+        } else {
+            self.quality_far
+        }
+    }
+
+    /// The language subtitles are wanted in, if one is set and known.
+    pub fn subtitle_language(&self) -> Option<&'static Language> {
+        api::language(self.subtitle_language.as_deref()?)
+    }
+
+    /// Whether subtitles are switched off altogether.
+    pub fn subtitles_off(&self) -> bool {
+        self.subtitle_mode.as_deref() == Some("None")
     }
 
     pub fn save_seek(&self) {
@@ -320,6 +356,11 @@ impl SkipMode {
             Self::Off => "off",
         }
     }
+}
+
+/// A limit in bits per second, if one was set.
+fn bits(key: &str) -> Option<u32> {
+    store::setting(key).and_then(|saved| saved.parse().ok())
 }
 
 /// A setting that counts seconds, or `usual` if it was never changed.

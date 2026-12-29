@@ -440,6 +440,13 @@ pub struct MediaSource {
     /// In bits per second, as those of the streams are.
     pub bitrate: Option<i64>,
     pub media_streams: Vec<MediaStream>,
+    /// Where the server sends it from in another form, when asked how to
+    /// play it and the file as it is will not do.
+    pub transcoding_url: Option<String>,
+    /// The tracks the account's settings pick, by their `index`. No
+    /// subtitles are picked where there is none.
+    pub default_audio_stream_index: Option<i32>,
+    pub default_subtitle_stream_index: Option<i32>,
 }
 
 /// One track inside a media file: video, audio or subtitle.
@@ -471,6 +478,10 @@ pub struct MediaStream {
     /// Text-based, so it can be delivered as SRT or ASS. Picture-based
     /// subtitles (PGS, VobSub) cannot.
     pub is_text_subtitle_stream: bool,
+    /// Where a subtitle file of its own is sent from.
+    pub delivery_url: Option<String>,
+    /// How the server would name it in a list.
+    pub display_title: Option<String>,
 }
 
 /// A language the user can prefer for audio.
@@ -644,23 +655,100 @@ struct PlaybackResponse {
 }
 
 /// What the server knows one playback by, from its start to its end.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PlaySession {
     pub id: String,
     /// The version of the item that plays.
     pub source_id: String,
+    /// The tracks that play, by their `index`, for the server to remember;
+    /// -1 for no subtitles.
+    pub audio: Option<i32>,
+    pub subtitle: Option<i32>,
+    /// The server sends it in another form than the file has.
+    pub transcoding: bool,
+}
+
+/// How an item is to be played, where that is not left to the server.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Wanted {
+    /// Which of its versions, by the id of the media source.
+    pub source: Option<String>,
+    /// Which tracks, by their `index`; -1 for no subtitles.
+    pub audio: Option<i32>,
+    pub subtitle: Option<i32>,
+    /// The most bits per second the stream may take.
+    pub max_bitrate: Option<u32>,
+    /// Not the file as it is, which did not play.
+    pub transcode: bool,
+}
+
+/// The server's answer to how an item can be played.
+#[derive(Clone, Debug)]
+pub struct Playback {
+    pub session: PlaySession,
+    /// The version that plays.
+    pub source: MediaSource,
+    /// Every version there is, by id and name.
+    pub versions: Vec<(String, String)>,
+    /// Where to stream it from, if not the file as it is.
+    pub stream: Option<String>,
 }
 
 impl PlaybackResponse {
-    fn session(self, item_id: &str) -> Option<PlaySession> {
-        // The stream is that of the item's own file, wherever it is listed.
-        let own = self.media_sources.iter().find(|s| s.id == item_id);
-        let source = own.or(self.media_sources.first())?;
-        Some(PlaySession {
-            source_id: source.id.clone(),
-            id: self.play_session_id?,
+    fn playback(self, item_id: &str, wanted: &Wanted, base: &str) -> Option<Playback> {
+        let sources = &self.media_sources;
+        let chosen = wanted.source.as_deref();
+        let chosen = chosen.and_then(|id| sources.iter().find(|s| s.id == id));
+        // Otherwise the stream is that of the item's own file, wherever it
+        // is listed.
+        let own = sources.iter().find(|s| s.id == item_id);
+        let source = chosen.or(own).or(sources.first())?.clone();
+        let versions = sources.iter().enumerate().map(|(index, source)| {
+            let name = source.name.clone().filter(|name| !name.is_empty());
+            let name = name.unwrap_or_else(|| tr_with("Version {0}", &[&(index + 1)]));
+            (source.id.clone(), name)
+        });
+        let stream = source.transcoding_url.as_ref();
+        Some(Playback {
+            session: PlaySession {
+                source_id: source.id.clone(),
+                id: self.play_session_id?,
+                ..PlaySession::default()
+            },
+            versions: versions.collect(),
+            stream: stream.map(|path| absolute(base, path)),
+            source,
         })
     }
+}
+
+/// An address the server gave, which may leave out the server itself.
+pub fn absolute(base: &str, address: &str) -> String {
+    if address.starts_with("http://") || address.starts_with("https://") {
+        address.to_string()
+    } else {
+        format!("{base}{address}")
+    }
+}
+
+/// Whether the server at this address is on the network at hand, where
+/// there is room for every stream, rather than out on the internet.
+pub fn is_near(base: &str) -> bool {
+    let host = base.split("://").nth(1).unwrap_or(base);
+    let host = host.split(['/', '?']).next().unwrap_or(host);
+    // An IPv6 address stands in brackets before its port.
+    let host = match host.strip_prefix('[') {
+        Some(bracketed) => bracketed.split(']').next().unwrap_or(bracketed),
+        None => host.rsplit_once(':').map_or(host, |(host, _)| host),
+    };
+    if let Ok(address) = host.parse::<std::net::IpAddr>() {
+        return match address {
+            std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
+            std::net::IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+        };
+    }
+    // A bare name is one the network at hand gave out.
+    host == "localhost" || !host.contains('.') || host.ends_with(".local") || host.ends_with(".lan")
 }
 
 #[derive(Deserialize, Default)]
@@ -1391,24 +1479,50 @@ impl Client {
         format!("{}/{kind}/{}/stream?static=true", self.base, item.id)
     }
 
+    /// Has the server end the work of sending a stream in another form.
+    pub fn stop_encoding(&self, session_id: &str) {
+        let request = self
+            .request("DELETE", "/Videos/ActiveEncodings")
+            .query("deviceId", &self.device_id)
+            .query("playSessionId", session_id);
+        let _ = request.call();
+    }
+
     /// Tells the server that an item is about to be streamed and what this
     /// app can play, and gets the session to report on. `None` if the
     /// server knows of no file for it.
-    pub fn playback_info(&self, item_id: &str) -> Result<Option<PlaySession>> {
+    pub fn playback_info(&self, item_id: &str, wanted: &Wanted) -> Result<Option<Playback>> {
         if is_offline() {
             return Err(offline_error());
         }
         let request = self
             .request("POST", &format!("/Items/{item_id}/PlaybackInfo"))
             .query("userId", &self.user_id);
-        let body = json!({
+        let mut body = json!({
             "UserId": self.user_id,
-            "MaxStreamingBitrate": profile::MAX_BITRATE,
+            "MaxStreamingBitrate": wanted.max_bitrate.unwrap_or(profile::MAX_BITRATE),
             "DeviceProfile": profile::device_profile(),
         });
+        let chosen = [
+            ("MediaSourceId", wanted.source.as_ref().map(|id| json!(id))),
+            ("AudioStreamIndex", wanted.audio.map(|index| json!(index))),
+            (
+                "SubtitleStreamIndex",
+                wanted.subtitle.map(|index| json!(index)),
+            ),
+        ];
+        for (name, value) in chosen {
+            if let Some(value) = value {
+                body[name] = value;
+            }
+        }
+        if wanted.transcode {
+            body["EnableDirectPlay"] = json!(false);
+            body["EnableDirectStream"] = json!(false);
+        }
         let response = track(request.send_json(body)).map_err(describe)?;
         let response: PlaybackResponse = response.into_json()?;
-        Ok(response.session(item_id))
+        Ok(response.playback(item_id, wanted, &self.base))
     }
 
     fn report(
@@ -1460,6 +1574,19 @@ fn playback_report(item_id: &str, secs: f64, paused: bool, session: Option<&Play
     if let Some(session) = session {
         report["PlaySessionId"] = json!(session.id);
         report["MediaSourceId"] = json!(session.source_id);
+        if session.transcoding {
+            report["PlayMethod"] = json!("Transcode");
+        }
+        // With these the server knows what to pick the next time.
+        let tracks = [
+            ("AudioStreamIndex", session.audio),
+            ("SubtitleStreamIndex", session.subtitle),
+        ];
+        for (name, index) in tracks {
+            if let Some(index) = index {
+                report[name] = json!(index);
+            }
+        }
     }
     report
 }
@@ -1554,7 +1681,11 @@ mod tests {
             "PlaySessionId": "abc",
         }))
         .unwrap();
-        let session = response.session("m1").unwrap();
+        let playback = response.playback("m1", &Wanted::default(), "http://s");
+        let playback = playback.unwrap();
+        assert_eq!(playback.versions.len(), 2);
+        assert_eq!(playback.stream, None);
+        let mut session = playback.session;
         assert_eq!(session.source_id, "m1");
         let report = playback_report("m1", 2.0, false, Some(&session));
         assert_eq!(report["PlaySessionId"], "abc");
@@ -1563,7 +1694,61 @@ mod tests {
         // A downloaded file plays without one.
         let report = playback_report("m1", 2.0, false, None);
         assert!(report.get("PlaySessionId").is_none());
-        assert!(PlaybackResponse::default().session("m1").is_none());
+        assert!(report.get("AudioStreamIndex").is_none());
+        let none = PlaybackResponse::default().playback("m1", &Wanted::default(), "");
+        assert!(none.is_none());
+        // What plays is told too, and that it is not the file as it is.
+        (session.audio, session.subtitle, session.transcoding) = (Some(2), Some(-1), true);
+        let report = playback_report("m1", 2.0, false, Some(&session));
+        assert_eq!(report["AudioStreamIndex"], 2);
+        assert_eq!(report["SubtitleStreamIndex"], -1);
+        assert_eq!(report["PlayMethod"], "Transcode");
+    }
+
+    #[test]
+    fn a_wanted_version_plays_and_may_come_in_another_form() {
+        let response: PlaybackResponse = serde_json::from_value(json!({
+            "MediaSources": [
+                { "Id": "m1" },
+                { "Id": "m1b", "Name": "4K", "TranscodingUrl": "/videos/m1b/main.m3u8?x=1" },
+            ],
+            "PlaySessionId": "abc",
+        }))
+        .unwrap();
+        let wanted = Wanted {
+            source: Some("m1b".into()),
+            ..Wanted::default()
+        };
+        let playback = response.playback("m1", &wanted, "http://s").unwrap();
+        assert_eq!(playback.session.source_id, "m1b");
+        assert_eq!(playback.versions[1], ("m1b".to_string(), "4K".to_string()));
+        assert_eq!(
+            playback.stream.unwrap(),
+            "http://s/videos/m1b/main.m3u8?x=1"
+        );
+        assert_eq!(absolute("http://s", "https://cdn/x"), "https://cdn/x");
+    }
+
+    #[test]
+    fn servers_at_home_are_told_from_those_away() {
+        for near in [
+            "http://192.168.1.20:8096",
+            "http://10.0.0.2",
+            "http://localhost:8096",
+            "https://nas.local/jellyfin",
+            "http://nas:8096",
+            "http://[::1]:8096",
+            "http://[fd00::1]:8096",
+        ] {
+            assert!(is_near(near), "{near}");
+        }
+        for far in [
+            "https://films.example.org",
+            "http://8.8.8.8:8096",
+            "https://[2001:db8::1]",
+        ] {
+            assert!(!is_near(far), "{far}");
+        }
     }
 
     #[test]

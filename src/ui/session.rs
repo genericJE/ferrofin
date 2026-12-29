@@ -170,6 +170,10 @@ impl AppView {
 
         self.start_sync(false, cx);
         self.refresh_views(cx);
+        // How much the connection to this server is trusted with.
+        let limit = self.config.quality(&client.base);
+        self.player
+            .update(cx, |player, cx| player.set_limit(limit, cx));
         self.refresh_settings(cx);
         self.open_home(cx);
         self.listen(client, cx);
@@ -200,6 +204,9 @@ impl AppView {
                     this.sorts = synced::sorts();
                     let missing = store::setting(Synced::MissingEpisodes.key());
                     this.config.missing_episodes = missing.is_some();
+                    this.config.subtitle_language = store::setting(Synced::SubtitleLanguage.key());
+                    this.config.subtitle_mode = store::setting(Synced::SubtitleMode.key());
+                    this.apply_subtitles(cx);
                     let autoplay = store::setting(Synced::AutoPlay.key());
                     this.config.autoplay = autoplay.as_deref() != Some("0");
                     let autoplay = this.config.autoplay;

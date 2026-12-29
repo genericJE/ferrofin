@@ -1,11 +1,13 @@
 //! Starting playback, the video player with its controls, and the bar for what
 //! is playing.
 
+use super::settings::QUALITIES;
 use super::widgets::{button, icon_button, poster, primary, symbol_button};
 use super::{AppView, MENU_REOPEN_GUARD};
-use crate::api::{Item, SegmentKind};
+use crate::api::{Item, MediaSource, MediaStream, SegmentKind, Wanted};
 use crate::assets;
 use crate::config::SkipMode;
+use crate::library;
 use crate::player::{Dial, Player, Track};
 use crate::text::{tr, tr_with};
 use crate::theme::theme;
@@ -60,6 +62,13 @@ impl AppView {
         let queue: Vec<Track> = items
             .into_iter()
             .map(|item| Track {
+                // What was chosen on its page holds for that video alone.
+                wanted: match &self.choosing {
+                    Some(choosing) if choosing.item_id == item.id && item.id == first.id => {
+                        choosing.wanted.clone()
+                    }
+                    _ => Wanted::default(),
+                },
                 stream: client.stream_url(&item),
                 item,
             })
@@ -787,6 +796,14 @@ impl AppView {
         let player = self.player.read(cx);
         let dials = Dial::ALL.map(|dial| (dial, dial.label(player.dial(dial))));
         let (aspect, deinterlaced) = (player.aspect(), player.deinterlaced());
+        let (versions, version) = player.versions();
+        let version = versions
+            .get(version)
+            .cloned()
+            .filter(|_| versions.len() > 1);
+        let limit = player.limit();
+        let quality = QUALITIES.iter().find(|(_, bits)| *bits == limit);
+        let quality = tr(quality.map_or("Original", |(name, _)| *name));
         let chapters = (player.chapter(), player.chapters.len());
         let small = |id: SharedString, label: &'static str| {
             div()
@@ -837,7 +854,7 @@ impl AppView {
                         .on_click(cx.listener(move |this, _, _, cx| step(this, 1, cx))),
                 )
         };
-        let choice = |name: &'static str, value: &'static str| {
+        let choice = |name: &'static str, value: String| {
             line(name).id(name).cursor_pointer().child(
                 div()
                     .px_2()
@@ -862,12 +879,30 @@ impl AppView {
             };
             list = list.child(stepper("Chapter", of, step, cx));
         }
-        let on_off = |on: bool| if on { tr("On") } else { tr("Off") };
+        let on_off = |on: bool| if on { tr("On") } else { tr("Off") }.to_string();
+        // How much the stream may take: the next lighter one, and from the
+        // lightest back to the file as it is.
+        list = list.child(choice("Quality", quality.to_string()).on_click(cx.listener(
+            |this, _, _, cx| {
+                this.player.update(cx, |player, cx| {
+                    let now = QUALITIES
+                        .iter()
+                        .position(|(_, bits)| *bits == player.limit());
+                    let next = QUALITIES[(now.unwrap_or(0) + 1) % QUALITIES.len()].1;
+                    player.set_limit(next, cx)
+                })
+            },
+        )));
+        if let Some(version) = version {
+            list = list.child(choice("Version", version).on_click(cx.listener(
+                |this, _, _, cx| this.player.update(cx, |player, cx| player.next_version(cx)),
+            )));
+        }
         list = list
             .child(
-                choice("Picture shape", aspect).on_click(cx.listener(|this, _, _, cx| {
-                    this.player.update(cx, |player, cx| player.next_aspect(cx))
-                })),
+                choice("Picture shape", aspect.to_string()).on_click(cx.listener(
+                    |this, _, _, cx| this.player.update(cx, |player, cx| player.next_aspect(cx)),
+                )),
             )
             .child(
                 choice("Deinterlace", on_off(deinterlaced)).on_click(cx.listener(
@@ -997,6 +1032,185 @@ impl AppView {
             )
             .child(list)
             .into_any_element()
+    }
+}
+
+/// What can be chosen on a video's page about how it is played: which of
+/// its versions, and which sound and subtitles.
+pub(super) struct Choosing {
+    item_id: String,
+    sources: Vec<MediaSource>,
+    wanted: Wanted,
+}
+
+/// One of the things to choose.
+#[derive(Clone, Copy, PartialEq)]
+enum Choice {
+    Version,
+    Audio,
+    Subtitles,
+}
+
+impl Choosing {
+    /// The version that is chosen, or the one the server would take.
+    fn source(&self) -> Option<&MediaSource> {
+        let chosen = self.wanted.source.as_deref();
+        let chosen = chosen.and_then(|id| self.sources.iter().find(|s| s.id == id));
+        let own = self.sources.iter().find(|s| s.id == self.item_id);
+        chosen.or(own).or(self.sources.first())
+    }
+
+    fn streams(&self, kind: &'static str) -> Vec<&MediaStream> {
+        let streams = self.source().map(|source| source.media_streams.iter());
+        streams
+            .into_iter()
+            .flatten()
+            .filter(|s| s.kind == kind)
+            .collect()
+    }
+
+    /// What there is to choose of one thing, with the name of what is
+    /// chosen. `None` where there is no choice to make.
+    fn chosen(&self, choice: Choice) -> Option<String> {
+        let usual = || tr("Default").to_string();
+        match choice {
+            Choice::Version => {
+                let source = self.source().filter(|_| self.sources.len() > 1)?;
+                let place = self.sources.iter().position(|s| s.id == source.id)?;
+                let name = source.name.clone().filter(|name| !name.is_empty());
+                Some(name.unwrap_or_else(|| tr_with("Version {0}", &[&(place + 1)])))
+            }
+            Choice::Audio => {
+                let streams = self.streams("Audio");
+                let chosen = self.wanted.audio?;
+                let chosen = streams.iter().find(|s| s.index == chosen);
+                Some(chosen.map_or_else(usual, |stream| stream_name(stream)))
+            }
+            Choice::Subtitles => match self.wanted.subtitle? {
+                -1 => Some(tr("Off").to_string()),
+                chosen => {
+                    let streams = self.streams("Subtitle");
+                    let chosen = streams.iter().find(|s| s.index == chosen);
+                    Some(chosen.map_or_else(usual, |stream| stream_name(stream)))
+                }
+            },
+        }
+    }
+
+    /// Whether there is anything to choose of it.
+    fn offers(&self, choice: Choice) -> bool {
+        match choice {
+            Choice::Version => self.sources.len() > 1,
+            Choice::Audio => self.streams("Audio").len() > 1,
+            Choice::Subtitles => !self.streams("Subtitle").is_empty(),
+        }
+    }
+
+    /// Goes on to the next of what there is to choose from; after the last
+    /// it is left to the server again.
+    fn next(&mut self, choice: Choice) {
+        let after = |now: Option<i32>, all: Vec<i32>| match now {
+            None => all.first().copied(),
+            Some(now) => {
+                let place = all.iter().position(|index| *index == now);
+                place.and_then(|place| all.get(place + 1).copied())
+            }
+        };
+        match choice {
+            Choice::Version => {
+                let now = self.source().map(|source| source.id.clone());
+                let place = self
+                    .sources
+                    .iter()
+                    .position(|s| Some(&s.id) == now.as_ref());
+                let next = (place.unwrap_or(0) + 1) % self.sources.len().max(1);
+                // The tracks of one version are not those of another.
+                self.wanted = Wanted {
+                    source: self.sources.get(next).map(|source| source.id.clone()),
+                    ..Wanted::default()
+                };
+            }
+            Choice::Audio => {
+                let all = self.streams("Audio").iter().map(|s| s.index).collect();
+                self.wanted.audio = after(self.wanted.audio, all);
+            }
+            Choice::Subtitles => {
+                // Off comes first, being what is most often wanted.
+                let mut all = vec![-1];
+                all.extend(self.streams("Subtitle").iter().map(|s| s.index));
+                self.wanted.subtitle = after(self.wanted.subtitle, all);
+            }
+        }
+    }
+}
+
+/// A track as it is named where one is chosen.
+fn stream_name(stream: &MediaStream) -> String {
+    let named = stream.display_title.clone().or(stream.title.clone());
+    let named = named.or(stream.language.clone()).or(stream.codec.clone());
+    named.unwrap_or_else(|| tr("Unknown").to_string())
+}
+
+impl AppView {
+    /// Finds out what there is to choose for the video whose page was
+    /// opened. Until then, and without the server, nothing is offered.
+    pub(super) fn offer_choices(&mut self, item: &Item, cx: &mut Context<Self>) {
+        self.choosing = None;
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let id = item.id.clone();
+        let work = cx.background_spawn({
+            let id = id.clone();
+            async move { library::media_sources(&client, &id) }
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(sources) = work.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                let shown = this.pages.last().and_then(|page| page.item.as_ref());
+                if shown.is_some_and(|shown| shown.id == id) {
+                    this.choosing = Some(Choosing {
+                        item_id: id,
+                        sources: sources.data,
+                        wanted: Wanted::default(),
+                    });
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// What can be chosen for the video on screen, each as a button that
+    /// goes on to the next choice.
+    pub(super) fn render_choices(&self, item: &Item, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
+        let Some(choosing) = self.choosing.as_ref().filter(|c| c.item_id == item.id) else {
+            return Vec::new();
+        };
+        let all = [
+            (Choice::Version, "Version", "choose-version"),
+            (Choice::Audio, "Audio", "choose-audio"),
+            (Choice::Subtitles, "Subtitles", "choose-subtitles"),
+        ];
+        let offered = all
+            .into_iter()
+            .filter(|(choice, ..)| choosing.offers(*choice));
+        offered
+            .map(|(choice, name, id)| {
+                let chosen = choosing.chosen(choice);
+                let chosen = chosen.unwrap_or_else(|| tr("Default").to_string());
+                button(id, format!("{}: {chosen}", tr(name)))
+                    .max_w(px(260.))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(choosing) = &mut this.choosing {
+                            choosing.next(choice);
+                            cx.notify();
+                        }
+                    }))
+            })
+            .collect()
     }
 }
 

@@ -3,7 +3,9 @@
 //! UI paints as ordinary gpui images. Where `gpu_video` is set, mpv draws
 //! them itself instead, into a view that the UI puts beneath its controls.
 
-use crate::api::{self, Client, Item, Language, PlaySession, Segment, SegmentKind};
+use crate::api::{
+    self, Client, Item, Language, PlaySession, Playback, Segment, SegmentKind, Wanted,
+};
 use crate::awake::Awake;
 use crate::config::SkipMode;
 use crate::config::SubtitleStyle;
@@ -27,6 +29,8 @@ pub struct Track {
     pub item: Item,
     /// Where to stream the item from when there is no downloaded copy.
     pub stream: String,
+    /// Which version and tracks of it to play, where someone chose.
+    pub wanted: Wanted,
 }
 
 /// Sets the look of text subtitles on a player instance. Shared by
@@ -360,6 +364,25 @@ pub struct Player {
     unattended: usize,
     /// Playback waits to hear whether anyone is still watching.
     pub asking: bool,
+    /// The most bits per second a video stream may take, if there is a
+    /// limit: above it the server is asked for a lighter form.
+    limit: Option<u32>,
+    /// The current track did not play as it is and was asked for in
+    /// another form, which is tried once.
+    retried: bool,
+    /// The player has opened the current track's file.
+    loaded: bool,
+    /// What the server said about playing the current track, and whether
+    /// that was acted on: see `apply_answer`.
+    playback: Option<Playback>,
+    applied: bool,
+    /// The server sends the current track in another form than its file.
+    pub transcoding: bool,
+    /// The server's numbers for the player's audio and subtitle tracks, in
+    /// the player's order.
+    numbered: (Vec<i32>, Vec<i32>),
+    /// No subtitles are wanted, whatever a file offers.
+    subtitles_off: bool,
     /// Which of the `ASPECTS` the picture is shown in.
     aspect: usize,
     /// How far back and forward the keys and buttons for it go.
@@ -463,6 +486,14 @@ impl Player {
             autoplay: true,
             unattended: 0,
             asking: false,
+            limit: None,
+            retried: false,
+            loaded: false,
+            playback: None,
+            applied: false,
+            transcoding: false,
+            numbered: (Vec::new(), Vec::new()),
+            subtitles_off: false,
             aspect: 0,
             seek: (10.0, 30.0),
             chapters: Vec::new(),
@@ -719,6 +750,8 @@ impl Player {
                 "Source",
                 Some(if self.local {
                     tr("Downloaded file").to_string()
+                } else if self.transcoding {
+                    tr("Converted by the server").to_string()
                 } else {
                     tr("Streamed as it is").to_string()
                 }),
@@ -836,6 +869,7 @@ impl Player {
         // Whoever started this is there.
         self.unattended = 0;
         self.asking = false;
+        self.retried = false;
         self.report_stop(cx);
         self.queue = queue;
         self.index = index.min(self.queue.len() - 1);
@@ -900,37 +934,70 @@ impl Player {
         mpv.set("sub-delay", "0");
         mpv.set("audio-delay", "0");
         self.chapters.clear();
+        mpv.set("aid", "auto");
+        mpv.set("sid", if self.subtitles_off { "no" } else { "auto" });
         self.local = downloaded.is_some();
-        let source = match downloaded {
-            Some(path) => path.to_string_lossy().into_owned(),
-            None => track.stream.clone(),
-        };
-        mpv.command(&["loadfile", &source]);
-        mpv.wake();
-
+        self.loaded = false;
+        self.applied = false;
+        self.playback = None;
+        self.transcoding = false;
+        self.numbered = (Vec::new(), Vec::new());
         self.last_report = Instant::now();
         self.session = None;
         self.starts += 1;
-        self.report_start(&track.item.id, start, cx);
+
+        let wanted = Wanted {
+            max_bitrate: self.limit.filter(|_| track.item.is_video()),
+            transcode: self.retried,
+            ..track.wanted.clone()
+        };
+        // Whether the file as it is will do is the server's to say then,
+        // so nothing plays before its answer.
+        let wait = downloaded.is_none() && (wanted.max_bitrate.is_some() || wanted.transcode);
+        let stream = match &wanted.source {
+            Some(source) => format!("{}&mediaSourceId={source}", track.stream),
+            None => track.stream.clone(),
+        };
+        match downloaded {
+            Some(path) => self.open(&path.to_string_lossy()),
+            None if wait => {}
+            None => self.open(&stream),
+        }
+        self.ask(&track.item.id, wanted, stream, (start, wait), cx);
         self.fetch_segments(&track.item, cx);
         cx.notify();
     }
 
-    /// Tells the server that a track started. The session to report on is
-    /// asked for first; playback has begun without waiting for that.
-    fn report_start(&mut self, item_id: &str, start: f64, cx: &mut Context<Self>) {
+    fn open(&self, source: &str) {
+        if let Some(mpv) = &self.mpv {
+            mpv.command(&["loadfile", source]);
+            mpv.wake();
+        }
+    }
+
+    /// Asks the server how the track is to be played, and tells it that it
+    /// started. Unless `wait` is set, playback of `stream` has begun without
+    /// the answer; otherwise it begins with it, from where the answer says.
+    fn ask(
+        &mut self,
+        item_id: &str,
+        wanted: Wanted,
+        stream: String,
+        (start, wait): (f64, bool),
+        cx: &mut Context<Self>,
+    ) {
         let Some(client) = self.client.clone() else {
             return;
         };
         let (id, starts) = (item_id.to_string(), self.starts);
-        let session = (!self.local).then(|| {
+        let answer = (!self.local).then(|| {
             let (client, id) = (client.clone(), id.clone());
-            cx.background_spawn(async move { client.playback_info(&id) })
+            cx.background_spawn(async move { client.playback_info(&id, &wanted) })
         });
         cx.spawn(async move |this, cx| {
-            let session = match session {
+            let playback = match answer {
                 // Reporting works without one too, as with older versions.
-                Some(session) => session.await.ok().flatten(),
+                Some(answer) => answer.await.ok().flatten(),
                 None => None,
             };
             let _ = this.update(cx, |this, cx| {
@@ -938,14 +1005,153 @@ impl Player {
                 if this.starts != starts || !this.active {
                     return;
                 }
+                if wait {
+                    let other = playback.as_ref().and_then(|p| p.stream.clone());
+                    this.transcoding = other.is_some();
+                    this.open(&other.unwrap_or(stream));
+                }
+                let mut session = playback.as_ref().map(|p| p.session.clone());
+                if let Some(session) = &mut session {
+                    session.transcoding = this.transcoding;
+                }
                 this.session = session.clone();
+                this.playback = playback;
+                this.apply_answer(&client.base);
                 cx.background_spawn(
                     async move { client.report_start(&id, start, session.as_ref()) },
                 )
                 .detach();
+                cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Does what the server's answer asks of the player, once both are
+    /// there: the answer, and the file opened. The subtitle files that
+    /// belong to the video are loaded, and the tracks are chosen that were
+    /// asked for or that the account's settings pick.
+    fn apply_answer(&mut self, base: &str) {
+        let (Some(mpv), Some(playback)) = (self.mpv.clone(), &self.playback) else {
+            return;
+        };
+        if !self.loaded || self.applied {
+            return;
+        }
+        self.applied = true;
+        // In another form it is one picture and one sound, as asked for.
+        if self.transcoding {
+            return;
+        }
+        let source = &playback.source;
+        let of = |kind: &'static str, outside: bool| {
+            let streams = source.media_streams.iter();
+            streams.filter(move |s| s.kind == kind && s.is_external == outside)
+        };
+        // The player numbers the tracks in the file first, in its order,
+        // and then what is added.
+        let audio: Vec<i32> = of("Audio", false).map(|s| s.index).collect();
+        let mut subtitles: Vec<i32> = of("Subtitle", false).map(|s| s.index).collect();
+        for stream in of("Subtitle", true) {
+            let Some(address) = &stream.delivery_url else {
+                continue;
+            };
+            let title = stream.display_title.clone().or(stream.title.clone());
+            let (title, language) = (title.unwrap_or_default(), stream.language.clone());
+            let address = api::absolute(base, address);
+            let language = language.unwrap_or_default();
+            mpv.command(&["sub-add", &address, "auto", &title, &language]);
+            subtitles.push(stream.index);
+        }
+        let wanted = self.queue.get(self.index).map(|track| track.wanted.clone());
+        let wanted = wanted.unwrap_or_default();
+        let place = |numbers: &[i32], index: i32| numbers.iter().position(|n| *n == index);
+        let sound = wanted.audio.or(source.default_audio_stream_index);
+        if let Some(place) = sound.and_then(|index| place(&audio, index)) {
+            mpv.set("aid", &(place + 1).to_string());
+        }
+        // No subtitles picked means none: the server has gone by the
+        // account's settings, the player would go by the file's.
+        let text = wanted.subtitle.or(source.default_subtitle_stream_index);
+        match text.and_then(|index| place(&subtitles, index)) {
+            Some(place) => mpv.set("sid", &(place + 1).to_string()),
+            None => mpv.set("sid", "no"),
+        }
+        self.numbered = (audio, subtitles);
+        mpv.wake();
+    }
+
+    /// The session with the tracks that play now, for a report.
+    fn session_now(&self) -> Option<PlaySession> {
+        let mut session = self.session.clone()?;
+        let Some(mpv) = &self.mpv else {
+            return Some(session);
+        };
+        let chosen = |property: &str, numbers: &[i32]| {
+            let id = mpv.get_string(property)?;
+            match id.parse::<usize>() {
+                Ok(id) => numbers.get(id.checked_sub(1)?).copied(),
+                // Switched off.
+                Err(_) => (id == "no" && !numbers.is_empty()).then_some(-1),
+            }
+        };
+        session.audio = chosen("aid", &self.numbered.0).filter(|index| *index >= 0);
+        session.subtitle = chosen("sid", &self.numbered.1);
+        Some(session)
+    }
+
+    /// The most bits per second a video stream may take, or none for the
+    /// file as it is. What plays goes on in the new form.
+    pub fn set_limit(&mut self, limit: Option<u32>, cx: &mut Context<Self>) {
+        if self.limit != limit {
+            self.limit = limit;
+            self.reload(cx);
+        }
+    }
+
+    pub fn limit(&self) -> Option<u32> {
+        self.limit
+    }
+
+    /// The versions of the current video, by name, and which one plays.
+    pub fn versions(&self) -> (Vec<String>, usize) {
+        let Some(playback) = &self.playback else {
+            return (Vec::new(), 0);
+        };
+        let playing = |(id, _): &(String, String)| *id == playback.source.id;
+        let names = playback.versions.iter().map(|(_, name)| name.clone());
+        (
+            names.collect(),
+            playback.versions.iter().position(playing).unwrap_or(0),
+        )
+    }
+
+    /// Goes on with the next of the video's versions.
+    pub fn next_version(&mut self, cx: &mut Context<Self>) {
+        let Some(playback) = &self.playback else {
+            return;
+        };
+        let (_, playing) = self.versions();
+        let next = &playback.versions[(playing + 1) % playback.versions.len()];
+        let next = next.0.clone();
+        if let Some(track) = self.queue.get_mut(self.index) {
+            // Its tracks are not those of the version before.
+            track.wanted = Wanted {
+                source: Some(next),
+                ..Wanted::default()
+            };
+        }
+        self.reload(cx);
+    }
+
+    /// Starts the current video again from where it is, after a change to
+    /// what is asked of the server.
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        if self.active && self.is_video() && !self.local {
+            let at = self.position;
+            self.report_stop(cx);
+            self.load_current(at, cx);
+        }
     }
 
     /// Playback of the current track ends here: save the position, send
@@ -954,15 +1160,20 @@ impl Player {
         if let (Some(track), Some(client)) = (self.current(), self.client.clone()) {
             let id = track.item.id.clone();
             let (position, duration) = (self.position, self.duration);
-            let session = self.session.take();
+            let session = self.session_now();
+            self.session = None;
             cx.emit(PlayerEvent::Progress {
                 item_id: id.clone(),
                 seconds: position,
                 duration,
             });
             cx.background_spawn(async move {
-                let session = session.as_ref();
-                library::record_progress(&client, &id, position, duration, false, true, session)
+                let told = session.as_ref();
+                library::record_progress(&client, &id, position, duration, false, true, told);
+                // It would go on making a stream that nobody reads.
+                if let Some(session) = session.filter(|session| session.transcoding) {
+                    client.stop_encoding(&session.id);
+                }
             })
             .detach();
         }
@@ -1041,6 +1252,7 @@ impl Player {
             self.seek_to(0.0, cx);
         } else if target >= 0 && (target as usize) < self.queue.len() {
             self.report_stop(cx);
+            self.retried = false;
             self.index = target as usize;
             self.load_current(0.0, cx);
         }
@@ -1051,6 +1263,17 @@ impl Player {
     pub fn set_subtitle_style(&mut self, style: &SubtitleStyle) {
         if let Some(mpv) = &self.mpv {
             apply_subtitle_style(mpv, style);
+        }
+    }
+
+    /// The language subtitles are wanted in, and whether they are wanted at
+    /// all. This is what the player goes by when the server is not there
+    /// to pick the tracks: for a downloaded file.
+    pub fn set_subtitles(&mut self, language: Option<&Language>, off: bool) {
+        self.subtitles_off = off;
+        if let Some(mpv) = &self.mpv {
+            let codes = language.map(|l| l.aliases.join(",")).unwrap_or_default();
+            mpv.set("slang", &codes);
         }
     }
 
@@ -1219,7 +1442,13 @@ impl Player {
         let mpv = self.mpv.clone()?;
         while let Some(event) = mpv.poll_event() {
             match event {
-                MpvEvent::Loaded => self.read_chapters(&mpv),
+                MpvEvent::Loaded => {
+                    self.read_chapters(&mpv);
+                    self.loaded = true;
+                    if let Some(base) = self.client.as_ref().map(|c| c.base.clone()) {
+                        self.apply_answer(&base);
+                    }
+                }
                 MpvEvent::Finished => {
                     self.position = self.duration;
                     self.report_stop(cx);
@@ -1228,6 +1457,7 @@ impl Player {
                     let more = self.index + 1 < self.queue.len();
                     if more && (self.autoplay || !video) {
                         self.index += 1;
+                        self.retried = false;
                         self.load_current(0.0, cx);
                         if video {
                             self.unattended += 1;
@@ -1244,6 +1474,13 @@ impl Player {
                         self.clear_frame(cx);
                         cx.notify();
                     }
+                }
+                // The file as it is may be more than this computer can
+                // play: the server is asked for another form, once.
+                MpvEvent::Failed if !self.local && !self.retried && self.client.is_some() => {
+                    self.retried = true;
+                    let at = self.position;
+                    self.load_current(at, cx);
                 }
                 MpvEvent::Failed => {
                     self.error = Some(tr("Playback failed").into());
@@ -1326,7 +1563,7 @@ impl Player {
             self.last_report = Instant::now();
             if let (Some(track), Some(client)) = (self.current(), self.client.clone()) {
                 let id = track.item.id.clone();
-                let session = self.session.clone();
+                let session = self.session_now();
                 // Also saved locally each time, so a crash or power loss
                 // costs at most a few seconds of progress.
                 cx.background_spawn(async move {

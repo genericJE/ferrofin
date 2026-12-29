@@ -184,6 +184,7 @@ impl AppView {
             "Audio" => self.play(vec![target], 0, false, window, cx),
             _ if item.is_video() => {
                 let id = self.page(cx, Kind::Detail, &item.name, Some(target.clone()));
+                self.offer_choices(item, cx);
                 self.load_related(id, item, cx);
                 let item_id = target.id.clone();
                 self.load(
@@ -631,7 +632,8 @@ impl AppView {
                     let item = item.clone();
                     move |this, _, window, cx| this.open_media_info(&item, window, cx)
                 })),
-            );
+            )
+            .children(self.render_choices(&item, cx));
         div()
             .id("detail")
             .size_full()
