@@ -13,6 +13,7 @@ use gpui::{
     AnyElement, ClickEvent, Context, Div, KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit,
     SharedString, Stateful, Window, div, img, prelude::*, px, relative, rgb, rgba,
 };
+use jiff::{SignedDuration, Zoned};
 use std::time::{Duration, Instant};
 
 const SEEK_PAD: f32 = 16.;
@@ -257,6 +258,14 @@ impl AppView {
                                 .text_color(rgb(theme().muted))
                                 .child(format!("{} / {}", clock(position), clock(duration))),
                         )
+                        // Music is over soon enough.
+                        .children(ends_at(position, duration).filter(|_| video).map(|end| {
+                            div()
+                                .w(px(90.))
+                                .text_xs()
+                                .text_color(rgb(theme().muted))
+                                .child(end)
+                        }))
                         .child(
                             button("np-quieter", "−")
                                 .tip(tr("Quieter"))
@@ -500,6 +509,9 @@ impl AppView {
                                     clock(position),
                                     clock(duration)
                                 )))
+                                .children(ends_at(position, duration).map(|end| {
+                                    div().px_2().text_color(rgb(theme().muted)).child(end)
+                                }))
                                 .child(div().flex_1())
                                 .child(self.track_menu_button("sub", tr("Subtitles"), cx))
                                 .child(self.track_menu_button("audio", tr("Audio"), cx))
@@ -653,6 +665,17 @@ impl AppView {
             .child(list)
             .into_any_element()
     }
+}
+
+/// When what plays will be over if it goes on from here, as in "Ends at
+/// 21:45". Nothing while its length is not known.
+fn ends_at(position: f64, duration: f64) -> Option<String> {
+    if duration <= 0.0 {
+        return None;
+    }
+    let left = (duration - position).max(0.0);
+    let end = Zoned::now().saturating_add(SignedDuration::from_secs(left as i64));
+    Some(tr_with("Ends at {0}", &[&end.strftime("%H:%M")]))
 }
 
 pub(super) fn clock(seconds: f64) -> String {
