@@ -200,6 +200,11 @@ impl AppView {
                     this.sorts = synced::sorts();
                     let missing = store::setting(Synced::MissingEpisodes.key());
                     this.config.missing_episodes = missing.is_some();
+                    let autoplay = store::setting(Synced::AutoPlay.key());
+                    this.config.autoplay = autoplay.as_deref() != Some("0");
+                    let autoplay = this.config.autoplay;
+                    this.player
+                        .update(cx, |player, _| player.set_autoplay(autoplay));
                     cx.notify();
                 });
             }

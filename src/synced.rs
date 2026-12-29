@@ -22,12 +22,16 @@ pub enum Synced {
     /// Whether seasons also list the episodes there is no file for. Shared
     /// with Jellyfin's other apps; "1" for yes.
     MissingEpisodes,
+    /// Whether the next episode starts by itself. Shared with Jellyfin's
+    /// other apps; "1" for yes and "0" for no, and yes while not known.
+    AutoPlay,
 }
 
-const ALL: [Synced; 3] = [
+const ALL: [Synced; 4] = [
     Synced::AudioLanguage,
     Synced::LibrarySorts,
     Synced::MissingEpisodes,
+    Synced::AutoPlay,
 ];
 
 /// By the id of the library.
@@ -99,6 +103,7 @@ impl Synced {
             Synced::AudioLanguage => "audio_language",
             Synced::LibrarySorts => "library_sorts",
             Synced::MissingEpisodes => "missing_episodes",
+            Synced::AutoPlay => "autoplay",
         }
     }
 
@@ -115,14 +120,16 @@ impl Synced {
     /// The record on the server that has this setting among others.
     fn record(self, client: &Client) -> Result<Value> {
         match self {
-            Synced::AudioLanguage | Synced::MissingEpisodes => client.user_configuration(),
+            Synced::AudioLanguage | Synced::MissingEpisodes | Synced::AutoPlay => {
+                client.user_configuration()
+            }
             Synced::LibrarySorts => client.display_preferences(),
         }
     }
 
     fn save_record(self, client: &Client, record: Value) -> Result<()> {
         match self {
-            Synced::AudioLanguage | Synced::MissingEpisodes => {
+            Synced::AudioLanguage | Synced::MissingEpisodes | Synced::AutoPlay => {
                 client.save_user_configuration(record)
             }
             Synced::LibrarySorts => client.save_display_preferences(record),
@@ -135,6 +142,7 @@ impl Synced {
             Synced::AudioLanguage => &mut record["AudioLanguagePreference"],
             Synced::LibrarySorts => &mut record["CustomPrefs"][SORTS],
             Synced::MissingEpisodes => &mut record["DisplayMissingEpisodes"],
+            Synced::AutoPlay => &mut record["EnableNextEpisodeAutoPlay"],
         }
     }
 
@@ -143,6 +151,7 @@ impl Synced {
         let value = self.place(record);
         match self {
             Synced::MissingEpisodes => value.as_bool()?.then(|| "1".to_string()),
+            Synced::AutoPlay => Some(if value.as_bool()? { "1" } else { "0" }.to_string()),
             _ => value.as_str().map(String::from),
         }
     }
@@ -150,6 +159,7 @@ impl Synced {
     fn write(self, record: &mut Value, value: Option<&str>) {
         *self.place(record) = match self {
             Synced::MissingEpisodes => value.is_some().into(),
+            Synced::AutoPlay => (value != Some("0")).into(),
             _ => value.into(),
         };
     }
@@ -210,9 +220,9 @@ impl Synced {
                 None if seen.is_some() => None,
                 None => here_as_is(),
             },
-            Synced::MissingEpisodes if unsent => here_as_is(),
-            // The server always has an answer to this.
-            Synced::MissingEpisodes => on_server.map(String::from),
+            Synced::MissingEpisodes | Synced::AutoPlay if unsent => here_as_is(),
+            // The server always has an answer to these.
+            Synced::MissingEpisodes | Synced::AutoPlay => on_server.map(String::from),
             Synced::LibrarySorts => {
                 let (mut sorts, seen) = (parse(here), parse(seen));
                 for (library, sort) in parse(on_server) {
@@ -296,6 +306,15 @@ mod tests {
         // Switched on elsewhere, and off here since.
         assert_eq!(missing.agree(None, None, Some("1"), false).unwrap(), "1");
         assert_eq!(missing.agree(None, Some("1"), Some("1"), true), None);
+        // One that is on unless switched off.
+        let auto = Synced::AutoPlay;
+        let mut record = json!({ "EnableNextEpisodeAutoPlay": true });
+        assert_eq!(auto.read(&mut record).unwrap(), "1");
+        auto.write(&mut record, Some("0"));
+        assert_eq!(record["EnableNextEpisodeAutoPlay"], false);
+        assert_eq!(auto.read(&mut record).unwrap(), "0");
+        auto.write(&mut record, None);
+        assert_eq!(record["EnableNextEpisodeAutoPlay"], true);
     }
 
     #[test]

@@ -315,7 +315,7 @@ Read only work against the API, and the most visible gain.
 
 | Step | Work | Covers | Size |
 |---|---|---|---|
-| 2.1 | Keep the display awake while a video plays | E21 | S |
+| 2.1 | Done, except under Linux. Keep the display awake while a video plays | E21 | S |
 | 2.2 | Load the server's external subtitle files when streaming | E4 | S |
 | 2.3 | Version picker on the item page and in the player; audio and subtitle pickers before playing | D6, E3 | M |
 | 2.4 | Subtitle language and mode, default audio track, remembered per show, stored on the server; the local audio language setting moves over | E5 | M |
@@ -325,8 +325,8 @@ Read only work against the API, and the most visible gain.
 | 2.8 | Subtitle and audio offset, subtitle position, second subtitle track | E7 | S |
 | 2.9 | Chapter marks, chapter list, chapter keys | E8 | S |
 | 2.10 | Trickplay previews on the seek bar; chapter pictures as fallback | E9 | M |
-| 2.11 | Media segments: Skip button, and auto skip per kind | E10 | M |
-| 2.12 | Next episode card, auto play setting, "still watching?" | E11 | M |
+| 2.11 | Done. Media segments: Skip button, and auto skip per kind | E10 | M |
+| 2.12 | Done. Next episode card, auto play setting, "still watching?" | E11 | M |
 | 2.13 | Keys and mouse of E16, with skip lengths as settings | E16 | S |
 | 2.14 | Aspect modes, zoom, deinterlacing | E13 | S |
 | 2.15 | Playback info overlay | E14 | S |

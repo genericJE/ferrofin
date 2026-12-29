@@ -1,4 +1,4 @@
-use crate::api::{self, Language, Quality};
+use crate::api::{self, Language, Quality, SegmentKind};
 use crate::store::{self, Session};
 use crate::synced::Synced;
 use serde::{Deserialize, Serialize};
@@ -33,6 +33,11 @@ pub struct Config {
     pub launch_paused: bool,
     /// Seasons also list the episodes there is no file for.
     pub missing_episodes: bool,
+    /// After an episode the next one starts by itself.
+    pub autoplay: bool,
+    /// What to do at each kind of stretch that can be skipped, in the order
+    /// of `SegmentKind::ALL`.
+    pub skips: [SkipMode; 5],
 }
 
 /// The unit download speeds are shown in.
@@ -147,6 +152,12 @@ impl Config {
             },
             launch_paused: store::setting("launch_paused").is_some(),
             missing_episodes: store::setting(Synced::MissingEpisodes.key()).is_some(),
+            autoplay: store::setting(Synced::AutoPlay.key()).as_deref() != Some("0"),
+            skips: SegmentKind::ALL.map(|kind| {
+                let saved = store::setting(&skip_key(kind));
+                let known = |mode: &SkipMode| Some(mode.name()) == saved.as_deref();
+                SkipMode::ALL.into_iter().find(known).unwrap_or_default()
+            }),
         };
         if config.device_id.is_empty() {
             config.device_id = uuid::Uuid::new_v4().to_string();
@@ -188,6 +199,13 @@ impl Config {
             SpeedUnit::Bytes => "bytes",
         };
         store::set_setting("speed_unit", Some(unit));
+    }
+
+    pub fn save_skip(&self, kind: SegmentKind) {
+        let mode = self.skips[kind as usize];
+        // The usual one needs no saving.
+        let saved = (mode != SkipMode::default()).then(|| mode.name());
+        store::set_setting(&skip_key(kind), saved);
     }
 
     pub fn save_launch_paused(&self) {
@@ -269,4 +287,31 @@ fn migrate_json_files() {
         }
         let _ = std::fs::remove_file(&downloads_path);
     }
+}
+
+/// What to do when a video comes to its intro, its credits or the like.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum SkipMode {
+    /// Offer to skip it.
+    #[default]
+    Ask,
+    /// Skip it without asking.
+    Auto,
+    Off,
+}
+
+impl SkipMode {
+    const ALL: [Self; 3] = [Self::Ask, Self::Auto, Self::Off];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Auto => "auto",
+            Self::Off => "off",
+        }
+    }
+}
+
+fn skip_key(kind: SegmentKind) -> String {
+    format!("skip_{}", kind.name().to_lowercase())
 }

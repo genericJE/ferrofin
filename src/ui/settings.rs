@@ -2,8 +2,8 @@
 
 use super::widgets::{button, toggle};
 use super::{AppView, Kind};
-use crate::api::{self, Quality};
-use crate::config::{self, SpeedUnit, SubtitleStyle};
+use crate::api::{self, Quality, SegmentKind};
+use crate::config::{self, SkipMode, SpeedUnit, SubtitleStyle};
 use crate::images;
 use crate::library;
 use crate::preview::{self, Preview};
@@ -20,6 +20,32 @@ use std::sync::LazyLock;
 
 /// Choices for the preferred audio language: the file's own default, then
 /// every known language in alphabetical order.
+/// The choices for one kind of stretch that can be skipped.
+const fn skip_choices(kind: SegmentKind) -> [(&'static str, (SegmentKind, SkipMode)); 3] {
+    [
+        ("Offer to skip", (kind, SkipMode::Ask)),
+        ("Skip", (kind, SkipMode::Auto)),
+        ("Do nothing", (kind, SkipMode::Off)),
+    ]
+}
+
+type SkipChoices = [(&'static str, (SegmentKind, SkipMode)); 3];
+/// A row of the settings for each, in the order of `SegmentKind::ALL`.
+static SKIP_ROWS: [(&str, SkipChoices); 5] = [
+    ("Intro", skip_choices(SegmentKind::Intro)),
+    ("Credits", skip_choices(SegmentKind::Outro)),
+    ("Recap", skip_choices(SegmentKind::Recap)),
+    ("Preview", skip_choices(SegmentKind::Preview)),
+    ("Commercials", skip_choices(SegmentKind::Commercial)),
+];
+const SKIP_IDS: [&str; 5] = [
+    "skip-intro",
+    "skip-outro",
+    "skip-recap",
+    "skip-preview",
+    "skip-ads",
+];
+
 static AUDIO_LANGUAGES: LazyLock<Vec<(&'static str, Option<&'static str>)>> = LazyLock::new(|| {
     let mut languages: Vec<_> = api::LANGUAGES
         .iter()
@@ -149,6 +175,23 @@ impl AppView {
             .update(cx, |player, _| player.set_audio_language(language));
         self.downloads
             .update(cx, |downloads, _| downloads.set_audio_language(language));
+        cx.notify();
+    }
+
+    fn set_autoplay(&mut self, autoplay: bool, cx: &mut Context<Self>) {
+        self.config.autoplay = autoplay;
+        self.player
+            .update(cx, |player, _| player.set_autoplay(autoplay));
+        synced::change(Synced::AutoPlay, Some(if autoplay { "1" } else { "0" }));
+        self.send_settings(cx);
+        cx.notify();
+    }
+
+    fn set_skip(&mut self, (kind, mode): (SegmentKind, SkipMode), cx: &mut Context<Self>) {
+        self.config.skips[kind as usize] = mode;
+        self.config.save_skip(kind);
+        let skips = self.config.skips;
+        self.player.update(cx, |player, _| player.set_skips(skips));
         cx.notify();
     }
 
@@ -405,6 +448,13 @@ impl AppView {
                     )),
                 ))
             });
+        // What to do at the stretches of a video that can be skipped.
+        let mut skipping = section("Intros and credits");
+        for (index, (label, choices)) in SKIP_ROWS.iter().enumerate() {
+            let current = (SegmentKind::ALL[index], self.config.skips[index]);
+            let choice = self.dropdown(SKIP_IDS[index], choices, current, Self::set_skip, 190., cx);
+            skipping = skipping.child(row(label, String::new()).child(choice));
+        }
         let audio_languages = self.dropdown(
             "audio-language",
             &AUDIO_LANGUAGES,
@@ -512,8 +562,17 @@ impl AppView {
                                         cx.notify();
                                     },
                                 ))),
-                        ),
+                        )
+                            .child(row("Auto-play next episode", String::new()).child(
+                                toggle("autoplay", self.config.autoplay).on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        let autoplay = !this.config.autoplay;
+                                        this.set_autoplay(autoplay, cx)
+                                    },
+                                )),
+                            )),
                     )
+                    .child(skipping)
                     .child(subtitles)
                     .child(
                         section("Shows").child(

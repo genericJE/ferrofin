@@ -14,6 +14,7 @@
 
 mod api;
 mod assets;
+mod awake;
 mod config;
 mod downloads;
 mod filter;

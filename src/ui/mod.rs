@@ -302,6 +302,8 @@ impl AppView {
         player.update(cx, |player, _| {
             player.set_audio_language(audio_language);
             player.set_subtitle_style(&config.subtitle_style);
+            player.set_skips(config.skips);
+            player.set_autoplay(config.autoplay);
         });
         // The system's fonts, for the subtitle font setting. Built once
         // and kept for the life of the app, as the dropdown wants.

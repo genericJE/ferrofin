@@ -3,7 +3,9 @@
 //! UI paints as ordinary gpui images. Where `gpu_video` is set, mpv draws
 //! them itself instead, into a view that the UI puts beneath its controls.
 
-use crate::api::{self, Client, Item, Language, PlaySession};
+use crate::api::{self, Client, Item, Language, PlaySession, Segment, SegmentKind};
+use crate::awake::Awake;
+use crate::config::SkipMode;
 use crate::config::SubtitleStyle;
 use crate::downloads::Downloads;
 #[cfg(gpu_video)]
@@ -246,6 +248,12 @@ pub enum PlayerEvent {
 
 impl EventEmitter<PlayerEvent> for Player {}
 
+/// How long before its end a video says what comes next.
+const NEXT_UP_BEFORE: f64 = 30.0;
+/// After so many videos that started by themselves, the next one waits to
+/// hear that someone is still watching.
+const STILL_WATCHING_AFTER: usize = 3;
+
 /// How long playback must stand still before that is shown. Shorter
 /// waits, as after most seeks, are over before one could read it.
 const BUFFERING_AFTER: Duration = Duration::from_millis(700);
@@ -261,6 +269,21 @@ pub struct Player {
     starts: usize,
     /// The minute of the clock at the last look, to notice when it turns.
     minute: u64,
+    /// Keeps the display on while a video plays.
+    awake: Option<Awake>,
+    /// The intro, the credits and the like of the current track, where the
+    /// server knows them, and which of them were skipped without asking.
+    segments: Vec<Segment>,
+    skipped: Vec<bool>,
+    /// What to do at each kind of them, in the order of `SegmentKind::ALL`.
+    skips: [SkipMode; 5],
+    /// After a video the next one starts by itself.
+    autoplay: bool,
+    /// How many videos have started by themselves since anyone touched
+    /// anything.
+    unattended: usize,
+    /// Playback waits to hear whether anyone is still watching.
+    pub asking: bool,
     /// The current track is playing from its downloaded file.
     pub local: bool,
     pub error: Option<String>,
@@ -351,6 +374,13 @@ impl Player {
             session: None,
             starts: 0,
             minute: 0,
+            awake: None,
+            segments: Vec::new(),
+            skipped: Vec::new(),
+            skips: [SkipMode::default(); 5],
+            autoplay: true,
+            unattended: 0,
+            asking: false,
             local: false,
             unavailable: error.clone(),
             error,
@@ -466,10 +496,99 @@ impl Player {
         self.current().is_some_and(|t| t.item.is_video())
     }
 
+    pub fn set_skips(&mut self, skips: [SkipMode; 5]) {
+        self.skips = skips;
+    }
+
+    pub fn set_autoplay(&mut self, autoplay: bool) {
+        self.autoplay = autoplay;
+    }
+
+    pub fn autoplay(&self) -> bool {
+        self.autoplay
+    }
+
+    /// Someone used the mouse or the keys, so someone is there.
+    pub fn attended(&mut self) {
+        self.unattended = 0;
+    }
+
+    /// The answer to whether anyone is still watching was yes.
+    pub fn keep_watching(&mut self, cx: &mut Context<Self>) {
+        self.asking = false;
+        self.unattended = 0;
+        if self.paused {
+            self.toggle_pause(cx);
+        }
+        cx.notify();
+    }
+
+    /// The stretch that playback is in which can be skipped, with what to
+    /// do about it. Not in its last second, when skipping gains nothing.
+    pub fn segment(&self) -> Option<(usize, &Segment, SkipMode)> {
+        let within = |s: &&Segment| self.position >= s.start && self.position < s.end - 1.0;
+        let (index, segment) = self.segments.iter().enumerate().find(|(_, s)| within(s))?;
+        Some((index, segment, self.skips[segment.kind as usize]))
+    }
+
+    /// Jumps to the end of the stretch that playback is in.
+    pub fn skip_segment(&mut self, cx: &mut Context<Self>) {
+        if let Some(end) = self.segment().map(|(_, segment, _)| segment.end) {
+            self.seek_to(end, cx);
+        }
+    }
+
+    /// The video that comes next, once the current one is in its credits or
+    /// its last half minute, and how many seconds are left until then.
+    pub fn up_next(&self) -> Option<(&Item, f64)> {
+        if !self.is_video() || self.asking {
+            return None;
+        }
+        let next = &self.queue.get(self.index + 1)?.item;
+        let left = self.duration - self.position;
+        let credits = self
+            .segment()
+            .is_some_and(|(_, s, _)| s.kind == SegmentKind::Outro);
+        let ending = self.duration > 2.0 * NEXT_UP_BEFORE && left <= NEXT_UP_BEFORE;
+        (credits || ending).then_some((next, left.max(0.0)))
+    }
+
+    /// Asks the server for the stretches of the current track that can be
+    /// skipped. Playback does not wait for the answer.
+    fn fetch_segments(&mut self, item: &Item, cx: &mut Context<Self>) {
+        self.segments.clear();
+        self.skipped.clear();
+        let Some(client) = self.client.clone().filter(|_| item.is_video()) else {
+            return;
+        };
+        if api::is_offline() {
+            return;
+        }
+        let (id, starts) = (item.id.clone(), self.starts);
+        let work = cx.background_spawn(async move { client.segments(&id) });
+        cx.spawn(async move |this, cx| {
+            // A server that knows none, or does not know the question.
+            let Ok(segments) = work.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.starts == starts && this.active {
+                    this.skipped = vec![false; segments.len()];
+                    this.segments = segments;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn play(&mut self, queue: Vec<Track>, index: usize, start: f64, cx: &mut Context<Self>) {
         if queue.is_empty() {
             return;
         }
+        // Whoever started this is there.
+        self.unattended = 0;
+        self.asking = false;
         self.report_stop(cx);
         self.queue = queue;
         self.index = index.min(self.queue.len() - 1);
@@ -542,6 +661,7 @@ impl Player {
         self.session = None;
         self.starts += 1;
         self.report_start(&track.item.id, start, cx);
+        self.fetch_segments(&track.item, cx);
         cx.notify();
     }
 
@@ -621,6 +741,8 @@ impl Player {
             mpv.command(&["stop"]);
         }
         self.active = false;
+        self.asking = false;
+        self.awake = None;
         self.clear_frame(cx);
         cx.notify();
     }
@@ -836,9 +958,22 @@ impl Player {
                 MpvEvent::Finished => {
                     self.position = self.duration;
                     self.report_stop(cx);
-                    if self.index + 1 < self.queue.len() {
+                    // Music always goes on. A video does if that is wanted.
+                    let video = self.is_video();
+                    let more = self.index + 1 < self.queue.len();
+                    if more && (self.autoplay || !video) {
                         self.index += 1;
                         self.load_current(0.0, cx);
+                        if video {
+                            self.unattended += 1;
+                        }
+                        // Several in a row with nobody stirring: it waits
+                        // to hear that someone is there.
+                        if video && self.unattended >= STILL_WATCHING_AFTER {
+                            self.asking = true;
+                            self.paused = true;
+                            mpv.set("pause", "yes");
+                        }
                     } else {
                         self.active = false;
                         self.clear_frame(cx);
@@ -856,6 +991,7 @@ impl Player {
         if !self.active {
             self.buffering = false;
             self.waiting_since = None;
+            self.awake = None;
             // Nothing plays: no reason to sit on the memory for it.
             #[cfg(gpu_video)]
             if std::mem::take(&mut self.holds_textures) {
@@ -884,6 +1020,22 @@ impl Player {
         self.position = position;
         self.duration = duration;
         self.paused = paused;
+
+        // The display may go dark when nothing moves on it.
+        let watching = !paused && self.is_video();
+        if watching != self.awake.is_some() {
+            self.awake = if watching { Awake::hold() } else { None };
+        }
+        // Each stretch is skipped once without asking: whoever goes back
+        // into it wants to see it.
+        if let Some((index, segment, SkipMode::Auto)) = self.segment()
+            && !paused
+            && !self.skipped[index]
+        {
+            let end = segment.end;
+            self.skipped[index] = true;
+            self.seek_to(end, cx);
+        }
 
         let waiting = !paused && mpv.get_flag("core-idle").unwrap_or(false);
         if !waiting {

@@ -318,6 +318,66 @@ impl Default for Query {
     }
 }
 
+/// What a stretch of a video is, for those one may want to skip.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SegmentKind {
+    Intro,
+    /// The credits at the end.
+    Outro,
+    Recap,
+    Preview,
+    Commercial,
+}
+
+impl SegmentKind {
+    pub const ALL: [Self; 5] = [
+        Self::Intro,
+        Self::Outro,
+        Self::Recap,
+        Self::Preview,
+        Self::Commercial,
+    ];
+
+    /// What the server calls it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Intro => "Intro",
+            Self::Outro => "Outro",
+            Self::Recap => "Recap",
+            Self::Preview => "Preview",
+            Self::Commercial => "Commercial",
+        }
+    }
+}
+
+/// A stretch of a video, in seconds from its start.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Segment {
+    pub kind: SegmentKind,
+    pub start: f64,
+    pub end: f64,
+}
+
+/// The stretches the server tells of, in the order they come in. Kinds
+/// that are not known here, and ones that end before they begin, are left
+/// out.
+fn segments_from(answer: &Value) -> Vec<Segment> {
+    let listed = answer["Items"].as_array().cloned().unwrap_or_default();
+    let segment = |listed: &Value| {
+        let kind = listed["Type"].as_str()?;
+        let kind = SegmentKind::ALL.into_iter().find(|k| k.name() == kind)?;
+        let seconds = |ticks: &Value| Some(ticks.as_i64()? as f64 / TICKS_PER_SECOND);
+        let (start, end) = (
+            seconds(&listed["StartTicks"])?,
+            seconds(&listed["EndTicks"])?,
+        );
+        (end > start).then_some(Segment { kind, start, end })
+    };
+    let mut segments: Vec<Segment> = listed.iter().filter_map(segment).collect();
+    segments.sort_by(|a, b| a.start.total_cmp(&b.start));
+    segments
+}
+
 /// What items can have in common that there are lists of.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Shared {
@@ -939,6 +999,13 @@ impl Client {
         self.get("/Items/Filters", &parameters)
     }
 
+    /// The intro, the credits and the like of a video, where the server
+    /// knows them. Servers before 10.10 know none.
+    pub fn segments(&self, item_id: &str) -> Result<Vec<Segment>> {
+        let answer: Value = self.get(&format!("/MediaSegments/{item_id}"), &[])?;
+        Ok(segments_from(&answer))
+    }
+
     /// Every genre, studio or tag that items of these types have, by name.
     /// A tag is its own id.
     pub fn shared(&self, kind: Shared, types: &str) -> Result<Vec<Named>> {
@@ -1460,6 +1527,24 @@ mod tests {
         assert_eq!(full.details.people[0].kind, "Actor");
         let saved = serde_json::to_string(&full).unwrap();
         assert_eq!(serde_json::from_str::<FullItem>(&saved).unwrap(), full);
+    }
+
+    #[test]
+    fn segments_come_in_order_and_whole() {
+        let answer = json!({ "Items": [
+            { "Type": "Outro", "StartTicks": 1_000_000_000, "EndTicks": 1_200_000_000 },
+            { "Type": "Intro", "StartTicks": 50_000_000, "EndTicks": 150_000_000 },
+            { "Type": "Unheard of", "StartTicks": 0, "EndTicks": 10_000_000 },
+            { "Type": "Recap", "StartTicks": 30_000_000, "EndTicks": 30_000_000 },
+        ]});
+        let segments = segments_from(&answer);
+        assert_eq!(segments.len(), 2);
+        assert_eq!(
+            (segments[0].kind, segments[0].start, segments[0].end),
+            (SegmentKind::Intro, 5.0, 15.0)
+        );
+        assert_eq!(segments[1].kind, SegmentKind::Outro);
+        assert!(segments_from(&json!({})).is_empty());
     }
 
     #[test]

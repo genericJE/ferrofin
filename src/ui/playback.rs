@@ -1,10 +1,11 @@
 //! Starting playback, the video player with its controls, and the bar for what
 //! is playing.
 
-use super::widgets::{button, icon_button, poster, symbol_button};
+use super::widgets::{button, icon_button, poster, primary, symbol_button};
 use super::{AppView, MENU_REOPEN_GUARD};
-use crate::api::Item;
+use crate::api::{Item, SegmentKind};
 use crate::assets;
+use crate::config::SkipMode;
 use crate::player::{Player, Track};
 use crate::text::{tr, tr_with};
 use crate::theme::theme;
@@ -17,6 +18,9 @@ use jiff::{SignedDuration, Zoned};
 use std::time::{Duration, Instant};
 
 const SEEK_PAD: f32 = 16.;
+/// How far above the window's lower edge what the video offers stands,
+/// clear of the controls.
+const OFFER_BOTTOM: f32 = 120.;
 /// Distance of the track menu from the window's bottom edge, clearing
 /// the video controls.
 const TRACK_MENU_BOTTOM: f32 = 84.;
@@ -71,6 +75,7 @@ impl AppView {
     pub(super) fn show_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_video = true;
         self.controls_until = Instant::now() + Duration::from_secs(3);
+        self.player.update(cx, |player, _| player.attended());
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -114,6 +119,7 @@ impl AppView {
 
     fn video_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.controls_until = Instant::now() + Duration::from_secs(3);
+        self.player.update(cx, |player, _| player.attended());
         let player = self.player.clone();
         match event.keystroke.key.as_str() {
             "space" => player.update(cx, |p, cx| p.toggle_pause(cx)),
@@ -338,6 +344,27 @@ impl AppView {
                 }
             })
             .unwrap_or_default();
+        // What the video offers by itself, over its lower right corner.
+        let asking = player.asking;
+        let autoplay = player.autoplay();
+        let next = player.up_next().map(|(item, left)| {
+            let name = match (item.parent_index_number, item.index_number) {
+                (Some(season), Some(number)) if item.kind == "Episode" => {
+                    tr_with("S{0}:E{1} · {2}", &[&season, &number, &item.name])
+                }
+                _ => item.name.clone(),
+            };
+            (name, left)
+        });
+        let skippable = player.segment().and_then(|(_, segment, mode)| {
+            (mode == SkipMode::Ask).then_some(match segment.kind {
+                SegmentKind::Intro => tr("Skip intro"),
+                SegmentKind::Outro => tr("Skip credits"),
+                SegmentKind::Recap => tr("Skip recap"),
+                SegmentKind::Preview => tr("Skip preview"),
+                SegmentKind::Commercial => tr("Skip commercial"),
+            })
+        });
         let now = Instant::now();
         // An open track menu keeps the controls on screen.
         let controls = paused || now < self.controls_until || self.track_menu.is_some();
@@ -364,6 +391,7 @@ impl AppView {
             .on_key_down(cx.listener(Self::video_key))
             .on_mouse_move(cx.listener(|this, _, _, cx| {
                 this.controls_until = Instant::now() + Duration::from_secs(3);
+                this.player.update(cx, |player, _| player.attended());
                 cx.notify();
             }))
             .size_full()
@@ -385,6 +413,7 @@ impl AppView {
                     .occlude()
                     .on_mouse_move(cx.listener(|this, _, _, cx| {
                         this.controls_until = Instant::now() + Duration::from_secs(3);
+                        this.player.update(cx, |player, _| player.attended());
                         cx.notify();
                     })),
             ),
@@ -430,6 +459,85 @@ impl AppView {
                     .rounded_md()
                     .bg(rgba(0x000000b0))
                     .child(osd),
+            );
+        }
+        let offer = || {
+            div()
+                .absolute()
+                .right_6()
+                .bottom(px(OFFER_BOTTOM))
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        };
+        let panel = || div().p_3().rounded_md().bg(rgba(0x000000c8));
+        if asking {
+            root = root.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(rgba(0x00000080))
+                    .occlude()
+                    .child(
+                        panel()
+                            .p_5()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap_4()
+                            .child(div().text_lg().child(tr("Are you still watching?")))
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .child(primary("still-watching", tr("Keep watching")).on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.player.update(cx, |p, cx| p.keep_watching(cx))
+                                        }),
+                                    ))
+                                    .child(button("stop-watching", tr("Stop")).on_click(
+                                        cx.listener(|this, _, window, cx| {
+                                            this.close_video(window, cx)
+                                        }),
+                                    )),
+                            ),
+                    ),
+            );
+        } else if let Some((name, left)) = next {
+            // Without it starting by itself, there is no time to count.
+            let when = if autoplay {
+                tr_with("Next up in {0} s", &[&(left.ceil() as u64)])
+            } else {
+                tr("Next up").to_string()
+            };
+            root =
+                root.child(
+                    offer().child(
+                        panel()
+                            .w(px(300.))
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(div().text_sm().text_color(rgb(theme().muted)).child(when))
+                            .child(div().truncate().child(name))
+                            .child(div().flex().child(
+                                primary("play-next", tr("Play now")).on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.player.update(cx, |player, cx| player.skip(1, cx))
+                                    },
+                                )),
+                            )),
+                    ),
+                );
+        } else if let Some(skip) = skippable {
+            root = root.child(
+                offer().child(button("skip-segment", skip).bg(rgba(0x000000c8)).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.player.update(cx, |player, cx| player.skip_segment(cx))
+                    }),
+                )),
             );
         }
         if controls {
