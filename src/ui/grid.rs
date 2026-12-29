@@ -72,6 +72,28 @@ struct Narrowing {
     by_server: bool,
 }
 
+/// One of the filters that are set, to take it back.
+#[derive(Clone)]
+enum Lift {
+    Watched,
+    Rating,
+    Decade(i32),
+    Genre(String),
+    Downloaded,
+}
+
+impl Lift {
+    fn from(self, filter: &mut Filter) {
+        match self {
+            Self::Watched => filter.watched = None,
+            Self::Rating => filter.rating = None,
+            Self::Decade(start) => filter.decades.retain(|decade| *decade != start),
+            Self::Genre(name) => filter.genres.retain(|genre| *genre != name),
+            Self::Downloaded => filter.downloaded = false,
+        }
+    }
+}
+
 /// One filter in the menu: its name, what is chosen, and the choices.
 struct FilterList {
     title: &'static str,
@@ -318,22 +340,54 @@ impl AppView {
         })
     }
 
-    /// What the grid on screen is narrowed down to, in words, for its title.
-    pub(super) fn narrowed_to(&self) -> Vec<String> {
+    /// What the grid on screen is narrowed down to, for its title: a label
+    /// for each filter that is set. A click on one lifts that filter.
+    pub(super) fn render_narrowed(&self, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
         let Some(Narrowing { filter, .. }) = self.narrowing() else {
             return Vec::new();
         };
         let watched = filter.watched.and_then(|watched| {
             let named = WATCHED.iter().find(|(_, state)| *state == watched);
-            named.map(|(name, _)| tr(name).to_string())
+            named.map(|(name, _)| (tr(name).to_string(), Lift::Watched))
         });
-        let mut words: Vec<String> = watched.into_iter().collect();
-        words.extend(filter.rating.map(|least| format!("★ {least}+")));
+        let mut set: Vec<(String, Lift)> = watched.into_iter().collect();
+        set.extend(
+            filter
+                .rating
+                .map(|least| (format!("★ {least}+"), Lift::Rating)),
+        );
         let decades = filter.decades.iter();
-        words.extend(decades.map(|start| tr_with("{0}s", &[start])));
-        words.extend(filter.genres);
-        words.extend(filter.downloaded.then(|| tr("Downloaded").to_string()));
-        words
+        set.extend(decades.map(|start| (tr_with("{0}s", &[start]), Lift::Decade(*start))));
+        let genres = filter.genres.into_iter();
+        set.extend(genres.map(|genre| (genre.clone(), Lift::Genre(genre))));
+        if filter.downloaded {
+            set.push((tr("Downloaded").to_string(), Lift::Downloaded));
+        }
+        let labels = set.into_iter().enumerate();
+        labels
+            .map(|(index, (word, lift))| {
+                div()
+                    .id(("narrowed", index))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .bg(rgb(theme().raised))
+                    .text_sm()
+                    .cursor_pointer()
+                    .hover(|label| label.bg(rgb(theme().hover)))
+                    .tip(tr("Remove this filter"))
+                    .child(word)
+                    .child(div().text_xs().text_color(rgb(theme().muted)).child("✕"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let lift = lift.clone();
+                        this.change_filter(|filter| lift.from(filter), cx)
+                    }))
+            })
+            .collect()
     }
 
     /// The library of films or shows on screen, which can be filtered and
