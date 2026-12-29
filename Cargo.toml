@@ -1,6 +1,6 @@
 [package]
 name = "ferrofin"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 description = "A desktop client for Jellyfin"
 license = "GPL-3.0-or-later"
