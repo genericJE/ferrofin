@@ -7,7 +7,7 @@ use super::widgets::{
     Shape, action_button, art_width, card_with, episode_label, icon_button, lead_cell, list_row,
     play_art, poster, row_art, runtime_cell, watched_badge, watched_tip,
 };
-use super::{AppView, CARD_GAP, CARD_W, Content, Kind, Page, PageData};
+use super::{AppView, CARD_GAP, CARD_W, Content, EPISODE_ART, Kind, Page, PageData};
 use crate::api::{Client, Details, Item, Named, Query, Unreachable, WebLink};
 use crate::assets;
 use crate::downloads::State;
@@ -145,7 +145,13 @@ impl AppView {
                         let episodes = library::episodes(&client, &series_id, Some(&target.id))?;
                         Ok(episodes.map(|episodes| {
                             let (item, details) = in_full(&client, &target.id);
-                            (item, Content::about(details, episodes))
+                            // The page does without them if need be.
+                            let missing = client.missing_episodes(&series_id, &target.id);
+                            let content = Content {
+                                missing: missing.unwrap_or_default(),
+                                ..Content::about(details, episodes)
+                            };
+                            (item, content)
                         }))
                     },
                 );
@@ -837,7 +843,20 @@ impl AppView {
         }
 
         let mut list = div().flex().flex_col();
+        // Episodes without a file stand where their numbers put them.
+        let missing = self.pages.last().map(|page| page.content.missing.clone());
+        let missing = missing.unwrap_or_default();
+        let today = Zoned::now().strftime("%Y-%m-%d").to_string();
+        let places: Vec<usize> = missing.iter().map(|m| place_among(m, &items)).collect();
+        let absent_before = |index: usize| -> Vec<Div> {
+            let here = missing.iter().zip(&places);
+            let here = here.filter(|(_, place)| **place == index);
+            here.map(|(episode, _)| missing_row(episode, &today))
+                .collect()
+        };
+        let season_number = item.index_number.filter(|_| is_season);
         for (index, child) in items.iter().enumerate() {
+            list = list.children(absent_before(index));
             let queue = items.clone();
             let resume = child.resume_secs() > 10.0;
             let played = child.played();
@@ -877,58 +896,124 @@ impl AppView {
             } else {
                 (row.on_click(play), None)
             };
-            list = list.child(
-                row.child(lead_cell(
-                    child
-                        .index_number
-                        .map(|n| n.to_string())
-                        .unwrap_or_default(),
-                ))
-                .children(art)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .truncate()
-                        .child(child.name.clone()),
-                )
-                // The columns right of the name have fixed widths, so the
-                // runtime stays put when the watched mark or the download
-                // button's label changes.
-                .child(
-                    div()
-                        .id(SharedString::from(format!("played-{}", child.id)))
-                        .w(px(44.))
-                        .flex_none()
-                        .flex()
-                        .justify_end()
-                        .text_color(rgb(if state == "○" {
-                            theme().faint_hover
+            list =
+                list.child(
+                    row.child(lead_cell(
+                        // A special that is listed where it aired.
+                        if child.parent_index_number == Some(0)
+                            && season_number.is_some_and(|n| n != 0)
+                        {
+                            tr("SP").to_string()
                         } else {
-                            theme().accent
-                        }))
-                        .child(state)
-                        // Clicking the mark toggles watched, without
-                        // also starting playback of the row.
-                        .when(can_toggle, |cell| {
-                            cell.tip(watched_tip(played))
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.set_played(&toggle_id, !played, cx)
-                                }))
-                        }),
-                )
-                .child(runtime_cell(child))
-                .child(self.download_status(child, cx))
-                .child(self.download_action(child, cx)),
-            );
+                            let number = child.index_number.map(|n| n.to_string());
+                            number.unwrap_or_default()
+                        },
+                    ))
+                    .children(art)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(div().truncate().child(child.name.clone()))
+                            .children(child.overview.clone().filter(|_| is_season).map(
+                                |overview| {
+                                    div()
+                                        .text_sm()
+                                        .text_color(rgb(theme().muted))
+                                        .line_clamp(2)
+                                        .child(overview)
+                                },
+                            )),
+                    )
+                    // The columns right of the name have fixed widths, so the
+                    // runtime stays put when the watched mark or the download
+                    // button's label changes.
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("played-{}", child.id)))
+                            .w(px(44.))
+                            .flex_none()
+                            .flex()
+                            .justify_end()
+                            .text_color(rgb(if state == "○" {
+                                theme().faint_hover
+                            } else {
+                                theme().accent
+                            }))
+                            .child(state)
+                            // Clicking the mark toggles watched, without
+                            // also starting playback of the row.
+                            .when(can_toggle, |cell| {
+                                cell.tip(watched_tip(played)).cursor_pointer().on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.set_played(&toggle_id, !played, cx)
+                                    }),
+                                )
+                            }),
+                    )
+                    .child(runtime_cell(child))
+                    .child(self.download_status(child, cx))
+                    .child(self.download_action(child, cx)),
+                );
         }
+        list = list.children(absent_before(items.len()));
         column
             .child(list)
             .children(self.render_related(cx))
             .into_any_element()
     }
+}
+
+/// Before which of `episodes` one without a file belongs, by its number.
+fn place_among(missing: &Item, episodes: &[Item]) -> usize {
+    let later = |episode: &Item| {
+        episode.parent_index_number == missing.parent_index_number
+            && episode.index_number > missing.index_number
+    };
+    episodes.iter().position(later).unwrap_or(episodes.len())
+}
+
+/// Why an episode has no file: it is yet to come out, as of `today`
+/// ("2026-12-29"), or it is not there.
+fn absence(episode: &Item, today: &str) -> String {
+    let day = episode.premiere_date.as_deref();
+    let upcoming = day
+        .and_then(|day| day.get(..10))
+        .is_some_and(|day| day > today);
+    match (upcoming, day.and_then(date)) {
+        (true, Some(day)) => tr_with("Airs on {0}", &[&day]),
+        (true, None) => tr("Upcoming").to_string(),
+        (false, _) => tr("Missing").to_string(),
+    }
+}
+
+/// The row of an episode there is no file for. Nothing can be done with it.
+fn missing_row(episode: &Item, today: &str) -> Div {
+    let number = episode.index_number.map(|number| number.to_string());
+    div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .px_3()
+        .py_2()
+        .text_color(rgb(theme().muted))
+        .child(lead_cell(number.unwrap_or_default()))
+        // As wide as a still, so that the names line up.
+        .child(div().w(px(EPISODE_ART.0)).flex_none())
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(div().truncate().child(episode.name.clone()))
+                .child(div().text_sm().child(absence(episode, today))),
+        )
 }
 
 /// An episode in short, as in "S2:E5".
@@ -1066,6 +1151,25 @@ mod tests {
         assert_eq!(next_up(&[special, seen.clone()]), Some(0));
         assert_eq!(next_up(&[seen.clone(), seen]), None);
         assert_eq!(next_up(&[]), None);
+    }
+
+    #[test]
+    fn episodes_without_a_file() {
+        let episode = |number, day: Option<&str>| Item {
+            parent_index_number: Some(2),
+            index_number: Some(number),
+            premiere_date: day.map(String::from),
+            ..Item::default()
+        };
+        let here = [episode(1, None), episode(2, None), episode(5, None)];
+        assert_eq!(place_among(&episode(3, None), &here), 2);
+        assert_eq!(place_among(&episode(6, None), &here), 3);
+        let today = "2026-12-29";
+        let aired = episode(3, Some("2026-12-29T00:00:00.0000000Z"));
+        assert_eq!(absence(&aired, today), "Missing");
+        let coming = episode(3, Some("2027-01-03T00:00:00.0000000Z"));
+        assert_eq!(absence(&coming, today), "Airs on 3 January 2027");
+        assert_eq!(absence(&episode(3, None), today), "Missing");
     }
 
     #[test]

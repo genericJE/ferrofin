@@ -31,6 +31,8 @@ pub struct Config {
     /// Start paused instead of going on with unfinished downloads.
     #[serde(skip)]
     pub launch_paused: bool,
+    /// Seasons also list the episodes there is no file for.
+    pub missing_episodes: bool,
 }
 
 /// The unit download speeds are shown in.
@@ -144,6 +146,7 @@ impl Config {
                 _ => SpeedUnit::Bits,
             },
             launch_paused: store::setting("launch_paused").is_some(),
+            missing_episodes: store::setting(Synced::MissingEpisodes.key()).is_some(),
         };
         if config.device_id.is_empty() {
             config.device_id = uuid::Uuid::new_v4().to_string();

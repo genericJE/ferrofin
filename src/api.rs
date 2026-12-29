@@ -91,9 +91,17 @@ pub struct Item {
     pub has_subtitles: bool,
     /// For what comes with a film or show: "Trailer", "DeletedScene", ...
     pub extra_type: Option<String>,
+    /// "Virtual" for an episode the server knows of but has no file for.
+    pub location_type: Option<String>,
 }
 
 impl Item {
+    /// Whether it is an episode without a file: one that is missing, or
+    /// has yet to come out.
+    pub fn is_missing(&self) -> bool {
+        self.location_type.as_deref() == Some("Virtual")
+    }
+
     pub fn is_video(&self) -> bool {
         matches!(
             self.kind.as_str(),
@@ -1006,14 +1014,32 @@ impl Client {
         Ok(self.items(&format!("/Shows/{series_id}/Seasons"), &[])?.0)
     }
 
+    /// The episodes there are files for.
     pub fn episodes(&self, series_id: &str, season_id: Option<&str>) -> Result<Vec<Item>> {
-        let mut query = vec![];
+        self.episodes_where(series_id, season_id, false)
+    }
+
+    /// The episodes of a season that are missing or have yet to come out.
+    /// The server only tells of them if the account's settings ask for it.
+    pub fn missing_episodes(&self, series_id: &str, season_id: &str) -> Result<Vec<Item>> {
+        self.episodes_where(series_id, Some(season_id), true)
+    }
+
+    fn episodes_where(
+        &self,
+        series_id: &str,
+        season_id: Option<&str>,
+        missing: bool,
+    ) -> Result<Vec<Item>> {
+        let mut query = vec![("isMissing", if missing { "true" } else { "false" })];
         if let Some(season_id) = season_id {
             query.push(("seasonId", season_id));
         }
-        Ok(self
-            .items(&format!("/Shows/{series_id}/Episodes"), &query)?
-            .0)
+        let path = format!("/Shows/{series_id}/Episodes");
+        let (mut episodes, _) = self.items(&path, &query)?;
+        // Should a server not know the question, its answer is all of them.
+        episodes.retain(|episode| episode.is_missing() == missing);
+        Ok(episodes)
     }
 
     pub fn album_tracks(&self, album_id: &str) -> Result<Vec<Item>> {

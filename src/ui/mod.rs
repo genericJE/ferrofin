@@ -99,6 +99,8 @@ struct Content {
     seasons: Vec<Item>,
     /// More about the item the page is for.
     details: Details,
+    /// The episodes of a season that the server has no file for.
+    missing: Vec<Item>,
 }
 
 impl Content {

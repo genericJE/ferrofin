@@ -516,6 +516,22 @@ impl AppView {
                     )
                     .child(subtitles)
                     .child(
+                        section("Shows").child(
+                            row("Missing and upcoming episodes", String::new()).child(
+                                toggle("missing-episodes", self.config.missing_episodes).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        let show = !this.config.missing_episodes;
+                                        this.config.missing_episodes = show;
+                                        let value = show.then_some("1");
+                                        synced::change(Synced::MissingEpisodes, value);
+                                        this.send_settings(cx);
+                                        cx.notify();
+                                    }),
+                                ),
+                            ),
+                        ),
+                    )
+                    .child(
                         section("Downloads")
                             .child(
                                 row("Save to", download_dir)

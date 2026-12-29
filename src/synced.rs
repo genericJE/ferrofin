@@ -19,9 +19,16 @@ pub enum Synced {
     /// How each library is sorted, in the form of `Sorts`. Jellyfin has no
     /// common place for this, so it is shared between copies of this app.
     LibrarySorts,
+    /// Whether seasons also list the episodes there is no file for. Shared
+    /// with Jellyfin's other apps; "1" for yes.
+    MissingEpisodes,
 }
 
-const ALL: [Synced; 2] = [Synced::AudioLanguage, Synced::LibrarySorts];
+const ALL: [Synced; 3] = [
+    Synced::AudioLanguage,
+    Synced::LibrarySorts,
+    Synced::MissingEpisodes,
+];
 
 /// By the id of the library.
 pub type Sorts = BTreeMap<String, Sort>;
@@ -91,6 +98,7 @@ impl Synced {
         match self {
             Synced::AudioLanguage => "audio_language",
             Synced::LibrarySorts => "library_sorts",
+            Synced::MissingEpisodes => "missing_episodes",
         }
     }
 
@@ -107,14 +115,16 @@ impl Synced {
     /// The record on the server that has this setting among others.
     fn record(self, client: &Client) -> Result<Value> {
         match self {
-            Synced::AudioLanguage => client.user_configuration(),
+            Synced::AudioLanguage | Synced::MissingEpisodes => client.user_configuration(),
             Synced::LibrarySorts => client.display_preferences(),
         }
     }
 
     fn save_record(self, client: &Client, record: Value) -> Result<()> {
         match self {
-            Synced::AudioLanguage => client.save_user_configuration(record),
+            Synced::AudioLanguage | Synced::MissingEpisodes => {
+                client.save_user_configuration(record)
+            }
             Synced::LibrarySorts => client.save_display_preferences(record),
         }
     }
@@ -124,14 +134,31 @@ impl Synced {
         match self {
             Synced::AudioLanguage => &mut record["AudioLanguagePreference"],
             Synced::LibrarySorts => &mut record["CustomPrefs"][SORTS],
+            Synced::MissingEpisodes => &mut record["DisplayMissingEpisodes"],
         }
+    }
+
+    /// Its value in the record, in the form it is saved in here.
+    fn read(self, record: &mut Value) -> Option<String> {
+        let value = self.place(record);
+        match self {
+            Synced::MissingEpisodes => value.as_bool()?.then(|| "1".to_string()),
+            _ => value.as_str().map(String::from),
+        }
+    }
+
+    fn write(self, record: &mut Value, value: Option<&str>) {
+        *self.place(record) = match self {
+            Synced::MissingEpisodes => value.is_some().into(),
+            _ => value.into(),
+        };
     }
 
     fn settle(self, client: &Client) -> Result<bool> {
         let mut record = self.record(client)?;
         // Saving one that is not whole would undo the account's settings.
         ensure!(record.is_object(), "the server did not send its settings");
-        let on_server = self.place(&mut record).as_str().map(String::from);
+        let on_server = self.read(&mut record);
         let on_server = on_server.filter(|value| !value.is_empty());
         let here = store::setting(self.key());
         let unsent = store::setting(&self.unsent()).is_some();
@@ -145,7 +172,7 @@ impl Synced {
         let send = unsent && settled != on_server;
         if send {
             // The record is saved whole, with all else as it was.
-            *self.place(&mut record) = settled.clone().into();
+            self.write(&mut record, settled.as_deref());
             self.save_record(client, record)?;
         }
 
@@ -183,6 +210,9 @@ impl Synced {
                 None if seen.is_some() => None,
                 None => here_as_is(),
             },
+            Synced::MissingEpisodes if unsent => here_as_is(),
+            // The server always has an answer to this.
+            Synced::MissingEpisodes => on_server.map(String::from),
             Synced::LibrarySorts => {
                 let (mut sorts, seen) = (parse(here), parse(seen));
                 for (library, sort) in parse(on_server) {
@@ -252,6 +282,20 @@ mod tests {
         assert_eq!(agree(true), both);
         assert_eq!(agree(false), there);
         assert_eq!(Synced::LibrarySorts.agree(None, None, None, false), None);
+    }
+
+    #[test]
+    fn a_switch_is_true_or_false_on_the_server() {
+        let missing = Synced::MissingEpisodes;
+        let mut record = json!({ "DisplayMissingEpisodes": true, "SubtitleMode": "Default" });
+        assert_eq!(missing.read(&mut record).unwrap(), "1");
+        missing.write(&mut record, None);
+        assert_eq!(record["DisplayMissingEpisodes"], false);
+        assert_eq!(record["SubtitleMode"], "Default");
+        assert_eq!(missing.read(&mut record), None);
+        // Switched on elsewhere, and off here since.
+        assert_eq!(missing.agree(None, None, Some("1"), false).unwrap(), "1");
+        assert_eq!(missing.agree(None, Some("1"), Some("1"), true), None);
     }
 
     #[test]

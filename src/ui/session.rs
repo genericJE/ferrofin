@@ -198,6 +198,8 @@ impl AppView {
                     this.config.audio_language = language;
                     this.apply_audio_language(cx);
                     this.sorts = synced::sorts();
+                    let missing = store::setting(Synced::MissingEpisodes.key());
+                    this.config.missing_episodes = missing.is_some();
                     cx.notify();
                 });
             }
