@@ -451,6 +451,13 @@ impl AppView {
                 SegmentKind::Commercial => tr("Skip commercial"),
             })
         });
+        let skipped = player.just_skipped().map(|kind| match kind {
+            SegmentKind::Intro => tr("Intro skipped"),
+            SegmentKind::Outro => tr("Credits skipped"),
+            SegmentKind::Recap => tr("Recap skipped"),
+            SegmentKind::Preview => tr("Preview skipped"),
+            SegmentKind::Commercial => tr("Commercial skipped"),
+        });
         let now = Instant::now();
         // An open track menu keeps the controls on screen.
         let controls = paused || now < self.controls_until || self.track_menu.is_some();
@@ -624,6 +631,21 @@ impl AppView {
                         this.player.update(cx, |player, cx| player.skip_segment(cx))
                     }),
                 )),
+            );
+        } else if let Some(skipped) = skipped {
+            // Where the button to skip it would have been, but only a word.
+            root = root.child(
+                div()
+                    .absolute()
+                    .right_6()
+                    .bottom(px(OFFER_BOTTOM))
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(rgba(0x00000070))
+                    .text_sm()
+                    .text_color(rgba(0xffffffb0))
+                    .child(skipped),
             );
         }
         if controls {

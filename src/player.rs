@@ -325,6 +325,8 @@ const ASPECTS: [(&str, &str, &str); 5] = [
     ("Fill the window", "-1", "1"),
 ];
 
+/// How long it says that something was skipped without asking.
+const SKIPPED_SHOWN: Duration = Duration::from_secs(5);
 /// How long before its end a video says what comes next.
 const NEXT_UP_BEFORE: f64 = 30.0;
 /// More chapters than this are not read: nobody could tell their marks
@@ -355,6 +357,8 @@ pub struct Player {
     /// server knows them, and which of them were skipped without asking.
     segments: Vec<Segment>,
     skipped: Vec<bool>,
+    /// The kind of the last one skipped so, and when, to say so for a while.
+    skipped_last: Option<(SegmentKind, Instant)>,
     /// The small pictures that show what is where in the current video.
     pub trickplay: Option<Trickplay>,
     /// What to do at each kind of them, in the order of `SegmentKind::ALL`.
@@ -484,6 +488,7 @@ impl Player {
             awake: None,
             segments: Vec::new(),
             skipped: Vec::new(),
+            skipped_last: None,
             trickplay: None,
             skips: [SkipMode::default(); 5],
             autoplay: true,
@@ -814,6 +819,12 @@ impl Player {
         Some((index, segment, self.skips[segment.kind as usize]))
     }
 
+    /// What was skipped without asking a moment ago, to say that it was.
+    pub fn just_skipped(&self) -> Option<SegmentKind> {
+        let (kind, at) = self.skipped_last?;
+        (at.elapsed() < SKIPPED_SHOWN).then_some(kind)
+    }
+
     /// Jumps to the end of the stretch that playback is in.
     pub fn skip_segment(&mut self, cx: &mut Context<Self>) {
         if let Some(end) = self.segment().map(|(_, segment, _)| segment.end) {
@@ -841,6 +852,7 @@ impl Player {
     fn fetch_segments(&mut self, item: &Item, cx: &mut Context<Self>) {
         self.segments.clear();
         self.skipped.clear();
+        self.skipped_last = None;
         self.trickplay = None;
         let Some(client) = self.client.clone().filter(|_| item.is_video()) else {
             return;
@@ -1549,8 +1561,9 @@ impl Player {
             && !paused
             && !self.skipped[index]
         {
-            let end = segment.end;
+            let (end, kind) = (segment.end, segment.kind);
             self.skipped[index] = true;
+            self.skipped_last = Some((kind, Instant::now()));
             self.seek_to(end, cx);
         }
 
