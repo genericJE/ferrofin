@@ -14,12 +14,13 @@ pub enum Watched {
     Yes,
 }
 
-/// What to list; `None` and `false` leave everything in.
+/// What to list; `None`, `false` and nothing chosen leave everything in.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Filter {
-    pub genre: Option<String>,
-    /// The first year of it, such as 1990.
-    pub decade: Option<i32>,
+    /// Any of these will do.
+    pub genres: Vec<String>,
+    /// The first year of each, such as 1990. Any of them will do.
+    pub decades: Vec<i32>,
     pub watched: Option<Watched>,
     /// The lowest community rating, out of ten.
     pub rating: Option<u8>,
@@ -34,11 +35,13 @@ impl Filter {
     /// Has the server leave out what this does. It cannot know what is
     /// downloaded.
     pub fn ask(&self, mut query: Query) -> Query {
-        if let Some(genre) = &self.genre {
-            query = query.with("Genres", genre);
+        if !self.genres.is_empty() {
+            // The server takes several as one of which is enough.
+            query = query.with("Genres", self.genres.join("|"));
         }
-        if let Some(start) = self.decade {
-            let years: Vec<String> = (start..start + 10).map(|year| year.to_string()).collect();
+        if !self.decades.is_empty() {
+            let years = self.decades.iter().flat_map(|start| *start..*start + 10);
+            let years: Vec<String> = years.map(|year| year.to_string()).collect();
             query = query.with("Years", years.join(","));
         }
         if let Some(rating) = self.rating {
@@ -59,12 +62,13 @@ impl Filter {
     /// episodes, is saved on this computer.
     pub fn matches(&self, item: &Item, downloaded: bool) -> bool {
         let started = item.resume_secs() > 0.0 || item.progress().is_some();
-        self.genre
-            .as_ref()
-            .is_none_or(|genre| item.genres.contains(genre))
-            && self
-                .decade
-                .is_none_or(|start| item.production_year.map(decade) == Some(start))
+        let genre =
+            self.genres.is_empty() || self.genres.iter().any(|genre| item.genres.contains(genre));
+        let from = item.production_year.map(decade);
+        let decade =
+            self.decades.is_empty() || from.is_some_and(|from| self.decades.contains(&from));
+        genre
+            && decade
             && self.watched.is_none_or(|watched| match watched {
                 Watched::Yes => item.played(),
                 Watched::No => !item.played(),
@@ -113,8 +117,8 @@ mod tests {
         let film = film(1999, &["Action", "Drama"], 7.5);
         assert!(Filter::default().matches(&film, false));
         let mut filter = Filter {
-            genre: Some("Drama".into()),
-            decade: Some(1990),
+            genres: vec!["Drama".into()],
+            decades: vec![1990],
             rating: Some(7),
             ..Filter::default()
         };
@@ -125,7 +129,7 @@ mod tests {
         filter.downloaded = true;
         assert!(!filter.matches(&film, false));
         assert!(filter.matches(&film, true));
-        filter.decade = Some(2000);
+        filter.decades = vec![2000];
         assert!(!filter.matches(&film, true));
         // Nothing is known about it, so it cannot be what was asked for.
         assert!(!filter.matches(&Item::default(), true));
@@ -134,8 +138,8 @@ mod tests {
     #[test]
     fn asking_the_server() {
         let filter = Filter {
-            genre: Some("Drama".into()),
-            decade: Some(1990),
+            genres: vec!["Drama".into()],
+            decades: vec![1990],
             watched: Some(Watched::No),
             rating: Some(7),
             downloaded: false,
@@ -152,6 +156,22 @@ mod tests {
         }
         let nothing = Filter::default().ask(Query::default());
         assert_eq!(nothing, Query::default());
+    }
+
+    #[test]
+    fn any_of_several_will_do() {
+        let filter = Filter {
+            genres: vec!["Drama".into(), "Comedy".into()],
+            decades: vec![1980, 2000],
+            ..Filter::default()
+        };
+        assert!(filter.matches(&film(1985, &["Comedy"], 5.0), false));
+        assert!(filter.matches(&film(2003, &["Action", "Drama"], 5.0), false));
+        assert!(!filter.matches(&film(1995, &["Drama"], 5.0), false));
+        assert!(!filter.matches(&film(1985, &["Action"], 5.0), false));
+        let key = filter.ask(Query::default()).key();
+        assert!(key.contains("Genres=Drama|Comedy"), "{key}");
+        assert!(key.contains("1989,2000"), "{key}");
     }
 
     #[test]

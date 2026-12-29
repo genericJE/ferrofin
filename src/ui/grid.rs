@@ -111,6 +111,46 @@ impl FilterList {
         list
     }
 
+    /// The same for a part of the filter of which several can be chosen.
+    /// Clicking a choice adds it, or takes it away again.
+    fn many<T: Clone + PartialEq + 'static>(
+        title: &'static str,
+        choices: impl Iterator<Item = (String, T)>,
+        chosen: &[T],
+        property: fn(&mut Filter) -> &mut Vec<T>,
+        cx: &mut Context<AppView>,
+    ) -> Self {
+        let (mut rows, mut labels, mut first) = (Vec::new(), Vec::new(), None);
+        for (label, value) in choices {
+            let on = chosen.contains(&value);
+            if on {
+                first.get_or_insert(rows.len());
+                labels.push(label.clone());
+            }
+            let row = menu_row(format!("filter-{title}-{label}"), label)
+                .when(on, |row| row.child(check_mark()))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let value = value.clone();
+                    this.change_filter(
+                        |filter| {
+                            let chosen = property(filter);
+                            match chosen.iter().position(|other| *other == value) {
+                                Some(place) => drop(chosen.remove(place)),
+                                None => chosen.push(value),
+                            }
+                        },
+                        cx,
+                    )
+                }));
+            rows.push(row);
+        }
+        Self {
+            title,
+            chosen: first.map(|first| (first, labels.join(", "))),
+            rows,
+        }
+    }
+
     /// Height of the list of choices when nothing limits it.
     fn height(&self) -> f32 {
         // The border is one pixel on each side.
@@ -287,14 +327,17 @@ impl AppView {
             let named = WATCHED.iter().find(|(_, state)| *state == watched);
             named.map(|(name, _)| tr(name).to_string())
         });
-        let words = [
-            watched,
-            filter.rating.map(|least| format!("★ {least}+")),
-            filter.decade.map(|start| tr_with("{0}s", &[&start])),
-            filter.genre,
-            filter.downloaded.then(|| tr("Downloaded").to_string()),
-        ];
-        words.into_iter().flatten().collect()
+        let mut words: Vec<String> = watched.into_iter().collect();
+        words.extend(filter.rating.map(|least| format!("★ {least}+")));
+        // Either of several: one label says so.
+        let either = |words: Vec<String>| (!words.is_empty()).then(|| words.join(tr(" or ")));
+        let decades = filter.decades.iter();
+        words.extend(either(
+            decades.map(|start| tr_with("{0}s", &[start])).collect(),
+        ));
+        words.extend(either(filter.genres));
+        words.extend(filter.downloaded.then(|| tr("Downloaded").to_string()));
+        words
     }
 
     /// The library of films or shows on screen, which can be filtered and
@@ -589,10 +632,10 @@ impl AppView {
         let choices = choices.unwrap_or_default();
         let mut genres = filter::genres(items);
         genres.extend(choices.genres);
-        genres.extend(filter.genre.clone());
+        genres.extend(filter.genres.clone());
         let mut decades = filter::decades(items);
         decades.extend(choices.years.into_iter().map(filter::decade));
-        decades.extend(filter.decade);
+        decades.extend(filter.decades.clone());
         let watched: &[_] = if shows { &WATCHED_SHOWS } else { &WATCHED };
 
         let status = watched
@@ -605,8 +648,8 @@ impl AppView {
         let lists = [
             FilterList::new("Status", status, &filter.watched, |f| &mut f.watched, cx),
             FilterList::new("Rating", ratings, &filter.rating, |f| &mut f.rating, cx),
-            FilterList::new("Year", decades, &filter.decade, |f| &mut f.decade, cx),
-            FilterList::new("Genre", genres, &filter.genre, |f| &mut f.genre, cx),
+            FilterList::many("Year", decades, &filter.decades, |f| &mut f.decades, cx),
+            FilterList::many("Genre", genres, &filter.genres, |f| &mut f.genres, cx),
         ];
 
         // What the window leaves below the button.
