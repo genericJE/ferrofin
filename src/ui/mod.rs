@@ -452,6 +452,7 @@ impl AppView {
             config,
         };
         Self::watch_connection(cx);
+        Self::watch_clock(cx);
         this.restore_session(cx);
         this
     }

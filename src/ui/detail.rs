@@ -23,6 +23,7 @@ use gpui::{
 };
 use jiff::{SignedDuration, Zoned};
 use std::collections::HashMap;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Height of the picture behind an item's page, and how much of it shows.
 const BACKDROP_H: f32 = 480.;
@@ -211,6 +212,30 @@ impl AppView {
             _ => self.open_library(item, false, cx),
         }
         cx.notify();
+    }
+
+    /// Draws the page of a film or an episode anew whenever the minute
+    /// turns, for it says when the video would be over if started now. Runs
+    /// for the lifetime of the view.
+    pub(super) fn watch_clock(cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                let now = SystemTime::now().duration_since(UNIX_EPOCH);
+                let into_minute = now.map_or(0, |now| now.as_secs() % 60);
+                // A second past the turn, to be sure it has happened.
+                let wait = Duration::from_secs(61 - into_minute);
+                cx.background_executor().timer(wait).await;
+                let shown = this.update(cx, |this, cx| {
+                    if this.pages.last().is_some_and(|p| p.kind == Kind::Detail) {
+                        cx.notify();
+                    }
+                });
+                if shown.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     /// How much of a set of episodes or tracks is downloaded.
